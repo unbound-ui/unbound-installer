@@ -1,10 +1,11 @@
-//! `unbound-installer-ui`：基于 Unbound-UI 的 Win11 Fluent 图形安装向导库。
+//! `unbound-installer-ui`：基于 Unbound-UI 的 Win11 Fluent 图形安装向导与无头状态机。
 //!
-//! 本 crate 将无头向导状态机（[`WizardViewModel`]）与图形应用壳（[`InstallerApp`]）解耦，
-//! 支持 Mica 背景材质、Win11 圆角无最大化标题栏、深浅色与强调色跟随系统、
-//! 原生目录选择以及跨线程实时进度推送，并可在 Linux 与 Windows 上直接执行无头交互测试。
+//! - [`view_model`] 提供与渲染解耦的纯 Rust 向导状态机 [`WizardViewModel`]；
+//! - [`i18n`] 提供多语言国际化支持（[`Language`] 与 [`UiStrings`]）；
+//! - [`app`] 提供基于 `unbound-app`、`unbound-widgets` 与 `unbound-platform` 的 Fluent 向导应用壳 [`InstallerApp`] 与启动入口 [`run_installer_gui`]。
 
 pub mod app;
+pub mod i18n;
 pub mod view_model;
 
 pub use crate::app::{
@@ -12,4 +13,5 @@ pub use crate::app::{
     GuiLaunchConfig, InstallWorkerFn, InstallerApp, InstallerState, LaunchAppFn, WorkerCompletion,
     WorkerDoneFn, keys, parse_hex_accent, run_installer_gui,
 };
+pub use crate::i18n::{Language, UiStrings};
 pub use crate::view_model::{WizardPage, WizardViewModel, format_bytes};

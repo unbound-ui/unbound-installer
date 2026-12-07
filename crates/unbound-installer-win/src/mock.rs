@@ -587,6 +587,21 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(state.current_executable.clone())
     }
 
+    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+        let mut state = self.lock();
+        state.check_operation_fault("dir_size_bytes")?;
+        let norm = normalize_path(path);
+        let total = state
+            .files
+            .iter()
+            .filter(|(file_path, _)| {
+                file_path.as_path() == norm.as_path() || file_path.starts_with(&norm)
+            })
+            .map(|(_, data)| data.len() as u64)
+            .fold(0u64, u64::saturating_add);
+        Ok(total)
+    }
+
     fn read_registry(
         &self,
         hive: RegistryHive,

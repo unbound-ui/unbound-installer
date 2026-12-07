@@ -8,24 +8,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unbound_installer_core::{
-    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExitCode,
-    FnProgressSink, InstallAction, InstallConfig, InstallEngine, InstallProgress, InstallReceipt,
-    InstallRequest, InstallScope, InstallStage, InstallerError, InstallerManifest, PayloadSource,
-    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
+    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExistingInstallState,
+    ExitCode, FnProgressSink, InstallAction, InstallConfig, InstallEngine, InstallProgress,
+    InstallReceipt, InstallRequest, InstallScope, InstallStage, InstallerError, InstallerManifest,
+    PayloadSource, ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
 };
 use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
 use unbound_installer_ui::{
     DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, WorkerCompletion,
     run_installer_gui,
 };
-use unbound_installer_win::default_system_adapter;
+use unbound_installer_win::{attach_parent_console, default_system_adapter};
+
+/// 判断给定可执行文件路径的文件名（忽略 ASCII 大小写）是否为 `uninstall` 或 `uninstall.exe`。
+#[must_use]
+pub fn is_uninstaller_executable(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("uninstall") || name.eq_ignore_ascii_case("uninstall.exe")
+        })
+}
+
+/// 判定当前启动是否应强制进入卸载流程，并返回命中的收据所在安装目录。
+///
+/// 当可执行文件名为 `uninstall` / `uninstall.exe`（忽略大小写）或显式传入 `--uninstall`，
+/// 且目标目录（优先 `--dir`，其次可执行文件所在目录）存在 `.unbound-installer-receipt.json` 时，
+/// 即使当前可执行文件自身携带内嵌 `UPKG` 载荷，也强制视为维护/卸载启动。
+#[must_use]
+pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -> Option<PathBuf> {
+    let is_uninst_exe = sys
+        .current_executable()
+        .ok()
+        .is_some_and(|exe| is_uninstaller_executable(&exe));
+    let wants_uninstall = args.action == Some(InstallAction::Uninstall) || is_uninst_exe;
+    if !wants_uninstall {
+        return None;
+    }
+
+    let candidate_dir = args.dir.clone().or_else(|| {
+        sys.current_executable()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    })?;
+
+    if sys.path_exists(&InstallReceipt::receipt_path(&candidate_dir)) {
+        Some(candidate_dir)
+    } else {
+        None
+    }
+}
 
 /// 解析当前运行应当读取的 `UPKG` 安装包路径。
 ///
 /// 解析优先级：
 /// 1. 显式传入的 `--package <FILE>`；
 /// 2. 当前可执行文件自身尾部是否挂载了 `UPKG` 载荷（`has_embedded_payload`）；
-/// 3. 若未挂载载荷且当前动作明确为 `--uninstall`，返回 `Ok(None)` 以回退至安装收据卸载；
+/// 3. 若未挂载载荷且当前为卸载启动（`--uninstall` 或可执行文件名为 `uninstall`/`uninstall.exe`），
+///    返回 `Ok(None)` 以回退至安装收据卸载；
 /// 4. 其余无载荷场景返回清晰的 `InstallerError::InvalidArguments`。
 pub fn resolve_package_path(
     args: &RuntimeCliArgs,
@@ -35,13 +75,17 @@ pub fn resolve_package_path(
         return Ok(Some(package.clone()));
     }
 
-    if let Ok(exe_path) = sys.current_executable()
-        && let Ok(true) = has_embedded_payload(&exe_path)
+    let current_exe = sys.current_executable().ok();
+    if let Some(exe_path) = &current_exe
+        && let Ok(true) = has_embedded_payload(exe_path)
     {
-        return Ok(Some(exe_path));
+        return Ok(Some(exe_path.clone()));
     }
 
-    if args.action == Some(InstallAction::Uninstall) {
+    let is_uninst_exe = current_exe
+        .as_deref()
+        .is_some_and(is_uninstaller_executable);
+    if args.action == Some(InstallAction::Uninstall) || is_uninst_exe {
         return Ok(None);
     }
 
@@ -82,10 +126,16 @@ pub fn run_from_env() -> ExitCode {
     let args = match RuntimeCliArgs::parse_args(std::env::args_os().skip(1)) {
         Ok(parsed) => parsed,
         Err(err) => {
+            attach_parent_console();
             eprintln!("Error: {err}");
             return err.exit_code();
         }
     };
+
+    // Windows GUI 子系统下仅在 CLI 静默/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
+    if args.silent || args.help || args.version {
+        attach_parent_console();
+    }
 
     let sys: Arc<dyn SystemAdapter> = Arc::from(default_system_adapter());
     run_with_adapter(&args, sys)
@@ -223,12 +273,19 @@ fn run_silent(
     payload: Option<&UpkgPayloadSource>,
     fallback_dir: Option<PathBuf>,
 ) -> Result<ExitCode> {
-    let action = args.action.unwrap_or(InstallAction::Install);
+    let uninstall_receipt_dir = detect_uninstall_launch(args, sys);
+    let action = args.action.unwrap_or_else(|| {
+        if uninstall_receipt_dir.is_some() {
+            InstallAction::Uninstall
+        } else {
+            InstallAction::Install
+        }
+    });
     let scope = args.scope.unwrap_or(manifest.install.default_scope);
 
     let mut request = InstallRequest::for_manifest(manifest, action);
     request.scope = scope;
-    request.install_dir = args.dir.clone().or(fallback_dir);
+    request.install_dir = args.dir.clone().or(fallback_dir).or(uninstall_receipt_dir);
     request.selected_components = args.components.clone().unwrap_or_default();
     request.create_shortcuts = !args.no_shortcuts;
     request.add_to_path = !args.no_path;
@@ -256,19 +313,38 @@ fn run_silent(
     }
 }
 
-/// 图形向导模式执行：探测既有安装状态、装配后台线程执行器并启动 Fluent 向导窗口。
-fn run_gui(
+/// 装配图形向导启动配置（含既有安装探测、卸载直达判定与分类磁盘体积明细）。
+pub fn prepare_gui_launch_config(
     args: &RuntimeCliArgs,
     sys: Arc<dyn SystemAdapter>,
     manifest: InstallerManifest,
     payload: Option<Arc<UpkgPayloadSource>>,
     fallback_dir: Option<PathBuf>,
-) -> Result<ExitCode> {
+) -> Result<GuiLaunchConfig> {
     let engine = InstallEngine::new(sys.as_ref());
+    let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
     let initial_scope = args.scope.unwrap_or(manifest.install.default_scope);
-    let dir_override = args.dir.as_deref().or(fallback_dir.as_deref());
+    let dir_override = args
+        .dir
+        .as_deref()
+        .or(fallback_dir.as_deref())
+        .or(uninstall_receipt_dir.as_deref());
     let default_dir = engine.resolve_install_dir(&manifest, initial_scope, dir_override);
     let existing_state = engine.detect_existing_install(&manifest, initial_scope, dir_override)?;
+
+    let initial_action =
+        if uninstall_receipt_dir.is_some() || args.action == Some(InstallAction::Uninstall) {
+            Some(InstallAction::Uninstall)
+        } else {
+            args.action
+        };
+    let uninstall_breakdown = if initial_action == Some(InstallAction::Uninstall)
+        || !matches!(existing_state, ExistingInstallState::NotInstalled)
+    {
+        engine.calculate_uninstall_sizes(&default_dir).ok()
+    } else {
+        None
+    };
 
     let log_path = args.log.clone();
     let sys_worker = Arc::clone(&sys);
@@ -334,15 +410,27 @@ fn run_gui(
             .spawn();
     });
 
-    let config = GuiLaunchConfig {
+    Ok(GuiLaunchConfig {
         manifest,
         existing_state,
         default_dir,
         worker,
         default_dir_resolver: Some(default_dir_resolver),
         on_launch_app: Some(on_launch_app),
-    };
+        initial_action,
+        uninstall_breakdown,
+    })
+}
 
+/// 图形向导模式执行：探测既有安装状态、装配后台线程执行器并启动 Fluent 向导窗口。
+fn run_gui(
+    args: &RuntimeCliArgs,
+    sys: Arc<dyn SystemAdapter>,
+    manifest: InstallerManifest,
+    payload: Option<Arc<UpkgPayloadSource>>,
+    fallback_dir: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let config = prepare_gui_launch_config(args, sys, manifest, payload, fallback_dir)?;
     run_installer_gui(config)
 }
 
@@ -462,5 +550,168 @@ mod tests {
             ..RuntimeCliArgs::default()
         };
         assert_eq!(run_with_adapter(&version_args, mock), ExitCode::Success);
+    }
+
+    #[test]
+    fn is_uninstaller_executable_matches_case_insensitively() {
+        use std::path::Path;
+
+        use super::is_uninstaller_executable;
+
+        assert!(is_uninstaller_executable(Path::new("/opt/app/uninstall")));
+        assert!(is_uninstaller_executable(Path::new(
+            "C:/Program Files/App/uninstall.exe"
+        )));
+        assert!(is_uninstaller_executable(Path::new("UNINSTALL.EXE")));
+        assert!(!is_uninstaller_executable(Path::new("setup.exe")));
+        assert!(!is_uninstaller_executable(Path::new("app-uninstaller.exe")));
+    }
+
+    #[test]
+    fn double_click_uninstall_exe_enters_uninstall_gui_with_and_without_payload() {
+        use std::path::PathBuf;
+
+        use tempfile::TempDir;
+        use unbound_installer_core::{
+            AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, InstallConfig, InstallReceipt,
+            InstallScope, InstallerManifest, ScopePolicy, SystemAdapter, ThemeSpec,
+        };
+        use unbound_installer_pack::UpkgPacker;
+
+        use super::{detect_uninstall_launch, load_runtime_context, prepare_gui_launch_config};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let install_dir = tmp.path().join("installed_app");
+        let cache_dir = tmp.path().join("cache_dir");
+        let data_dir = tmp.path().join("data_dir");
+        let payload_src = tmp.path().join("src");
+        std::fs::create_dir_all(&payload_src).expect("create payload src");
+        std::fs::write(payload_src.join("demo.exe"), b"payload-demo-bin").expect("write demo");
+
+        let manifest = InstallerManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app: AppMetadata {
+                id: "com.unbound.uninst-test".to_owned(),
+                name: "Uninstall Test".to_owned(),
+                version: "1.0.0".to_owned(),
+                publisher: "Unbound".to_owned(),
+                description: None,
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: None,
+                executable: "demo.exe".to_owned(),
+                icon: None,
+            },
+            install: InstallConfig {
+                scope: ScopePolicy::PerUser,
+                default_scope: InstallScope::PerUser,
+                ..InstallConfig::default()
+            },
+            components: vec![ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 1024,
+                depends_on: Vec::new(),
+                payload_prefix: String::new(),
+            }],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        };
+
+        // 1. 带内嵌 UPKG 载荷的 uninstall.exe 双击启动（无命令行参数）应强制切入卸载模式。
+        let embedded_uninstaller = install_dir.join("uninstall.exe");
+        UpkgPacker::new()
+            .pack_with_stub_bytes(b"STUB", &manifest, &payload_src, &embedded_uninstaller)
+            .expect("pack embedded uninstaller");
+
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.set_current_executable(&embedded_uninstaller, b"EMBEDDED".to_vec());
+        mock.seed_file(install_dir.join("demo.exe"), vec![0x11u8; 2048]);
+        mock.seed_file(cache_dir.join("c.bin"), vec![0x22u8; 512]);
+        mock.seed_file(data_dir.join("d.db"), vec![0x33u8; 1024]);
+
+        let receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: manifest.app.id.clone(),
+            app_name: manifest.app.name.clone(),
+            version: manifest.app.version.clone(),
+            scope: InstallScope::PerUser,
+            install_dir: install_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("demo.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(embedded_uninstaller.clone()),
+            data_dirs: vec![data_dir.clone()],
+            cache_dirs: vec![cache_dir.clone()],
+        };
+        receipt
+            .save_to_adapter(mock.as_ref())
+            .expect("save receipt");
+
+        let double_click_args = RuntimeCliArgs::default();
+        assert_eq!(
+            detect_uninstall_launch(&double_click_args, mock.as_ref()),
+            Some(install_dir.clone())
+        );
+
+        let sys_dyn: Arc<dyn SystemAdapter> = mock.clone();
+        let pkg_path = resolve_package_path(&double_click_args, sys_dyn.as_ref())
+            .expect("resolve embedded package");
+        assert!(pkg_path.is_some());
+
+        let (loaded_manifest, payload, fallback_dir) =
+            load_runtime_context(pkg_path.as_deref(), &double_click_args, sys_dyn.as_ref())
+                .expect("load context with embedded payload");
+        let gui_cfg = prepare_gui_launch_config(
+            &double_click_args,
+            Arc::clone(&sys_dyn),
+            loaded_manifest,
+            payload,
+            fallback_dir,
+        )
+        .expect("prepare gui launch config");
+        assert_eq!(gui_cfg.initial_action, Some(InstallAction::Uninstall));
+        let breakdown = gui_cfg
+            .uninstall_breakdown
+            .expect("uninstall breakdown populated");
+        assert_eq!(breakdown.cache_bytes, 512);
+        assert_eq!(breakdown.data_bytes, 1024);
+
+        // 2. 无内嵌载荷（纯收据回退）的 uninstall.exe 双击启动同样应正常进入 GUI 卸载流程。
+        let plain_uninstaller = install_dir.join("UNINSTALL.EXE");
+        std::fs::write(&plain_uninstaller, b"PLAIN_STUB_NO_PAYLOAD").expect("write plain stub");
+        mock.set_current_executable(&plain_uninstaller, b"PLAIN_STUB_NO_PAYLOAD".to_vec());
+
+        let pkg_none = resolve_package_path(&double_click_args, sys_dyn.as_ref())
+            .expect("plain uninstaller falls back to receipt");
+        assert!(pkg_none.is_none());
+
+        let (receipt_manifest, receipt_payload, receipt_fallback) =
+            load_runtime_context(None, &double_click_args, sys_dyn.as_ref())
+                .expect("load receipt fallback context");
+        assert!(receipt_payload.is_none());
+        assert_eq!(receipt_fallback, Some(PathBuf::from(&install_dir)));
+        let fallback_cfg = prepare_gui_launch_config(
+            &double_click_args,
+            sys_dyn,
+            receipt_manifest,
+            receipt_payload,
+            receipt_fallback,
+        )
+        .expect("prepare fallback uninstall gui config");
+        assert_eq!(fallback_cfg.initial_action, Some(InstallAction::Uninstall));
+        assert!(fallback_cfg.uninstall_breakdown.is_some());
     }
 }

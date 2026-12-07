@@ -112,6 +112,10 @@ pub struct InstallRequest {
     pub force: bool,
     /// 触发提权重启时透传给新进程的命令行参数。
     pub elevation_args: Vec<String>,
+    /// 卸载时是否一并清理缓存目录（默认 `true`）。
+    pub remove_cache: bool,
+    /// 卸载时是否一并清理用户数据目录（默认 `false`）。
+    pub remove_data: bool,
 }
 
 impl InstallRequest {
@@ -132,7 +136,41 @@ impl InstallRequest {
             dry_run: false,
             force: false,
             elevation_args: Vec::new(),
+            remove_cache: true,
+            remove_data: false,
         }
+    }
+}
+
+/// 卸载前的分类磁盘体积明细（应用本体 / 缓存目录 / 用户数据目录）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UninstallSizeBreakdown {
+    /// 应用安装目录实际占用字节数。
+    pub app_bytes: u64,
+    /// 缓存目录合计实际占用字节数。
+    pub cache_bytes: u64,
+    /// 用户数据目录合计实际占用字节数。
+    pub data_bytes: u64,
+    /// 应用安装根目录路径。
+    pub app_dir: PathBuf,
+    /// 已解析的缓存目录路径列表。
+    pub cache_dirs: Vec<PathBuf>,
+    /// 已解析的用户数据目录路径列表。
+    pub data_dirs: Vec<PathBuf>,
+}
+
+impl UninstallSizeBreakdown {
+    /// 按勾选的缓存与用户数据清理选项计算预计释放总字节数。
+    #[must_use]
+    pub const fn total_selected_bytes(&self, remove_cache: bool, remove_data: bool) -> u64 {
+        let mut total = self.app_bytes;
+        if remove_cache {
+            total = total.saturating_add(self.cache_bytes);
+        }
+        if remove_data {
+            total = total.saturating_add(self.data_bytes);
+        }
+        total
     }
 }
 
@@ -238,6 +276,31 @@ impl<'a> InstallEngine<'a> {
                 receipt: Box::new(receipt),
             })
         }
+    }
+
+    /// 读取目标安装目录的收据并递归统计应用本体、缓存目录与用户数据目录的实际磁盘占用。
+    pub fn calculate_uninstall_sizes(&self, install_dir: &Path) -> Result<UninstallSizeBreakdown> {
+        let Some(receipt) = InstallReceipt::load_from_adapter(self.sys, install_dir)? else {
+            return Err(InstallerError::NotInstalled(install_dir.to_path_buf()));
+        };
+
+        let app_dir = if receipt.install_dir.as_os_str().is_empty() {
+            install_dir.to_path_buf()
+        } else {
+            receipt.install_dir.clone()
+        };
+        let app_bytes = self.sys.dir_size_bytes(&app_dir)?;
+        let cache_bytes = sum_dirs_size_bytes(self.sys, &receipt.cache_dirs)?;
+        let data_bytes = sum_dirs_size_bytes(self.sys, &receipt.data_dirs)?;
+
+        Ok(UninstallSizeBreakdown {
+            app_bytes,
+            cache_bytes,
+            data_bytes,
+            app_dir,
+            cache_dirs: receipt.cache_dirs,
+            data_dirs: receipt.data_dirs,
+        })
     }
 
     /// 解析最终组件集合：自动补齐 `required` 组件与全部传递依赖 `depends_on`，并按清单声明顺序返回。
@@ -861,6 +924,12 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
+        // 展开清单声明的数据目录与缓存目录模板，供 ARP 实际体积计算与收据持久化使用。
+        let expanded_data_dirs =
+            expand_unique_dirs(&manifest.install.data_dirs, &var_ctx, self.sys);
+        let expanded_cache_dirs =
+            expand_unique_dirs(&manifest.install.cache_dirs, &var_ctx, self.sys);
+
         // 阶段 8：复制自包含卸载器并注册 ARP 卸载入口。
         let mut arp_registered = false;
         let mut uninstaller_path: Option<PathBuf> = None;
@@ -896,12 +965,30 @@ impl<'a> InstallEngine<'a> {
                 self.sys.copy_file(&current_exe, &target_uninstaller)?;
             }
 
-            let estimated_size_kb: u64 = manifest
+            // 实时统计安装目录已写入文件（扣除临时备份目录）+ 既有缓存/数据目录大小，并与清单声明取最大值兜底。
+            let declared_bytes: u64 = manifest
                 .components
                 .iter()
                 .filter(|c| selected_set.contains(c.id.as_str()))
                 .map(|c| c.size_bytes)
-                .fold(0u64, u64::saturating_add)
+                .fold(0u64, u64::saturating_add);
+            let backup_bytes = if self.sys.is_dir(backup_root) {
+                self.sys.dir_size_bytes(backup_root).unwrap_or(0)
+            } else {
+                0
+            };
+            let actual_install_bytes = self
+                .sys
+                .dir_size_bytes(install_dir)
+                .unwrap_or(0)
+                .saturating_sub(backup_bytes);
+            let actual_cache_bytes =
+                sum_dirs_size_bytes(self.sys, &expanded_cache_dirs).unwrap_or(0);
+            let actual_data_bytes = sum_dirs_size_bytes(self.sys, &expanded_data_dirs).unwrap_or(0);
+            let estimated_size_kb = actual_install_bytes
+                .saturating_add(actual_cache_bytes)
+                .saturating_add(actual_data_bytes)
+                .max(declared_bytes)
                 .div_ceil(1024);
 
             let uninstall_cmd = format!(
@@ -997,6 +1084,8 @@ impl<'a> InstallEngine<'a> {
             registry_entries: written_registry,
             arp_registered,
             uninstaller_path,
+            data_dirs: expanded_data_dirs,
+            cache_dirs: expanded_cache_dirs,
         };
         let receipt_path = receipt.save_to_adapter(self.sys)?;
         if !backed_up_originals.contains(&receipt_path) {
@@ -1204,6 +1293,14 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
+        // 9. 按请求开关分别清理缓存目录（默认删）与用户数据目录（默认保留）。
+        if request.remove_cache {
+            remove_extra_dirs(self.sys, &receipt.cache_dirs, cancel)?;
+        }
+        if request.remove_data {
+            remove_extra_dirs(self.sys, &receipt.data_dirs, cancel)?;
+        }
+
         if env_changed {
             self.sys.broadcast_environment_change()?;
         }
@@ -1347,4 +1444,61 @@ fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
             .to_ascii_lowercase()
     };
     normalize(lhs) == normalize(rhs)
+}
+
+/// 展开路径模板列表，过滤空白项并按原始顺序去重。
+fn expand_unique_dirs(
+    templates: &[String],
+    var_ctx: &VarContext,
+    sys: &dyn SystemAdapter,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for template in templates {
+        let trimmed = template.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_path(trimmed, var_ctx, sys);
+        if !expanded.as_os_str().is_empty() && seen.insert(expanded.clone()) {
+            dirs.push(expanded);
+        }
+    }
+    dirs
+}
+
+/// 累计多个目录路径的实际磁盘占用总字节数（自动去重）。
+fn sum_dirs_size_bytes(sys: &dyn SystemAdapter, dirs: &[PathBuf]) -> Result<u64> {
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for dir in dirs {
+        if seen.insert(dir) {
+            total = total.saturating_add(sys.dir_size_bytes(dir)?);
+        }
+    }
+    Ok(total)
+}
+
+/// 递归删除缓存或用户数据目录列表（跳过不存在路径并禁止误删根目录）。
+fn remove_extra_dirs(
+    sys: &dyn SystemAdapter,
+    dirs: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for dir in dirs {
+        cancel.check()?;
+        // 防御性校验：禁止递归删除根目录或空路径。
+        if dir.as_os_str().is_empty() || dir.parent().is_none() {
+            continue;
+        }
+        if !sys.path_exists(dir) {
+            continue;
+        }
+        if sys.is_dir(dir) {
+            sys.remove_dir_all(dir)?;
+        } else {
+            sys.remove_file(dir)?;
+        }
+    }
+    Ok(())
 }

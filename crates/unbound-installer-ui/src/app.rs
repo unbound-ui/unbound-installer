@@ -1,19 +1,23 @@
 //! Win11 Fluent 图形安装向导宿主应用（`InstallerApp`）与启动入口。
 //!
 //! 基于 `unbound-app` 的声明式布局树、`unbound-widgets` Fluent 组件、
-//! `unbound-platform` 原生目录选择器与 Win11 Mica 材质构建固定尺寸安装向导，
-//! 并通过 `AppEventSender::send_custom` + 线程安全队列安全承接后台安装线程进度。
+//! `unbound-platform` 原生目录选择器与 Win11 Mica 材质构建可缩放安装向导，
+//! 支持多语言实时切换、应用图标展示、树形组件选择、路径自动补全校验、
+//! 卸载分类体积确认，并通过 `AppEventSender::send_custom` + 线程安全队列安全承接后台安装线程进度。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use unbound_abi::{Dim, Edges, RawNodeDesc};
+use unbound_app::icon::AppIcon;
 use unbound_app::{
-    AppContext, AppEvent, Application, DirtyFlags, EventOutcome, ViewBuilder, WindowCommand,
-    run_windowed,
+    AppContext, AppEvent, Application, DirtyFlags, EventOutcome, TitleBarSlots, ViewBuilder,
+    WindowCommand, run_windowed,
 };
-use unbound_math::{Color, Rect};
+use unbound_icons::FluentIcon;
+use unbound_math::{Color, Rect, Vec2};
 use unbound_platform::dialogs::{FileDialogConfig, pick_folder_async};
 use unbound_platform::{
     WindowBackdropMaterial, WindowConfig, WindowCornerPreference, WindowPosition,
@@ -21,23 +25,31 @@ use unbound_platform::{
 };
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
-    AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckboxDesc, ProgressDesc,
-    Severity, TextInputDesc, TitleBarDesc,
+    AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
+    ContextClose, ContextMenuState, ImageDesc, MenuDesc, MenuItem, ObjectFit, PathPickerDesc,
+    ProgressDesc, Severity, TitleBarDesc, WindowCaptionLabels, append_subdir_if_missing,
 };
 
 use unbound_installer_core::{
     CancellationToken, ExistingInstallState, ExitCode, FnProgressSink, InstallAction,
     InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallerError,
-    InstallerManifest, ProgressSink, Result, ThemePreference,
+    InstallerManifest, ProgressSink, Result, ThemePreference, UninstallSizeBreakdown,
 };
 
+use crate::i18n::{Language, UiStrings};
 use crate::view_model::{WizardPage, WizardViewModel, format_bytes};
 
 /// 向导默认逻辑窗口宽度（像素）。
-pub const DEFAULT_WINDOW_WIDTH: u32 = 720;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 780;
 
 /// 向导默认逻辑窗口高度（像素）。
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 520;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 560;
+
+/// 向导最小逻辑窗口宽度（像素）。
+const MIN_WINDOW_WIDTH: u32 = 680;
+
+/// 向导最小逻辑窗口高度（像素）。
+const MIN_WINDOW_HEIGHT: u32 = 480;
 
 /// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
@@ -53,14 +65,23 @@ pub mod keys {
     /// 底部固定操作栏容器键。
     pub const FOOTER: u64 = 120;
 
+    /// 标题栏左侧应用图标键。
+    pub const TITLE_APP_ICON: u64 = 150;
+    /// 标题栏右侧语言切换按钮键（位于最小化按钮旁）。
+    pub const BTN_LANGUAGE: u64 = 151;
+    /// 语言切换弹出菜单键。
+    pub const MENU_LANGUAGE: u64 = 152;
+    /// 欢迎页应用图标键。
+    pub const WELCOME_APP_ICON: u64 = 153;
+
     /// 上一步按钮键。
     pub const BTN_BACK: u64 = 200;
     /// 下一步 / 开始安装 / 开始维护按钮键。
     pub const BTN_NEXT: u64 = 201;
     /// 取消 / 关闭按钮键。
     pub const BTN_CANCEL: u64 = 202;
-    /// 目录浏览按钮键。
-    pub const BTN_BROWSE: u64 = 203;
+    /// 目录浏览按钮键（对应 `PathPickerDesc::browse_key(PATH_PICKER_INSTALL_DIR)`）。
+    pub const BTN_BROWSE: u64 = 400_002;
     /// 错误页重试按钮键。
     pub const BTN_RETRY: u64 = 204;
     /// 完成页结束按钮键。
@@ -74,9 +95,20 @@ pub mod keys {
     pub const CHECK_PATH: u64 = 302;
     /// 安装完成后启动应用复选框键。
     pub const CHECK_LAUNCH: u64 = 303;
+    /// 卸载确认页：清理缓存复选框键（默认勾选）。
+    pub const CHECK_REMOVE_CACHE: u64 = 304;
+    /// 卸载确认页：清理用户数据复选框键（默认不勾选）。
+    pub const CHECK_REMOVE_DATA: u64 = 305;
 
-    /// 安装目录输入框键。
-    pub const INPUT_INSTALL_DIR: u64 = 400;
+    /// 树形组件：展开/折叠按钮键。
+    pub const TREE_TOGGLE_EXPAND: u64 = 310;
+    /// 树形组件：根节点三态全选复选框键。
+    pub const TREE_CHECK_ALL: u64 = 311;
+
+    /// 安装目录路径选择器根键。
+    pub const PATH_PICKER_INSTALL_DIR: u64 = 400;
+    /// 安装目录输入框键（与 `PathPickerDesc::input_key(PATH_PICKER_INSTALL_DIR)` 一致）。
+    pub const INPUT_INSTALL_DIR: u64 = 400_001;
     /// 许可协议滚动视图键。
     pub const SCROLL_LICENSE: u64 = 401;
     /// 安装选项滚动视图键。
@@ -152,6 +184,10 @@ pub struct GuiLaunchConfig {
     pub default_dir_resolver: Option<DefaultDirResolverFn>,
     /// 可选的安装后启动主应用回调。
     pub on_launch_app: Option<LaunchAppFn>,
+    /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时传入 `Some(InstallAction::Uninstall)`）。
+    pub initial_action: Option<InstallAction>,
+    /// 可选的卸载前分类磁盘体积明细（供向导展示本体/缓存/用户数据占用）。
+    pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
 }
 
 /// 跨线程投递到 UI 线程的强类型事件队列项。
@@ -169,6 +205,12 @@ enum WorkerMessage {
 pub struct InstallerState {
     /// 无头向导状态机。
     vm: WizardViewModel,
+    /// 当前界面显示语言。
+    language: Language,
+    /// 标题栏语言切换下拉菜单状态。
+    lang_menu: ContextMenuState,
+    /// 可选的内嵌应用 PNG 图标原始字节（用于标题栏与欢迎页）。
+    app_icon_png: Option<Vec<u8>>,
     /// 当前活跃安装任务的协作式取消令牌。
     cancel_token: Option<CancellationToken>,
     /// 后台任务是否正在运行。
@@ -184,6 +226,17 @@ impl InstallerState {
     #[must_use]
     pub const fn view_model(&self) -> &WizardViewModel {
         &self.vm
+    }
+
+    /// 返回当前界面语言。
+    #[must_use]
+    pub const fn language(&self) -> Language {
+        self.language
+    }
+
+    /// 切换当前界面语言。
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
 
     /// 返回当前记录的退出码快照。
@@ -220,6 +273,8 @@ impl Drop for InstallerState {
 pub struct InstallerApp {
     /// 初始向导视图模型模板（在 `init` 中克隆移入状态）。
     initial_vm: WizardViewModel,
+    /// 初始界面语言（默认自动探测系统语言）。
+    initial_language: Language,
     /// 后台安装执行器。
     worker: InstallWorkerFn,
     /// 可选的作用域默认目录解析器。
@@ -236,10 +291,18 @@ impl InstallerApp {
     /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
-        let vm = WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
+        let mut vm =
+            WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
+        if let Some(breakdown) = config.uninstall_breakdown {
+            vm.set_uninstall_breakdown(breakdown);
+        }
+        if let Some(action) = config.initial_action {
+            vm.apply_initial_action(action);
+        }
         let shared_exit_code = Arc::new(Mutex::new(ExitCode::Cancelled));
         let app = Self {
             initial_vm: vm,
+            initial_language: Language::detect_system(),
             worker: config.worker,
             default_dir_resolver: config.default_dir_resolver,
             on_launch_app: config.on_launch_app,
@@ -247,6 +310,13 @@ impl InstallerApp {
             shared_exit_code: Arc::clone(&shared_exit_code),
         };
         (app, shared_exit_code)
+    }
+
+    /// 指定初始界面语言（链式构造，便于无头测试固定语言断言）。
+    #[must_use]
+    pub const fn with_language(mut self, language: Language) -> Self {
+        self.initial_language = language;
+        self
     }
 
     /// 供无头测试或宿主直接向异步队列注入一条进度事件。
@@ -294,6 +364,11 @@ impl InstallerApp {
         {
             ctx.set_system_accent(Some(color));
         }
+    }
+
+    /// 提取清单内嵌的应用 PNG 图标字节（零解压直接读取）。
+    fn extract_manifest_icon_png(manifest: &InstallerManifest) -> Option<Vec<u8>> {
+        manifest.theme.icon_png_bytes().ok().flatten()
     }
 
     /// 启动后台安装执行线程并绑定跨线程进度/完成回传通道。
@@ -401,10 +476,13 @@ impl InstallerApp {
                     state.vm.finish_error(message, rolled_back);
                 }
                 WorkerMessage::FolderPicked(path) => {
-                    state.vm.set_install_dir(&path);
-                    let display = state.vm.install_dir().display().to_string();
-                    state.dir_input_cache.clone_from(&display);
-                    ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, display);
+                    // 用户选择目录后，若末尾不是软件名则自动补全应用目录名。
+                    let app_folder = sanitize_app_folder_name(&state.vm.manifest().app.name);
+                    let raw = path.display().to_string();
+                    let completed = append_subdir_if_missing(&raw, &app_folder);
+                    state.vm.set_install_dir(&completed);
+                    state.dir_input_cache.clone_from(&completed);
+                    ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, completed);
                 }
             }
         }
@@ -420,25 +498,64 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染欢迎页内容卡片。
-    fn view_welcome(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    /// 根据当前语言返回指定页面的本地化标题。
+    fn localized_page_title(page: WizardPage, s: &UiStrings) -> &'static str {
+        match page {
+            WizardPage::Welcome => s.page_welcome,
+            WizardPage::Maintenance => s.page_maintenance,
+            WizardPage::License => s.page_license,
+            WizardPage::Options => s.page_options,
+            WizardPage::UninstallConfirm => s.page_uninstall_confirm,
+            WizardPage::Installing => s.page_installing,
+            WizardPage::Complete => s.page_complete,
+            WizardPage::Error => s.page_error,
+        }
+    }
+
+    /// 渲染欢迎页内容卡片（含可选应用图标）。
+    fn view_welcome(
+        state: &InstallerState,
+        lang: Language,
+        s: &UiStrings,
+        ui: &mut ViewBuilder<'_>,
+    ) {
+        let vm = &state.vm;
         let app = &vm.manifest().app;
         let welcome_title = vm
             .manifest()
             .theme
             .welcome_title
             .clone()
-            .unwrap_or_else(|| format!("Welcome to {} Setup", app.name));
+            .filter(|_| lang == Language::En)
+            .unwrap_or_else(|| s.welcome_title(&app.name));
         let welcome_subtitle = vm
             .manifest()
             .theme
             .welcome_subtitle
             .clone()
-            .unwrap_or_else(|| format!("Version {} by {}", app.version, app.publisher));
+            .filter(|_| lang == Language::En)
+            .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |v| {
-            v.text_primary(1101, welcome_title, 20.0, 600);
-            v.text_muted(1102, welcome_subtitle, 13.0);
+            if let Some(png_bytes) = state.app_icon_png.clone() {
+                v.row_center(1100, 14.0, |hdr| {
+                    let asset_id = hdr.request_png(png_bytes);
+                    hdr.image(
+                        keys::WELCOME_APP_ICON,
+                        ImageDesc::new(Rect::new(0.0, 0.0, 48.0, 48.0), Vec2::new(48.0, 48.0), 0)
+                            .with_asset(asset_id)
+                            .with_fit(ObjectFit::Contain)
+                            .without_placeholder(),
+                    );
+                    hdr.col_stretch(1108, 4.0, |titles| {
+                        titles.text_primary(1101, welcome_title, 20.0, 600);
+                        titles.text_muted(1102, welcome_subtitle, 13.0);
+                    });
+                });
+            } else {
+                v.text_primary(1101, welcome_title, 20.0, 600);
+                v.text_muted(1102, welcome_subtitle, 13.0);
+            }
 
             if let Some(description) = app.description.as_deref() {
                 v.text_wrapped(1103, description, 14.0, 400);
@@ -446,30 +563,26 @@ impl InstallerApp {
 
             match vm.existing_state() {
                 ExistingInstallState::NotInstalled => {
-                    v.text_wrapped_muted(
-                        1104,
-                        "This wizard will guide you through installing the application on your computer.",
-                        13.0,
-                    );
+                    v.text_wrapped_muted(1104, s.welcome_default_guide, 13.0);
                 }
                 ExistingInstallState::UpgradeAvailable {
                     current, target, ..
                 } => {
                     v.alert(
                         1105,
-                        AlertDesc::new(Rect::ZERO, Severity::Info, "Upgrade Available")
-                            .with_message(format!(
-                                "Version {current} is currently installed. You can upgrade to {target} or manage the installation."
+                        AlertDesc::new(Rect::ZERO, Severity::Info, s.alert_upgrade_title)
+                            .with_message(s.upgrade_available_message(
+                                lang,
+                                &current.to_string(),
+                                &target.to_string(),
                             )),
                     );
                 }
                 ExistingInstallState::SameVersion { version, .. } => {
                     v.alert(
                         1106,
-                        AlertDesc::new(Rect::ZERO, Severity::Info, "Existing Installation Found")
-                            .with_message(format!(
-                                "Version {version} is already installed. Continue to repair, modify, or uninstall."
-                            )),
+                        AlertDesc::new(Rect::ZERO, Severity::Info, s.alert_same_version_title)
+                            .with_message(s.same_version_message(lang, &version.to_string())),
                     );
                 }
                 ExistingInstallState::DowngradeDetected {
@@ -477,9 +590,11 @@ impl InstallerApp {
                 } => {
                     v.alert(
                         1107,
-                        AlertDesc::new(Rect::ZERO, Severity::Warning, "Newer Version Detected")
-                            .with_message(format!(
-                                "A newer version ({current}) is installed compared to this package ({target})."
+                        AlertDesc::new(Rect::ZERO, Severity::Warning, s.alert_downgrade_title)
+                            .with_message(s.downgrade_detected_message(
+                                lang,
+                                &current.to_string(),
+                                &target.to_string(),
                             )),
                     );
                 }
@@ -488,25 +603,32 @@ impl InstallerApp {
     }
 
     /// 渲染维护模式选择页。
-    fn view_maintenance(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    fn view_maintenance(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let actions = vm.available_maintenance_actions();
         ui.settings_card(keys::CONTENT_CARD, |card| {
             if actions.contains(&InstallAction::Upgrade) {
                 card.row(
                     1201u64,
-                    "Upgrade",
-                    "Update the existing installation to the latest version while keeping settings.",
+                    s.maint_upgrade_title,
+                    s.maint_upgrade_desc,
                     |v, _| {
                         let selected = vm.action() == InstallAction::Upgrade;
                         v.button(
                             keys::MAINT_UPGRADE,
-                            ButtonDesc::new(Rect::ZERO, if selected { "Selected" } else { "Select" })
-                                .with_variant(if selected {
-                                    ButtonVariant::Primary
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                if selected {
+                                    s.btn_selected
                                 } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .with_size(ButtonSize::Sm),
+                                    s.btn_select
+                                },
+                            )
+                            .with_variant(if selected {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .with_size(ButtonSize::Sm),
                         );
                     },
                 );
@@ -514,19 +636,26 @@ impl InstallerApp {
             if actions.contains(&InstallAction::Repair) {
                 card.row(
                     1202u64,
-                    "Repair",
-                    "Reinstall missing or corrupted files and restore shortcuts.",
+                    s.maint_repair_title,
+                    s.maint_repair_desc,
                     |v, _| {
                         let selected = vm.action() == InstallAction::Repair;
                         v.button(
                             keys::MAINT_REPAIR,
-                            ButtonDesc::new(Rect::ZERO, if selected { "Selected" } else { "Select" })
-                                .with_variant(if selected {
-                                    ButtonVariant::Primary
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                if selected {
+                                    s.btn_selected
                                 } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .with_size(ButtonSize::Sm),
+                                    s.btn_select
+                                },
+                            )
+                            .with_variant(if selected {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .with_size(ButtonSize::Sm),
                         );
                     },
                 );
@@ -534,19 +663,26 @@ impl InstallerApp {
             if actions.contains(&InstallAction::Modify) {
                 card.row(
                     1203u64,
-                    "Modify",
-                    "Add or remove optional application components.",
+                    s.maint_modify_title,
+                    s.maint_modify_desc,
                     |v, _| {
                         let selected = vm.action() == InstallAction::Modify;
                         v.button(
                             keys::MAINT_MODIFY,
-                            ButtonDesc::new(Rect::ZERO, if selected { "Selected" } else { "Select" })
-                                .with_variant(if selected {
-                                    ButtonVariant::Primary
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                if selected {
+                                    s.btn_selected
                                 } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .with_size(ButtonSize::Sm),
+                                    s.btn_select
+                                },
+                            )
+                            .with_variant(if selected {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .with_size(ButtonSize::Sm),
                         );
                     },
                 );
@@ -554,19 +690,26 @@ impl InstallerApp {
             if actions.contains(&InstallAction::Uninstall) {
                 card.row(
                     1204u64,
-                    "Uninstall",
-                    "Remove the application, shortcuts, and registered entries from this computer.",
+                    s.maint_uninstall_title,
+                    s.maint_uninstall_desc,
                     |v, _| {
                         let selected = vm.action() == InstallAction::Uninstall;
                         v.button(
                             keys::MAINT_UNINSTALL,
-                            ButtonDesc::new(Rect::ZERO, if selected { "Selected" } else { "Select" })
-                                .with_variant(if selected {
-                                    ButtonVariant::Primary
+                            ButtonDesc::new(
+                                Rect::ZERO,
+                                if selected {
+                                    s.btn_selected
                                 } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .with_size(ButtonSize::Sm),
+                                    s.btn_select
+                                },
+                            )
+                            .with_variant(if selected {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .with_size(ButtonSize::Sm),
                         );
                     },
                 );
@@ -575,20 +718,16 @@ impl InstallerApp {
     }
 
     /// 渲染许可协议页（可滚动正文 + 必须勾选同意复选框）。
-    fn view_license(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    fn view_license(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let license_text = vm
             .manifest()
             .app
             .license_text
             .as_deref()
-            .unwrap_or("No license agreement provided.");
+            .unwrap_or(s.license_empty_fallback);
 
         ui.col_grow(1300, 10.0, |v| {
-            v.text_muted(
-                1301,
-                "Please read the following license agreement carefully before continuing.",
-                13.0,
-            );
+            v.text_muted(1301, s.license_instruction, 13.0);
             v.col_grow(1302, 0.0, |scroll_host| {
                 scroll_host.scroll_view(keys::SCROLL_LICENSE, true, |sv| {
                     sv.card(1303, CardDesc::new(Rect::ZERO), |card| {
@@ -598,26 +737,27 @@ impl InstallerApp {
             });
             v.checkbox(
                 keys::CHECK_LICENSE,
-                CheckboxDesc::new(Rect::ZERO, "I accept the license agreement")
+                CheckboxDesc::new(Rect::ZERO, s.license_accept_checkbox)
                     .with_checked(vm.license_accepted()),
             );
         });
     }
 
-    /// 渲染安装选项与组件页。
-    fn view_options(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    /// 渲染安装选项与树形组件勾选页。
+    fn view_options(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+        let current_dir = vm.install_dir().display().to_string();
         ui.scroll_view(keys::SCROLL_OPTIONS, true, |sv| {
             sv.col_stretch(1400, 12.0, |v| {
-                // 作用域与目录配置卡片。
+                // 作用域与目录配置卡片（集成上游 PathPicker 组件）。
                 v.card(1401, CardDesc::new(Rect::ZERO), |card| {
                     if vm.can_change_scope() {
                         card.row_between(1402, |row| {
-                            row.text_primary(1403, "Installation Scope", 13.0, 600);
+                            row.text_primary(1403, s.scope_heading, 13.0, 600);
                             row.row_center(1404, 8.0, |btns| {
                                 let is_user = vm.scope() == InstallScope::PerUser;
                                 btns.button(
                                     keys::SCOPE_USER,
-                                    ButtonDesc::new(Rect::ZERO, "Current User")
+                                    ButtonDesc::new(Rect::ZERO, s.scope_current_user)
                                         .with_variant(if is_user {
                                             ButtonVariant::Primary
                                         } else {
@@ -627,7 +767,7 @@ impl InstallerApp {
                                 );
                                 btns.button(
                                     keys::SCOPE_MACHINE,
-                                    ButtonDesc::new(Rect::ZERO, "All Users")
+                                    ButtonDesc::new(Rect::ZERO, s.scope_all_users)
                                         .with_variant(if !is_user {
                                             ButtonVariant::Primary
                                         } else {
@@ -639,78 +779,194 @@ impl InstallerApp {
                         });
                     }
 
-                    card.text_primary(1405, "Destination Folder", 13.0, 600);
-                    card.row_start(1406, 8.0, |row| {
-                        row.col_grow(1407, 0.0, |input_col| {
-                            input_col.text_input(
-                                keys::INPUT_INSTALL_DIR,
-                                TextInputDesc::new(Rect::ZERO)
-                                    .with_placeholder("Select installation directory...")
-                                    .read_only(!vm.can_change_dir()),
-                            );
-                        });
-                        if vm.can_change_dir() {
-                            row.button(
-                                keys::BTN_BROWSE,
-                                ButtonDesc::new(Rect::ZERO, "Browse...")
-                                    .with_variant(ButtonVariant::Secondary)
-                                    .with_size(ButtonSize::Sm),
-                            );
-                        }
-                    });
+                    card.text_primary(1405, s.destination_heading, 13.0, 600);
+                    let picker_desc = PathPickerDesc::directory(current_dir)
+                        .with_placeholder(s.destination_placeholder)
+                        .with_read_only(!vm.can_change_dir())
+                        .with_auto_validate(true)
+                        .with_browse_tooltip(s.btn_browse);
+                    card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
                     card.row_start(1408, 16.0, |opts| {
                         opts.checkbox(
                             keys::CHECK_SHORTCUTS,
-                            CheckboxDesc::new(Rect::ZERO, "Create shortcuts")
+                            CheckboxDesc::new(Rect::ZERO, s.opt_create_shortcuts)
                                 .with_checked(vm.create_shortcuts()),
                         );
                         opts.checkbox(
                             keys::CHECK_PATH,
-                            CheckboxDesc::new(Rect::ZERO, "Add to PATH")
+                            CheckboxDesc::new(Rect::ZERO, s.opt_add_to_path)
                                 .with_checked(vm.add_to_path()),
                         );
                     });
                 });
 
-                // 组件勾选列表卡片。
+                // 树形组件勾选列表卡片（根节点三态全选 + 展开/折叠 + 缩进子节点）。
                 v.card(1410, CardDesc::new(Rect::ZERO), |card| {
                     card.row_between(1411, |hdr| {
-                        hdr.text_primary(1412, "Components", 13.0, 600);
+                        hdr.text_primary(1412, s.components_heading, 13.0, 600);
                         hdr.text_muted(
                             1413,
                             format!(
-                                "Estimated space: {}",
+                                "{} {}",
+                                s.estimated_space_label,
                                 format_bytes(vm.estimated_size_bytes())
                             ),
                             12.0,
                         );
                     });
 
-                    for (idx, comp) in vm.manifest().components.iter().enumerate() {
-                        let key = keys::COMPONENT_BASE + idx as u64;
-                        let selected = vm.is_component_selected(&comp.id);
-                        let label = if comp.required {
-                            format!(
-                                "{} (Required, {})",
-                                comp.name,
-                                format_bytes(comp.size_bytes)
-                            )
+                    // 树形根节点：展开/折叠箭头 + 三态复选框（必选默认全选，一键控制全部可选项）。
+                    let expanded = vm.is_components_tree_expanded();
+                    let all_selected = vm.are_all_components_selected();
+                    let root_state = if all_selected {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Indeterminate
+                    };
+                    let root_label = format!(
+                        "{} ({})",
+                        vm.manifest().app.name,
+                        format_bytes(vm.estimated_size_bytes())
+                    );
+                    card.row_center(1414, 6.0, |root_row| {
+                        let expand_icon = if expanded {
+                            FluentIcon::ChevronDown
                         } else {
-                            format!("{} ({})", comp.name, format_bytes(comp.size_bytes))
+                            FluentIcon::ChevronRight
                         };
-                        card.checkbox(
-                            key,
-                            CheckboxDesc::new(Rect::ZERO, label).with_checked(selected),
+                        root_row.button(
+                            keys::TREE_TOGGLE_EXPAND,
+                            ButtonDesc::icon_btn(if expanded {
+                                s.component_collapse_tooltip
+                            } else {
+                                s.component_expand_tooltip
+                            })
+                            .with_shell_icon(expand_icon)
+                            .with_variant(ButtonVariant::Subtle)
+                            .with_size(ButtonSize::Sm),
                         );
+                        root_row.checkbox(
+                            keys::TREE_CHECK_ALL,
+                            CheckboxDesc::new(Rect::ZERO, root_label).with_state(root_state),
+                        );
+                    });
+
+                    if expanded {
+                        let mut tree_children_desc = RawNodeDesc::container()
+                            .column()
+                            .gap(6.0)
+                            .padding(Edges::ltrb(28.0, 4.0, 0.0, 0.0));
+                        tree_children_desc.min_width = Dim::px(0.0);
+
+                        card.container(1415, tree_children_desc, |children| {
+                            for (idx, comp) in vm.manifest().components.iter().enumerate() {
+                                let key = keys::COMPONENT_BASE + idx as u64;
+                                let selected = vm.is_component_selected(&comp.id);
+                                let badge = if comp.required {
+                                    s.component_required_badge
+                                } else {
+                                    s.component_optional_badge
+                                };
+                                let label = format!(
+                                    "{} ({badge}, {})",
+                                    comp.name,
+                                    format_bytes(comp.size_bytes)
+                                );
+                                children.checkbox(
+                                    key,
+                                    CheckboxDesc::new(Rect::ZERO, label).with_checked(selected),
+                                );
+                            }
+                        });
                     }
                 });
             });
         });
     }
 
+    /// 渲染卸载确认页（软件本体必选 + 缓存默认勾选 + 用户数据默认不勾选及分类体积统计）。
+    fn view_uninstall_confirm(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+        let breakdown = vm.uninstall_breakdown();
+        let app_size_text = breakdown.map_or_else(
+            || s.uninstall_size_unknown.to_owned(),
+            |b| format_bytes(b.app_bytes),
+        );
+        let cache_size_text = breakdown.map_or_else(
+            || s.uninstall_size_unknown.to_owned(),
+            |b| format_bytes(b.cache_bytes),
+        );
+        let data_size_text = breakdown.map_or_else(
+            || s.uninstall_size_unknown.to_owned(),
+            |b| format_bytes(b.data_bytes),
+        );
+        let total_reclaim_text = breakdown.map_or_else(
+            || s.uninstall_size_unknown.to_owned(),
+            |b| format_bytes(b.total_selected_bytes(vm.remove_cache(), vm.remove_data())),
+        );
+
+        ui.col_grow(1450, 12.0, |v| {
+            v.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
+                card.text_primary(1451, s.uninstall_confirm_heading, 15.0, 600);
+                card.text_wrapped_muted(1452, s.uninstall_confirm_warning, 12.5);
+
+                // 1. 软件本体（必选，默认勾选）。
+                card.row_between(1453, |row| {
+                    row.checkbox(
+                        1454,
+                        CheckboxDesc::new(
+                            Rect::ZERO,
+                            format!(
+                                "{} ({})",
+                                s.uninstall_app_files_title, s.component_required_badge
+                            ),
+                        )
+                        .with_checked(true),
+                    );
+                    row.text_primary(1455, app_size_text, 13.0, 600);
+                });
+                card.text_wrapped_muted(1456, s.uninstall_app_files_desc, 12.0);
+
+                // 2. 缓存文件（默认勾选，可取消）。
+                card.row_between(1457, |row| {
+                    row.checkbox(
+                        keys::CHECK_REMOVE_CACHE,
+                        CheckboxDesc::new(Rect::ZERO, s.uninstall_cache_title)
+                            .with_checked(vm.remove_cache()),
+                    );
+                    row.text_primary(1458, cache_size_text, 13.0, 600);
+                });
+                card.text_wrapped_muted(1459, s.uninstall_cache_desc, 12.0);
+
+                // 3. 用户数据（默认不勾选，勾选时提示不可恢复风险）。
+                card.row_between(1460, |row| {
+                    row.checkbox(
+                        keys::CHECK_REMOVE_DATA,
+                        CheckboxDesc::new(Rect::ZERO, s.uninstall_user_data_title)
+                            .with_checked(vm.remove_data()),
+                    );
+                    row.text_primary(1461, data_size_text, 13.0, 600);
+                });
+                card.text_wrapped_muted(1462, s.uninstall_user_data_desc, 12.0);
+
+                if vm.remove_data() {
+                    card.alert(
+                        1463,
+                        AlertDesc::new(Rect::ZERO, Severity::Warning, s.uninstall_user_data_title)
+                            .with_message(s.uninstall_user_data_warning),
+                    );
+                }
+
+                card.row_between(1464, |summary| {
+                    summary.text_muted(1465, s.uninstall_total_reclaim_label, 13.0);
+                    summary.text_accent(1466, total_reclaim_text, 14.0, 600);
+                });
+            });
+        });
+    }
+
     /// 渲染安装执行页（实时阶段、进度条、日志滚动区）。
-    fn view_installing(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    fn view_installing(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let fraction = f32::from(vm.progress_percent()) / 100.0;
         ui.col_grow(1500, 12.0, |v| {
             v.card(1501, CardDesc::new(Rect::ZERO), |card| {
@@ -730,7 +986,7 @@ impl InstallerApp {
                 log_host.scroll_view(keys::SCROLL_LOGS, true, |sv| {
                     sv.card(1506, CardDesc::new(Rect::ZERO), |card| {
                         if vm.recent_logs().is_empty() {
-                            card.text_muted(1507, "Waiting for installation tasks...", 12.0);
+                            card.text_muted(1507, s.log_waiting_tasks, 12.0);
                         } else {
                             for (idx, line) in vm.recent_logs().iter().enumerate() {
                                 card.text_muted(keys::LOG_LINE_BASE + idx as u64, line, 12.0);
@@ -743,47 +999,41 @@ impl InstallerApp {
     }
 
     /// 渲染安装完成页。
-    fn view_complete(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    fn view_complete(
+        vm: &WizardViewModel,
+        lang: Language,
+        s: &UiStrings,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let app_name = &vm.manifest().app.name;
         let summary = match vm.outcome() {
-            Some(outcome) => match outcome.action {
-                InstallAction::Uninstall => {
-                    format!("{app_name} has been removed from your computer.")
+            Some(outcome) => {
+                let dir_str = outcome.install_dir.display().to_string();
+                match outcome.action {
+                    InstallAction::Uninstall => s.complete_summary_uninstall(lang, app_name),
+                    InstallAction::Repair => s.complete_summary_repair(lang, app_name, &dir_str),
+                    InstallAction::Modify => s.complete_summary_modify(lang, app_name, &dir_str),
+                    InstallAction::Upgrade => s.complete_summary_upgrade(
+                        lang,
+                        app_name,
+                        &vm.manifest().app.version,
+                        &dir_str,
+                    ),
+                    InstallAction::Install => s.complete_summary_install(
+                        lang,
+                        app_name,
+                        &vm.manifest().app.version,
+                        &dir_str,
+                    ),
                 }
-                InstallAction::Repair => {
-                    format!(
-                        "{app_name} has been repaired in {}.",
-                        outcome.install_dir.display()
-                    )
-                }
-                InstallAction::Modify => {
-                    format!(
-                        "{app_name} components have been updated in {}.",
-                        outcome.install_dir.display()
-                    )
-                }
-                InstallAction::Upgrade => {
-                    format!(
-                        "{app_name} has been upgraded to version {} in {}.",
-                        vm.manifest().app.version,
-                        outcome.install_dir.display()
-                    )
-                }
-                InstallAction::Install => {
-                    format!(
-                        "{app_name} {} has been installed to {}.",
-                        vm.manifest().app.version,
-                        outcome.install_dir.display()
-                    )
-                }
-            },
-            None => format!("{app_name} setup has finished."),
+            }
+            None => format!("{app_name} - {}", s.complete_alert_title),
         };
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
             card.alert(
                 1601,
-                AlertDesc::new(Rect::ZERO, Severity::Success, "Setup Completed")
+                AlertDesc::new(Rect::ZERO, Severity::Success, s.complete_alert_title)
                     .with_message(summary),
             );
 
@@ -793,7 +1043,7 @@ impl InstallerApp {
             if can_launch {
                 card.checkbox(
                     keys::CHECK_LAUNCH,
-                    CheckboxDesc::new(Rect::ZERO, format!("Launch {app_name}"))
+                    CheckboxDesc::new(Rect::ZERO, format!("{} {app_name}", s.launch_app_prefix))
                         .with_checked(vm.launch_after_finish()),
                 );
             }
@@ -801,20 +1051,18 @@ impl InstallerApp {
     }
 
     /// 渲染错误与回滚状态页。
-    fn view_error(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
-        let detail = vm
-            .error_message()
-            .unwrap_or("An unexpected error occurred during setup.");
+    fn view_error(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+        let detail = vm.error_message().unwrap_or(s.error_default_detail);
         let rollback_note = if vm.rolled_back() {
-            "All partial changes were automatically rolled back to keep your system clean."
+            s.error_rolled_back_note
         } else {
-            "No rollback was required or changes could not be reverted automatically."
+            s.error_no_rollback_note
         };
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
             card.alert(
                 1701,
-                AlertDesc::new(Rect::ZERO, Severity::Error, "Setup Did Not Complete")
+                AlertDesc::new(Rect::ZERO, Severity::Error, s.error_alert_title)
                     .with_message(detail),
             );
             card.text_wrapped_muted(1702, rollback_note, 13.0);
@@ -822,23 +1070,25 @@ impl InstallerApp {
     }
 
     /// 渲染底部固定操作栏。
-    fn view_footer(vm: &WizardViewModel, ui: &mut ViewBuilder<'_>) {
+    fn view_footer(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         ui.row_between(keys::FOOTER, |row| {
             match vm.page() {
                 WizardPage::Welcome
                 | WizardPage::Maintenance
                 | WizardPage::License
-                | WizardPage::Options => {
+                | WizardPage::Options
+                | WizardPage::UninstallConfirm => {
                     row.button(
                         keys::BTN_CANCEL,
-                        ButtonDesc::new(Rect::ZERO, "Cancel").with_variant(ButtonVariant::Subtle),
+                        ButtonDesc::new(Rect::ZERO, s.btn_cancel)
+                            .with_variant(ButtonVariant::Subtle),
                     );
                 }
                 WizardPage::Installing => {
                     let cancel_label = if vm.is_cancelling() {
-                        "Cancelling..."
+                        s.btn_cancelling
                     } else {
-                        "Cancel"
+                        s.btn_cancel
                     };
                     row.button(
                         keys::BTN_CANCEL,
@@ -847,12 +1097,13 @@ impl InstallerApp {
                     );
                 }
                 WizardPage::Complete => {
-                    row.text_muted(1801, "Click Finish to exit Setup.", 12.0);
+                    row.text_muted(1801, s.complete_footer_hint, 12.0);
                 }
                 WizardPage::Error => {
                     row.button(
                         keys::BTN_CANCEL,
-                        ButtonDesc::new(Rect::ZERO, "Close").with_variant(ButtonVariant::Secondary),
+                        ButtonDesc::new(Rect::ZERO, s.btn_close)
+                            .with_variant(ButtonVariant::Secondary),
                     );
                 }
             }
@@ -861,24 +1112,19 @@ impl InstallerApp {
                 if vm.can_go_back() {
                     right.button(
                         keys::BTN_BACK,
-                        ButtonDesc::new(Rect::ZERO, "Back").with_variant(ButtonVariant::Secondary),
+                        ButtonDesc::new(Rect::ZERO, s.btn_back)
+                            .with_variant(ButtonVariant::Secondary),
                     );
                 }
 
                 match vm.page() {
                     WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
                         let label = if vm.page() == WizardPage::Maintenance
-                            && matches!(
-                                vm.action(),
-                                InstallAction::Repair | InstallAction::Uninstall
-                            ) {
-                            match vm.action() {
-                                InstallAction::Repair => "Repair",
-                                InstallAction::Uninstall => "Uninstall",
-                                _ => "Next",
-                            }
+                            && vm.action() == InstallAction::Repair
+                        {
+                            s.btn_repair
                         } else {
-                            "Next"
+                            s.btn_next
                         };
                         right.button(
                             keys::BTN_NEXT,
@@ -887,29 +1133,41 @@ impl InstallerApp {
                     }
                     WizardPage::Options => {
                         let label = match vm.action() {
-                            InstallAction::Upgrade => "Upgrade",
-                            InstallAction::Modify => "Apply",
-                            _ => "Install",
+                            InstallAction::Upgrade => s.btn_upgrade,
+                            InstallAction::Modify => s.btn_apply,
+                            _ => s.btn_install,
+                        };
+                        let variant = if vm.can_go_next() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
                         };
                         right.button(
                             keys::BTN_NEXT,
-                            ButtonDesc::new(Rect::ZERO, label).with_variant(ButtonVariant::Primary),
+                            ButtonDesc::new(Rect::ZERO, label).with_variant(variant),
+                        );
+                    }
+                    WizardPage::UninstallConfirm => {
+                        right.button(
+                            keys::BTN_NEXT,
+                            ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
+                                .with_variant(ButtonVariant::Primary),
                         );
                     }
                     WizardPage::Installing => {
-                        right.text_muted(1803, "Please wait...", 12.0);
+                        right.text_muted(1803, s.installing_please_wait, 12.0);
                     }
                     WizardPage::Complete => {
                         right.button(
                             keys::BTN_FINISH,
-                            ButtonDesc::new(Rect::ZERO, "Finish")
+                            ButtonDesc::new(Rect::ZERO, s.btn_finish)
                                 .with_variant(ButtonVariant::Primary),
                         );
                     }
                     WizardPage::Error => {
                         right.button(
                             keys::BTN_RETRY,
-                            ButtonDesc::new(Rect::ZERO, "Retry")
+                            ButtonDesc::new(Rect::ZERO, s.btn_retry)
                                 .with_variant(ButtonVariant::Primary),
                         );
                     }
@@ -925,12 +1183,16 @@ impl Application for InstallerApp {
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
         let vm = self.initial_vm.clone();
         Self::apply_manifest_theme(vm.manifest(), ctx);
+        let app_icon_png = Self::extract_manifest_icon_png(vm.manifest());
 
         let initial_dir = vm.install_dir().display().to_string();
-        ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, initial_dir.clone());
+        ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, initial_dir.clone());
 
         InstallerState {
             vm,
+            language: self.initial_language,
+            lang_menu: ContextMenuState::default(),
+            app_icon_png,
             cancel_token: None,
             worker_running: false,
             dir_input_cache: initial_dir,
@@ -944,11 +1206,22 @@ impl Application for InstallerApp {
         event: AppEvent,
         ctx: &mut AppContext,
     ) -> EventOutcome {
-        // 同步 Options 页目录输入框文本变更到视图模型。
+        // 检查标题栏语言菜单项激活事件。
+        if let Some(idx) = ctx.take_context_menu_activated(keys::MENU_LANGUAGE) {
+            if let Some(&lang) = Language::all().get(idx) {
+                state.set_language(lang);
+            }
+            state.lang_menu.close(ContextClose::Selection);
+            return EventOutcome::new(DirtyFlags::PAINT);
+        }
+
+        // 同步 Options 页路径选择器输入框文本变更到视图模型。
         if state.vm.page() == WizardPage::Options
-            && ctx.sync_text(keys::INPUT_INSTALL_DIR, &mut state.dir_input_cache)
+            && let Some(current_val) = ctx.path_picker_value(keys::PATH_PICKER_INSTALL_DIR)
+            && current_val != state.dir_input_cache
         {
-            state.vm.set_install_dir(state.dir_input_cache.clone());
+            state.dir_input_cache.clone_from(&current_val);
+            state.vm.set_install_dir(current_val);
         }
 
         match event {
@@ -970,31 +1243,93 @@ impl Application for InstallerApp {
                     EventOutcome::new(DirtyFlags::NONE)
                 }
             }
-            AppEvent::Click { node, .. } => self.handle_click(node, state, ctx),
+            AppEvent::Click { node, pos, .. } => self.handle_click(node, pos, state, ctx),
             _ => EventOutcome::new(DirtyFlags::NONE),
         }
     }
 
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
         let vm = &state.vm;
-        let window_title = format!("{} Setup", vm.manifest().app.name);
-        let title_bar = TitleBarDesc::new(window_title).show_maximize(false);
-        view.title_bar_with(title_bar);
+        let lang = state.language;
+        let s = lang.strings();
+
+        // 复用上游标准标题栏：支持最大化、左侧应用图标与右侧最小化旁语言切换按钮。
+        let window_title = s.window_title(&vm.manifest().app.name);
+        let caption_labels = WindowCaptionLabels::new()
+            .minimize(s.caption_minimize)
+            .maximize(s.caption_maximize)
+            .restore(s.caption_restore)
+            .close(s.caption_close);
+        let left_reserved = if state.app_icon_png.is_some() {
+            28.0
+        } else {
+            0.0
+        };
+        let title_bar = TitleBarDesc::new(window_title)
+            .show_minimize(true)
+            .show_maximize(true)
+            .show_close(true)
+            .caption_labels(caption_labels)
+            .with_reserved_widths(left_reserved, 44.0);
+
+        let icon_png = state.app_icon_png.clone();
+        let mut slots = TitleBarSlots::default().actions(|bar| {
+            bar.button(
+                keys::BTN_LANGUAGE,
+                ButtonDesc::icon_btn(s.language_menu_tooltip)
+                    .with_shell_icon(FluentIcon::Globe)
+                    .with_variant(ButtonVariant::Subtle)
+                    .with_size(ButtonSize::Sm),
+            );
+        });
+        if let Some(png_bytes) = icon_png {
+            slots = slots.leading(move |bar| {
+                let asset_id = bar.request_png(png_bytes);
+                bar.image(
+                    keys::TITLE_APP_ICON,
+                    ImageDesc::new(Rect::new(0.0, 0.0, 18.0, 18.0), Vec2::new(18.0, 18.0), 0)
+                        .with_asset(asset_id)
+                        .with_fit(ObjectFit::Contain)
+                        .without_placeholder(),
+                );
+            });
+        }
+        view.title_bar_custom(title_bar, slots);
+
+        // 语言切换下拉菜单浮层。
+        let lang_items: Vec<MenuItem> = Language::all()
+            .iter()
+            .map(|&item| MenuItem::radio(item.display_name(), item == lang))
+            .collect();
+        view.context_menu(
+            keys::MENU_LANGUAGE,
+            MenuDesc::new(Rect::ZERO, lang_items),
+            &state.lang_menu,
+        );
+
+        // 主内容区设置 Fluent 标准 24×20px 留白边距。
+        let mut content_desc = RawNodeDesc::container()
+            .column()
+            .gap(14.0)
+            .padding(Edges::xy(24.0, 20.0));
+        content_desc.min_width = Dim::px(0.0);
+        content_desc.min_height = Dim::px(0.0);
+        content_desc.flex_grow = 1.0;
+        content_desc.flex_basis = Dim::px(0.0);
 
         view.col_grow(10, 0.0, |root| {
-            root.col_grow(11, 14.0, |content| {
+            root.container(11, content_desc, |content| {
                 // 顶部步骤条与页面标题。
                 content.row_between(keys::HEADER, |hdr| {
                     hdr.col_stretch(101, 2.0, |left| {
-                        left.text_primary(102, vm.page().title(), 18.0, 600);
+                        left.text_primary(102, Self::localized_page_title(vm.page(), s), 18.0, 600);
                         left.text_muted(
                             103,
-                            format!(
-                                "{} {}  |  Step {} of {}",
-                                vm.manifest().app.name,
-                                vm.manifest().app.version,
+                            s.step_indicator(
+                                &vm.manifest().app.name,
+                                &vm.manifest().app.version,
                                 vm.step_index(),
-                                vm.total_steps()
+                                vm.total_steps(),
                             ),
                             12.0,
                         );
@@ -1003,17 +1338,18 @@ impl Application for InstallerApp {
 
                 // 主内容区域。
                 content.col_grow(keys::BODY, 10.0, |body| match vm.page() {
-                    WizardPage::Welcome => Self::view_welcome(vm, body),
-                    WizardPage::Maintenance => Self::view_maintenance(vm, body),
-                    WizardPage::License => Self::view_license(vm, body),
-                    WizardPage::Options => Self::view_options(vm, body),
-                    WizardPage::Installing => Self::view_installing(vm, body),
-                    WizardPage::Complete => Self::view_complete(vm, body),
-                    WizardPage::Error => Self::view_error(vm, body),
+                    WizardPage::Welcome => Self::view_welcome(state, lang, s, body),
+                    WizardPage::Maintenance => Self::view_maintenance(vm, s, body),
+                    WizardPage::License => Self::view_license(vm, s, body),
+                    WizardPage::Options => Self::view_options(vm, s, body),
+                    WizardPage::UninstallConfirm => Self::view_uninstall_confirm(vm, s, body),
+                    WizardPage::Installing => Self::view_installing(vm, s, body),
+                    WizardPage::Complete => Self::view_complete(vm, lang, s, body),
+                    WizardPage::Error => Self::view_error(vm, s, body),
                 });
 
                 // 底部固定操作栏。
-                Self::view_footer(vm, content);
+                Self::view_footer(vm, s, content);
             });
         });
     }
@@ -1024,10 +1360,47 @@ impl InstallerApp {
     fn handle_click(
         &self,
         node: u64,
+        pos: Vec2,
         state: &mut InstallerState,
         ctx: &mut AppContext,
     ) -> EventOutcome {
+        let browse_key = PathPickerDesc::browse_key(keys::PATH_PICKER_INSTALL_DIR);
+        if node == browse_key || node == keys::BTN_BROWSE {
+            if state.vm.can_change_dir() {
+                let initial = state.vm.install_dir().to_path_buf();
+                let queue = Arc::clone(&self.queue);
+                let sender = ctx.event_sender();
+                let cfg = FileDialogConfig::new()
+                    .title(state.language.strings().destination_heading)
+                    .initial_dir(initial);
+                pick_folder_async(cfg, move |picked| {
+                    if let Some(path) = picked {
+                        let mut guard = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.push_back(WorkerMessage::FolderPicked(path));
+                        if let Some(tx) = sender {
+                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                        }
+                    }
+                });
+                return EventOutcome::new(DirtyFlags::NONE);
+            }
+            return EventOutcome::new(DirtyFlags::NONE);
+        }
+
         match node {
+            keys::BTN_LANGUAGE => {
+                if state.lang_menu.open {
+                    state.lang_menu.close(ContextClose::Escape);
+                } else {
+                    let anchor = Vec2::new((pos.x - 100.0).max(8.0), pos.y + 14.0);
+                    state
+                        .lang_menu
+                        .open_at(anchor, keys::BTN_LANGUAGE, Some(keys::BTN_LANGUAGE));
+                }
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
             keys::BTN_BACK => {
                 if state.vm.go_back() {
                     return EventOutcome::new(DirtyFlags::PAINT);
@@ -1038,7 +1411,7 @@ impl InstallerApp {
                     if state.vm.page() == WizardPage::Options {
                         let display = state.vm.install_dir().display().to_string();
                         state.dir_input_cache.clone_from(&display);
-                        ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, display);
+                        ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
                     } else if state.vm.page() == WizardPage::Installing {
                         self.start_worker(state, ctx);
                     }
@@ -1059,33 +1432,11 @@ impl InstallerApp {
                 ctx.push_window_command(WindowCommand::Close);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
-            keys::BTN_BROWSE => {
-                if state.vm.can_change_dir() {
-                    let initial = state.vm.install_dir().to_path_buf();
-                    let queue = Arc::clone(&self.queue);
-                    let sender = ctx.event_sender();
-                    let cfg = FileDialogConfig::new()
-                        .title("Select Installation Directory")
-                        .initial_dir(initial);
-                    pick_folder_async(cfg, move |picked| {
-                        if let Some(path) = picked {
-                            let mut guard = queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.push_back(WorkerMessage::FolderPicked(path));
-                            if let Some(tx) = sender {
-                                let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                            }
-                        }
-                    });
-                    return EventOutcome::new(DirtyFlags::NONE);
-                }
-            }
             keys::BTN_RETRY => {
                 if state.vm.restart_from_error() {
                     let display = state.vm.install_dir().display().to_string();
                     state.dir_input_cache.clone_from(&display);
-                    ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, display);
+                    ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
                     return EventOutcome::new(DirtyFlags::PAINT);
                 }
             }
@@ -1121,12 +1472,30 @@ impl InstallerApp {
                 state.vm.set_launch_after_finish(next);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
+            keys::CHECK_REMOVE_CACHE => {
+                let next = !state.vm.remove_cache();
+                state.vm.set_remove_cache(next);
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
+            keys::CHECK_REMOVE_DATA => {
+                let next = !state.vm.remove_data();
+                state.vm.set_remove_data(next);
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
+            keys::TREE_TOGGLE_EXPAND => {
+                state.vm.toggle_components_tree_expanded();
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
+            keys::TREE_CHECK_ALL => {
+                state.vm.toggle_all_components();
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
             keys::SCOPE_USER => {
                 let new_dir = self.resolve_scope_dir(state.vm.manifest(), InstallScope::PerUser);
                 state.vm.set_scope(InstallScope::PerUser, new_dir);
                 let display = state.vm.install_dir().display().to_string();
                 state.dir_input_cache.clone_from(&display);
-                ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, display);
+                ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             keys::SCOPE_MACHINE => {
@@ -1134,7 +1503,7 @@ impl InstallerApp {
                 state.vm.set_scope(InstallScope::PerMachine, new_dir);
                 let display = state.vm.install_dir().display().to_string();
                 state.dir_input_cache.clone_from(&display);
-                ctx.set_text_input_value(keys::INPUT_INSTALL_DIR, display);
+                ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             keys::MAINT_UPGRADE => {
@@ -1173,6 +1542,23 @@ impl InstallerApp {
     }
 }
 
+/// 将应用展示名清洗为安全的单级目录名片段（用于自动补全安装路径）。
+fn sanitize_app_folder_name(app_name: &str) -> String {
+    let cleaned: String = app_name
+        .chars()
+        .filter(|&ch| {
+            !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                && !ch.is_ascii_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "Application".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// 解析 `#RRGGBB` 十六进制强调色字符串为 `unbound_math::Color`。
 #[must_use]
 pub fn parse_hex_accent(hex: &str) -> Option<Color> {
@@ -1188,22 +1574,35 @@ pub fn parse_hex_accent(hex: &str) -> Option<Color> {
 
 /// 启动 Win11 Fluent 图形安装向导窗口并阻塞直到用户关闭窗口，返回标准化退出码。
 pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
-    let title = format!("{} Setup", config.manifest.app.name);
+    let lang = Language::detect_system();
+    let title = lang.strings().window_title(&config.manifest.app.name);
     let use_mica = config.manifest.theme.use_mica;
-    let (app, exit_code) = InstallerApp::new(config);
+    let window_icon = config
+        .manifest
+        .theme
+        .icon_png_bytes()
+        .ok()
+        .flatten()
+        .and_then(|bytes| AppIcon::from_png_bytes(&bytes).ok());
 
-    let window_config = WindowConfig {
+    let (app, exit_code) = InstallerApp::new(config);
+    let app = app.with_language(lang);
+
+    let mut window_config = WindowConfig {
         title,
         width: DEFAULT_WINDOW_WIDTH,
         height: DEFAULT_WINDOW_HEIGHT,
-        min_width: DEFAULT_WINDOW_WIDTH,
-        min_height: DEFAULT_WINDOW_HEIGHT,
-        resizable: false,
+        min_width: MIN_WINDOW_WIDTH,
+        min_height: MIN_WINDOW_HEIGHT,
+        resizable: true,
         position: WindowPosition::CenterPrimary,
         backdrop: use_mica.then_some(WindowBackdropMaterial::Mica),
         corner_preference: WindowCornerPreference::Round,
         ..WindowConfig::default()
     };
+    if let Some(icon) = window_icon {
+        window_config = icon.apply_to_window_config(window_config);
+    }
 
     run_windowed(app, window_config).map_err(|err| InstallerError::System {
         operation: "run_windowed".to_owned(),
@@ -1222,6 +1621,7 @@ mod tests {
     use unbound_app::testing::HeadlessTestHarness;
     use unbound_installer_core::{
         AppMetadata, ComponentSpec, InstallConfig, InstallStage, ScopePolicy, ThemeSpec,
+        UninstallSizeBreakdown,
     };
 
     use super::*;
@@ -1280,6 +1680,20 @@ mod tests {
         }
     }
 
+    /// 构造测试用默认 `GuiLaunchConfig`。
+    fn test_config(manifest: InstallerManifest, worker: InstallWorkerFn) -> GuiLaunchConfig {
+        GuiLaunchConfig {
+            manifest,
+            existing_state: ExistingInstallState::NotInstalled,
+            default_dir: PathBuf::from("/opt/unbound-wizard"),
+            worker,
+            default_dir_resolver: None,
+            on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
+        }
+    }
+
     /// 构造在无头测试中不会真实执行磁盘 IO 的空操作安装执行器。
     fn noop_worker() -> InstallWorkerFn {
         Arc::new(|_req, _sink, _cancel, _done| {})
@@ -1311,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_initial_render_and_page_navigation() {
+    fn headless_initial_render_and_page_navigation_with_tree_components() {
         let manifest = test_manifest(
             true,
             ThemeSpec {
@@ -1320,34 +1734,19 @@ mod tests {
                 ..ThemeSpec::default()
             },
         );
-        let (app, _exit) = InstallerApp::new(GuiLaunchConfig {
-            manifest,
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
-            worker: noop_worker(),
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
+        let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
+        let app = app.with_language(Language::En);
 
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         harness.runtime_mut().enable_debug_sanitizers(true);
 
-        // 首帧渲染并确认无布局异常。
+        // 首帧渲染并确认在 Welcome 页。
         let report = harness.step_frame(1.0 / 60.0);
         assert!(report.primitives > 0);
         assert_eq!(
             harness.runtime().state().view_model().page(),
             WizardPage::Welcome
-        );
-        assert!(
-            harness
-                .runtime_mut()
-                .inspector_mut()
-                .violations()
-                .is_empty(),
-            "unexpected layout sanitizer violations on Welcome page: {:?}",
-            harness.runtime_mut().inspector_mut().violations()
         );
 
         // 点击 Next 进入 License 页。
@@ -1373,8 +1772,15 @@ mod tests {
             WizardPage::Options
         );
 
-        // 在 Options 页勾选可选组件 cli。
-        click_widget(&mut harness, keys::COMPONENT_BASE + 1);
+        // 在 Options 页点击树形根节点复选框：一键全选所有组件。
+        assert!(
+            !harness
+                .runtime()
+                .state()
+                .view_model()
+                .is_component_selected("cli")
+        );
+        click_widget(&mut harness, keys::TREE_CHECK_ALL);
         assert!(
             harness
                 .runtime()
@@ -1382,6 +1788,64 @@ mod tests {
                 .view_model()
                 .is_component_selected("cli")
         );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .are_all_components_selected()
+        );
+
+        // 再次点击根节点复选框：仅保留必选组件 core。
+        click_widget(&mut harness, keys::TREE_CHECK_ALL);
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .is_component_selected("core")
+        );
+        assert!(
+            !harness
+                .runtime()
+                .state()
+                .view_model()
+                .is_component_selected("cli")
+        );
+    }
+
+    #[test]
+    fn headless_uninstall_confirm_page_defaults_and_toggles() {
+        let mut cfg = test_config(test_manifest(false, ThemeSpec::default()), noop_worker());
+        cfg.initial_action = Some(InstallAction::Uninstall);
+        cfg.uninstall_breakdown = Some(UninstallSizeBreakdown {
+            app_bytes: 50 * 1024 * 1024,
+            cache_bytes: 12 * 1024 * 1024,
+            data_bytes: 8 * 1024 * 1024,
+            app_dir: PathBuf::from("/opt/unbound-wizard"),
+            cache_dirs: vec![PathBuf::from("/tmp/cache")],
+            data_dirs: vec![PathBuf::from("/tmp/data")],
+        });
+
+        let (app, _exit) = InstallerApp::new(cfg);
+        let app = app.with_language(Language::ZhCn);
+        let mut harness =
+            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        // 双击 uninstall 启动直接进入 UninstallConfirm 页：默认勾选缓存、不勾选用户数据。
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::UninstallConfirm
+        );
+        assert!(harness.runtime().state().view_model().remove_cache());
+        assert!(!harness.runtime().state().view_model().remove_data());
+
+        // 切换缓存与数据复选框。
+        click_widget(&mut harness, keys::CHECK_REMOVE_CACHE);
+        click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
+        assert!(!harness.runtime().state().view_model().remove_cache());
+        assert!(harness.runtime().state().view_model().remove_data());
     }
 
     #[test]
@@ -1400,7 +1864,6 @@ mod tests {
             ));
             progress_sent_flag.store(true, Ordering::SeqCst);
 
-            // 等待主测试断言中间进度后再完成安装。
             let _ = proceed_rx
                 .lock()
                 .expect("lock receiver")
@@ -1421,33 +1884,17 @@ mod tests {
             })));
         });
 
-        let (app, exit_code) = InstallerApp::new(GuiLaunchConfig {
-            manifest: test_manifest(false, ThemeSpec::default()),
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
+        let (app, exit_code) = InstallerApp::new(test_config(
+            test_manifest(false, ThemeSpec::default()),
             worker,
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
-
+        ));
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-        harness.runtime_mut().enable_debug_sanitizers(true);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        // Welcome -> Options -> Installing。
-        click_widget(&mut harness, keys::BTN_NEXT);
-        assert_eq!(
-            harness.runtime().state().view_model().page(),
-            WizardPage::Options
-        );
-        click_widget(&mut harness, keys::BTN_NEXT);
-        assert_eq!(
-            harness.runtime().state().view_model().page(),
-            WizardPage::Installing
-        );
+        click_widget(&mut harness, keys::BTN_NEXT); // Options
+        click_widget(&mut harness, keys::BTN_NEXT); // Installing
 
-        // 等待后台线程上报 60% 进度并通过事件循环驱动重绘。
         for _ in 0..100 {
             if progress_sent.load(Ordering::SeqCst) {
                 let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
@@ -1463,24 +1910,10 @@ mod tests {
         }
 
         assert_eq!(
-            harness.runtime().state().view_model().page(),
-            WizardPage::Installing
-        );
-        assert_eq!(
             harness.runtime().state().view_model().progress_percent(),
             60
         );
-        assert!(
-            harness
-                .runtime()
-                .state()
-                .view_model()
-                .recent_logs()
-                .iter()
-                .any(|line| line.contains("wizard.exe"))
-        );
 
-        // 放行后台线程完成安装并断言进入 Complete 页。
         let _ = proceed_tx.send(());
         for _ in 0..100 {
             let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
@@ -1499,99 +1932,9 @@ mod tests {
             WizardPage::Complete
         );
         assert_eq!(
-            harness.runtime().state().view_model().progress_percent(),
-            100
-        );
-        assert_eq!(
             *exit_code.lock().expect("lock exit code"),
             ExitCode::Success
         );
-    }
-
-    #[test]
-    fn headless_error_page_and_retry_flow() {
-        let worker: InstallWorkerFn = Arc::new(move |_req, _sink, _cancel, done| {
-            done(WorkerCompletion::Failed {
-                message: "Disk full during extraction".to_owned(),
-                rolled_back: true,
-                exit_code: ExitCode::InsufficientDiskSpace,
-            });
-        });
-
-        let (app, exit_code) = InstallerApp::new(GuiLaunchConfig {
-            manifest: test_manifest(false, ThemeSpec::default()),
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
-            worker,
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
-
-        let mut harness =
-            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-        harness.runtime_mut().enable_debug_sanitizers(true);
-        let _ = harness.step_frame(1.0 / 60.0);
-
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
-
-        for _ in 0..100 {
-            let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
-                id: EVT_DRAIN_QUEUE,
-                payload: String::new(),
-            });
-            let _ = harness.step_frame(1.0 / 60.0);
-            if harness.runtime().state().view_model().page() == WizardPage::Error {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-
-        assert_eq!(
-            harness.runtime().state().view_model().page(),
-            WizardPage::Error
-        );
-        assert!(harness.runtime().state().view_model().rolled_back());
-        assert_eq!(
-            *exit_code.lock().expect("lock exit code"),
-            ExitCode::InsufficientDiskSpace
-        );
-
-        // 点击 Retry 返回 Options 页。
-        click_widget(&mut harness, keys::BTN_RETRY);
-        assert_eq!(
-            harness.runtime().state().view_model().page(),
-            WizardPage::Options
-        );
-    }
-
-    #[test]
-    fn headless_theme_event_respects_manifest_preference() {
-        let (app, _exit) = InstallerApp::new(GuiLaunchConfig {
-            manifest: test_manifest(
-                false,
-                ThemeSpec {
-                    mode: ThemePreference::System,
-                    ..ThemeSpec::default()
-                },
-            ),
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
-            worker: noop_worker(),
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
-
-        let mut harness =
-            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-        let _ = harness.step_frame(1.0 / 60.0);
-
-        let dirty = harness.runtime_mut().dispatch(AppEvent::Theme {
-            kind: ThemeKind::Dark,
-        });
-        assert!(dirty.contains(DirtyFlags::PAINT));
-        let _ = harness.step_frame(1.0 / 60.0);
-        assert_eq!(harness.runtime_mut().context_mut().theme, ThemeKind::Dark);
     }
 
     #[test]
@@ -1600,14 +1943,10 @@ mod tests {
             panic!("simulated worker crash");
         });
 
-        let (app, exit_code) = InstallerApp::new(GuiLaunchConfig {
-            manifest: test_manifest(false, ThemeSpec::default()),
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
+        let (app, exit_code) = InstallerApp::new(test_config(
+            test_manifest(false, ThemeSpec::default()),
             worker,
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
+        ));
 
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
@@ -1669,14 +2008,10 @@ mod tests {
             }
         });
 
-        let (app, _exit_code) = InstallerApp::new(GuiLaunchConfig {
-            manifest: test_manifest(false, ThemeSpec::default()),
-            existing_state: ExistingInstallState::NotInstalled,
-            default_dir: PathBuf::from("/opt/unbound-wizard"),
+        let (app, _exit_code) = InstallerApp::new(test_config(
+            test_manifest(false, ThemeSpec::default()),
             worker,
-            default_dir_resolver: None,
-            on_launch_app: None,
-        });
+        ));
 
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);

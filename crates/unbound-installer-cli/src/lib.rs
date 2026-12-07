@@ -94,6 +94,10 @@ pub struct PackArgs {
     #[arg(long, value_name = "STUB_EXE")]
     pub stub: Option<PathBuf>,
 
+    /// 可选应用图标文件路径（支持 `.png` 或 `.ico`；Windows 上同时注入 PE Stub 图标资源）。
+    #[arg(long, value_name = "ICON")]
+    pub icon: Option<PathBuf>,
+
     /// Zstd 压缩级别（1..=22）。
     #[arg(
         long,
@@ -240,7 +244,10 @@ pub fn cmd_validate(manifest_path: &Path) -> Result<InstallerManifest> {
 /// 执行 `pack` 命令：打包 `UPKG` 并在提供 `--sign-hook` 时触发外部签名钩子。
 pub fn cmd_pack(args: &PackArgs) -> Result<PackSummary> {
     let manifest = cmd_validate(&args.manifest)?;
-    let packer = UpkgPacker::new().with_compression_level(args.level)?;
+    let mut packer = UpkgPacker::new().with_compression_level(args.level)?;
+    if let Some(icon_path) = &args.icon {
+        packer = packer.with_icon_path(icon_path)?;
+    }
     let summary = packer.pack(args.stub.as_deref(), &manifest, &args.source, &args.output)?;
 
     if let Some(hook_cmd) = &args.sign_hook {
@@ -404,6 +411,7 @@ mod tests {
             source: source_dir.clone(),
             output: package_path.clone(),
             stub: None,
+            icon: None,
             level: 3,
             sign_hook,
         };
@@ -464,5 +472,57 @@ mod tests {
         let bad_path = tmp.path().join("bad.toml");
         fs::write(&bad_path, "schema_version = 99\n").expect("write bad toml");
         assert!(cmd_validate(&bad_path).is_err());
+    }
+
+    #[test]
+    fn pack_cli_embeds_png_icon_for_zero_decompression_read() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest_path = tmp.path().join("installer.toml");
+        let source_dir = tmp.path().join("payload");
+        let icon_path = tmp.path().join("app.png");
+        let package_path = tmp.path().join("icon-demo.upkg");
+        fs::create_dir_all(&source_dir).expect("create payload dir");
+        fs::write(source_dir.join("demo.exe"), b"binary").expect("write binary");
+
+        // 构造最小合法 PNG 头（含 32x32 IHDR）。
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&32u32.to_be_bytes());
+        png_bytes.extend_from_slice(&32u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(&icon_path, &png_bytes).expect("write png icon");
+
+        cmd_init(&InitArgs {
+            output: manifest_path.clone(),
+            app_id: "com.unbound.icon".to_owned(),
+            name: "Icon Demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        })
+        .expect("init manifest");
+
+        let cli = Cli::try_parse_from([
+            "unbound-installer-cli",
+            "pack",
+            "--manifest",
+            manifest_path.to_str().expect("utf8"),
+            "--source",
+            source_dir.to_str().expect("utf8"),
+            "--output",
+            package_path.to_str().expect("utf8"),
+            "--icon",
+            icon_path.to_str().expect("utf8"),
+        ])
+        .expect("parse pack with --icon");
+        let out = run_cli(cli).expect("run pack with --icon");
+        assert!(out.contains("Packed"));
+
+        let reader = UpkgReader::open(&package_path).expect("open package");
+        reader.verify_integrity().expect("verify integrity");
+        assert_eq!(
+            reader.icon_png_bytes().expect("decode icon"),
+            Some(png_bytes)
+        );
     }
 }

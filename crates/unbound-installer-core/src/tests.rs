@@ -57,6 +57,11 @@ impl StubSystem {
             "/virtual/users/alice/AppData/Local".to_owned(),
         );
         env.insert(
+            "APPDATA".to_owned(),
+            "/virtual/users/alice/AppData/Roaming".to_owned(),
+        );
+        env.insert("HOME".to_owned(), "/virtual/users/alice".to_owned());
+        env.insert(
             "PROGRAMFILES".to_owned(),
             "/virtual/ProgramFiles".to_owned(),
         );
@@ -376,6 +381,16 @@ impl SystemAdapter for StubSystem {
             })
         })
     }
+
+    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+        Ok(self.with_state(|s| {
+            s.files
+                .iter()
+                .filter(|(file_path, _)| *file_path == path || file_path.starts_with(path))
+                .map(|(_, data)| data.len() as u64)
+                .fold(0u64, u64::saturating_add)
+        }))
+    }
 }
 
 /// 内存载荷源替身，按组件前缀将预置虚拟文件写入 StubSystem。
@@ -497,6 +512,8 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 1024,
             register_uninstaller: true,
             running_processes: vec!["demo.exe".to_owned()],
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         },
         components: vec![
             ComponentSpec {
@@ -590,6 +607,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             welcome_title: Some("Welcome to Demo App".to_owned()),
             welcome_subtitle: None,
             use_mica: true,
+            icon_png_base64: None,
         },
     }
 }
@@ -997,4 +1015,153 @@ fn runtime_cli_args_parses_flags_and_rejects_conflicts() {
     let err = RuntimeCliArgs::parse_args(["--uninstall", "--repair"])
         .expect_err("expected conflicting actions error");
     assert_eq!(err.exit_code(), ExitCode::InvalidArguments);
+}
+
+#[test]
+fn theme_icon_png_base64_roundtrip_and_invalid_rejected() {
+    let mut theme = ThemeSpec::default();
+    assert_eq!(theme.icon_png_bytes().expect("empty icon"), None);
+
+    let sample_png = [
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0xFE, 0xFF,
+    ];
+    theme.set_icon_png_bytes(&sample_png);
+    assert!(theme.icon_png_base64.is_some());
+    assert_eq!(
+        theme.icon_png_bytes().expect("decode png"),
+        Some(sample_png.to_vec())
+    );
+
+    theme.icon_png_base64 = Some("not-valid-base64!!!".to_owned());
+    let err = theme
+        .icon_png_bytes()
+        .expect_err("invalid base64 must fail");
+    assert!(matches!(err, InstallerError::ManifestValidation(_)));
+}
+
+#[test]
+fn legacy_receipt_without_data_and_cache_dirs_deserializes() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "app_id": "com.example.legacy",
+        "app_name": "Legacy App",
+        "version": "1.0.0",
+        "scope": "per_user",
+        "install_dir": "/virtual/legacy",
+        "installed_components": ["core"],
+        "installed_files": ["/virtual/legacy/app.exe"],
+        "shortcuts": [],
+        "path_entries": [],
+        "file_associations": [],
+        "registry_entries": [],
+        "arp_registered": true,
+        "uninstaller_path": "/virtual/legacy/uninstall.exe"
+    }"#;
+    let receipt: InstallReceipt =
+        serde_json::from_str(legacy_json).expect("deserialize legacy receipt");
+    assert!(receipt.data_dirs.is_empty());
+    assert!(receipt.cache_dirs.is_empty());
+}
+
+#[test]
+fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.install.data_dirs = vec!["%APPDATA%/{app_id}/data".to_owned()];
+    manifest.install.cache_dirs = vec!["%LOCALAPPDATA%/{app_id}/cache".to_owned()];
+    // 将组件声明大小故意设为较小值，验证 ARP 以实际磁盘写入总大小为准。
+    for comp in &mut manifest.components {
+        comp.size_bytes = 64;
+    }
+
+    // 预置既有缓存目录与用户数据目录文件。
+    let cache_dir = PathBuf::from("/virtual/users/alice/AppData/Local/io.unbound.demo/cache");
+    let data_dir = PathBuf::from("/virtual/users/alice/AppData/Roaming/io.unbound.demo/data");
+    sys.write_file(&cache_dir.join("tiles.bin"), &vec![0xAAu8; 4096])
+        .expect("seed cache file");
+    sys.write_file(&data_dir.join("profile.db"), &vec![0xBBu8; 8192])
+        .expect("seed data file");
+
+    let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    payload.files_by_component.insert(
+        "core".to_owned(),
+        vec![("bin/demo.exe".to_owned(), vec![0x11u8; 10 * 1024])],
+    );
+    payload.files_by_component.insert(
+        "cli".to_owned(),
+        vec![("bin/demo-cli.exe".to_owned(), vec![0x22u8; 6 * 1024])],
+    );
+
+    let req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    let outcome = engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install succeeds");
+    let receipt = outcome.receipt.expect("receipt persisted");
+    assert_eq!(receipt.cache_dirs, vec![cache_dir.clone()]);
+    assert_eq!(receipt.data_dirs, vec![data_dir.clone()]);
+
+    // 验证阶段 8 注册的 ARP 估算大小包含实际安装文件 + 既有缓存 + 既有数据目录（远大于声明的 128B）。
+    let arp = sys
+        .with_state(|s| {
+            s.arp_entries
+                .get(&(InstallScope::PerUser, manifest.app.id.clone()))
+                .cloned()
+        })
+        .expect("arp registered");
+    assert!(
+        arp.estimated_size_kb >= 28,
+        "expected ARP size >= 28 KiB (16 KiB app + 4 KiB cache + 8 KiB data), got {} KiB",
+        arp.estimated_size_kb
+    );
+
+    // 验证卸载前分类体积统计与 total_selected_bytes。
+    let breakdown = engine
+        .calculate_uninstall_sizes(&outcome.install_dir)
+        .expect("calculate uninstall sizes");
+    assert_eq!(breakdown.app_dir, outcome.install_dir);
+    assert!(breakdown.app_bytes >= 16 * 1024);
+    assert_eq!(breakdown.cache_bytes, 4096);
+    assert_eq!(breakdown.data_bytes, 8192);
+    assert_eq!(
+        breakdown.total_selected_bytes(false, false),
+        breakdown.app_bytes
+    );
+    assert_eq!(
+        breakdown.total_selected_bytes(true, false),
+        breakdown.app_bytes + 4096
+    );
+    assert_eq!(
+        breakdown.total_selected_bytes(true, true),
+        breakdown.app_bytes + 4096 + 8192
+    );
+
+    // 默认卸载请求（remove_cache=true, remove_data=false）：清理缓存但保留用户数据。
+    let default_uninstall =
+        InstallRequest::for_manifest(manifest.clone(), InstallAction::Uninstall);
+    assert!(default_uninstall.remove_cache);
+    assert!(!default_uninstall.remove_data);
+    engine
+        .execute(default_uninstall, None, &NoopProgressSink, &cancel)
+        .expect("default uninstall succeeds");
+    assert!(!sys.path_exists(&cache_dir));
+    assert!(sys.path_exists(&data_dir.join("profile.db")));
+
+    // 重新安装后再执行 remove_data=true 的卸载，验证用户数据目录也被清理。
+    sys.write_file(&cache_dir.join("tiles2.bin"), &vec![0xCCu8; 2048])
+        .expect("reseed cache");
+    let reinstall_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    engine
+        .execute(reinstall_req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("reinstall succeeds");
+    let mut full_uninstall = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    full_uninstall.remove_cache = false;
+    full_uninstall.remove_data = true;
+    engine
+        .execute(full_uninstall, None, &NoopProgressSink, &cancel)
+        .expect("full uninstall succeeds");
+    assert!(sys.path_exists(&cache_dir.join("tiles2.bin")));
+    assert!(!sys.path_exists(&data_dir));
 }

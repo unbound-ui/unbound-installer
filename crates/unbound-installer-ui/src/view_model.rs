@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use unbound_installer_core::{
     ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
     InstallRequest, InstallScope, InstallStage, InstallerManifest, ScopePolicy,
+    UninstallSizeBreakdown,
 };
 
 /// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
@@ -25,6 +26,8 @@ pub enum WizardPage {
     License,
     /// 安装选项页：配置安装范围、目录、快捷方式/PATH 与可选组件。
     Options,
+    /// 卸载确认页：展示软件本体、缓存与用户数据分类大小并确认清理选项。
+    UninstallConfirm,
     /// 安装执行页：实时展示阶段、进度条、最近日志并支持取消。
     Installing,
     /// 完成页：展示成功摘要、可选启动应用勾选项与 Finish 按钮。
@@ -42,6 +45,7 @@ impl WizardPage {
             Self::Maintenance => "Maintenance",
             Self::License => "License Agreement",
             Self::Options => "Installation Options",
+            Self::UninstallConfirm => "Uninstall Confirmation",
             Self::Installing => "Installing",
             Self::Complete => "Complete",
             Self::Error => "Installation Failed",
@@ -90,6 +94,14 @@ pub struct WizardViewModel {
     error_message: Option<String>,
     /// 失败时事务是否已执行回滚。
     rolled_back: bool,
+    /// 卸载时是否一并清理缓存目录（默认 `true`）。
+    remove_cache: bool,
+    /// 卸载时是否一并清理用户数据目录（默认 `false`）。
+    remove_data: bool,
+    /// 可选的卸载前分类磁盘体积明细。
+    uninstall_breakdown: Option<UninstallSizeBreakdown>,
+    /// 树形组件列表是否处于展开状态。
+    components_tree_expanded: bool,
 }
 
 impl WizardViewModel {
@@ -159,9 +171,101 @@ impl WizardViewModel {
             outcome: None,
             error_message: None,
             rolled_back: false,
+            remove_cache: true,
+            remove_data: false,
+            uninstall_breakdown: None,
+            components_tree_expanded: true,
         };
         vm.enforce_component_invariants();
         vm
+    }
+
+    /// 应用启动器指定的初始生命周期动作（例如双击 `uninstall.exe` 时直接切入卸载确认页）。
+    pub fn apply_initial_action(&mut self, action: InstallAction) {
+        self.action = action;
+        if action == InstallAction::Uninstall {
+            self.page = WizardPage::UninstallConfirm;
+            self.stage_label = "Preparing uninstallation...".to_owned();
+        }
+    }
+
+    /// 注入卸载前预计算的分类磁盘体积明细。
+    pub fn set_uninstall_breakdown(&mut self, breakdown: UninstallSizeBreakdown) {
+        self.uninstall_breakdown = Some(breakdown);
+    }
+
+    /// 返回卸载前分类磁盘体积明细引用。
+    #[must_use]
+    pub const fn uninstall_breakdown(&self) -> Option<&UninstallSizeBreakdown> {
+        self.uninstall_breakdown.as_ref()
+    }
+
+    /// 返回卸载时是否清理缓存目录。
+    #[must_use]
+    pub const fn remove_cache(&self) -> bool {
+        self.remove_cache
+    }
+
+    /// 设置卸载时是否清理缓存目录。
+    pub fn set_remove_cache(&mut self, enabled: bool) {
+        self.remove_cache = enabled;
+    }
+
+    /// 返回卸载时是否清理用户数据目录。
+    #[must_use]
+    pub const fn remove_data(&self) -> bool {
+        self.remove_data
+    }
+
+    /// 设置卸载时是否清理用户数据目录。
+    pub fn set_remove_data(&mut self, enabled: bool) {
+        self.remove_data = enabled;
+    }
+
+    /// 返回树形组件列表当前是否展开。
+    #[must_use]
+    pub const fn is_components_tree_expanded(&self) -> bool {
+        self.components_tree_expanded
+    }
+
+    /// 切换树形组件列表的展开/折叠状态。
+    pub fn toggle_components_tree_expanded(&mut self) {
+        self.components_tree_expanded = !self.components_tree_expanded;
+    }
+
+    /// 判断清单中的全部组件是否均已被选中。
+    #[must_use]
+    pub fn are_all_components_selected(&self) -> bool {
+        !self.manifest.components.is_empty()
+            && self
+                .manifest
+                .components
+                .iter()
+                .all(|comp| self.selected_components.contains(&comp.id))
+    }
+
+    /// 点击树形组件根节点复选框：未全选时一键全选，已全选时仅保留必选组件。
+    pub fn toggle_all_components(&mut self) {
+        if self.are_all_components_selected() {
+            self.selected_components.clear();
+            for comp in &self.manifest.components {
+                if comp.required {
+                    self.selected_components.insert(comp.id.clone());
+                }
+            }
+        } else {
+            for comp in &self.manifest.components {
+                self.selected_components.insert(comp.id.clone());
+            }
+        }
+        self.enforce_component_invariants();
+    }
+
+    /// 判断当前安装目录文本是否通过跨平台路径合法性校验。
+    #[must_use]
+    pub fn is_install_dir_valid(&self) -> bool {
+        let raw = self.install_dir.to_string_lossy();
+        unbound_widgets::path_picker::validate_path(&raw).is_ok()
     }
 
     /// 返回当前所在向导页面。
@@ -364,8 +468,9 @@ impl WizardViewModel {
             WizardPage::Maintenance => self.available_maintenance_actions().contains(&self.action),
             WizardPage::License => self.license_accepted,
             WizardPage::Options => {
-                !self.install_dir.as_os_str().is_empty() && !self.selected_components.is_empty()
+                self.is_install_dir_valid() && !self.selected_components.is_empty()
             }
+            WizardPage::UninstallConfirm => true,
             WizardPage::Installing | WizardPage::Complete | WizardPage::Error => false,
         }
     }
@@ -375,7 +480,10 @@ impl WizardViewModel {
     pub const fn can_go_back(&self) -> bool {
         matches!(
             self.page,
-            WizardPage::Maintenance | WizardPage::License | WizardPage::Options
+            WizardPage::Maintenance
+                | WizardPage::License
+                | WizardPage::Options
+                | WizardPage::UninstallConfirm
         )
     }
 
@@ -395,7 +503,8 @@ impl WizardViewModel {
                 }
             }
             WizardPage::Maintenance => match self.action {
-                InstallAction::Uninstall | InstallAction::Repair => WizardPage::Installing,
+                InstallAction::Uninstall => WizardPage::UninstallConfirm,
+                InstallAction::Repair => WizardPage::Installing,
                 InstallAction::Modify => WizardPage::Options,
                 InstallAction::Upgrade | InstallAction::Install => {
                     if self.has_license() {
@@ -406,7 +515,7 @@ impl WizardViewModel {
                 }
             },
             WizardPage::License => WizardPage::Options,
-            WizardPage::Options => WizardPage::Installing,
+            WizardPage::Options | WizardPage::UninstallConfirm => WizardPage::Installing,
             WizardPage::Installing | WizardPage::Complete | WizardPage::Error => return false,
         };
 
@@ -437,6 +546,13 @@ impl WizardViewModel {
                 } else if self.has_license() {
                     WizardPage::License
                 } else if self.requires_maintenance() {
+                    WizardPage::Maintenance
+                } else {
+                    WizardPage::Welcome
+                }
+            }
+            WizardPage::UninstallConfirm => {
+                if self.requires_maintenance() {
                     WizardPage::Maintenance
                 } else {
                     WizardPage::Welcome
@@ -559,6 +675,8 @@ impl WizardViewModel {
             dry_run: false,
             force: false,
             elevation_args: Vec::new(),
+            remove_cache: self.remove_cache,
+            remove_data: self.remove_data,
         }
     }
 
@@ -663,7 +781,10 @@ impl WizardViewModel {
         if self.requires_maintenance() {
             steps.push(WizardPage::Maintenance);
             match self.action {
-                InstallAction::Uninstall | InstallAction::Repair => {}
+                InstallAction::Uninstall => {
+                    steps.push(WizardPage::UninstallConfirm);
+                }
+                InstallAction::Repair => {}
                 InstallAction::Modify => {
                     steps.push(WizardPage::Options);
                 }
@@ -873,6 +994,8 @@ mod tests {
             registry_entries: Vec::new(),
             arp_registered: true,
             uninstaller_path: Some(PathBuf::from("/opt/unbound-demo/uninstall.exe")),
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         }
     }
 
@@ -1006,10 +1129,12 @@ mod tests {
         assert!(vm_modify.go_back());
         assert_eq!(vm_modify.page(), WizardPage::Maintenance);
 
-        // 4. Uninstall 直接进入 Installing，完成后不默认勾选启动应用。
+        // 4. Uninstall 进入 UninstallConfirm 再进入 Installing，完成后不默认勾选启动应用。
         let mut vm_uninst = WizardViewModel::new(sample_manifest(true), state, "/fallback");
         assert!(vm_uninst.go_next());
         vm_uninst.select_maintenance_action(InstallAction::Uninstall);
+        assert!(vm_uninst.go_next());
+        assert_eq!(vm_uninst.page(), WizardPage::UninstallConfirm);
         assert!(vm_uninst.go_next());
         assert_eq!(vm_uninst.page(), WizardPage::Installing);
         vm_uninst.finish_success(InstallOutcome {

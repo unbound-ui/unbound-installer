@@ -496,3 +496,136 @@ fn failed_extraction_cleans_temp_part_files_and_created_subdirs() {
         "unexpected leftover entries: {remaining:?}"
     );
 }
+
+/// 构造包含指定宽高的最小合法 PNG 字节流（用于图标封装与注入测试）。
+fn sample_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(&crate::icon::PNG_MAGIC);
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&width.to_be_bytes());
+    png.extend_from_slice(&height.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png
+}
+
+#[test]
+fn png_to_ico_and_group_icon_resource_layout_valid() {
+    let png_256 = sample_png_bytes(256, 256);
+    let ico = crate::icon::png_to_ico(&png_256).expect("encode 256x256 png-in-ico");
+    assert_eq!(ico.len(), 6 + 16 + png_256.len());
+
+    let frames = crate::icon::parse_ico_frames(&ico).expect("parse encoded ico");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].width, 0);
+    assert_eq!(frames[0].height, 0);
+    assert_eq!(frames[0].bit_count, 32);
+    assert_eq!(frames[0].data, png_256);
+
+    let group_res = crate::icon::build_group_icon_resource(&frames).expect("build group icon");
+    assert_eq!(group_res.len(), 6 + 14);
+    assert_eq!(u16::from_le_bytes([group_res[4], group_res[5]]), 1);
+    // 最后一个 u16 字段为 nID，应为 1。
+    assert_eq!(u16::from_le_bytes([group_res[18], group_res[19]]), 1);
+
+    // 传入 ICO 字节流时也能提取内嵌 PNG 帧。
+    let prepared_from_ico = crate::icon::prepare_icon_bytes(&ico).expect("prepare ico");
+    assert_eq!(prepared_from_ico.png_bytes, Some(png_256));
+
+    // 非法格式应报错。
+    let err = crate::icon::prepare_icon_bytes(b"not-an-icon").expect_err("invalid icon must fail");
+    assert!(matches!(err, InstallerError::InvalidArguments(_)));
+}
+
+#[test]
+fn pack_with_png_icon_embeds_zero_decompression_icon_and_verifies() {
+    let tmp = TempDir::new().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(src_dir.join("core")).expect("create src");
+    fs::write(src_dir.join("core/app.bin"), b"hello-icon-pack").expect("write app.bin");
+
+    let png = sample_png_bytes(64, 64);
+    let out_pkg = tmp.path().join("with-icon.upkg");
+    let manifest = sample_manifest();
+    let packer = UpkgPacker::new()
+        .with_icon_bytes(&png)
+        .expect("configure png icon");
+    packer
+        .pack_with_stub_bytes(b"NON_PE_STUB_HEADER", &manifest, &src_dir, &out_pkg)
+        .expect("pack with icon");
+
+    let reader = UpkgReader::open(&out_pkg).expect("open packed file");
+    reader.verify_integrity().expect("verify integrity");
+    assert_eq!(
+        reader.icon_png_bytes().expect("read embedded png"),
+        Some(png)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW,
+    };
+    use windows::core::PCWSTR;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(src_dir.join("core")).expect("create src");
+    fs::write(src_dir.join("core/app.bin"), b"windows-pe-payload").expect("write payload");
+
+    let current_exe = std::env::current_exe().expect("current test exe");
+    let out_exe = tmp.path().join("setup-with-icon.exe");
+    let png = sample_png_bytes(128, 128);
+    let manifest = sample_manifest();
+
+    let packer = UpkgPacker::new()
+        .with_icon_bytes(&png)
+        .expect("configure png icon");
+    let summary = packer
+        .pack(Some(&current_exe), &manifest, &src_dir, &out_exe)
+        .expect("pack windows PE stub with icon");
+    assert!(summary.stub_bytes > 0);
+
+    // 1. 验证 UPKG 零解压读取与全量 SHA-256 校验 100% 通过。
+    let reader = UpkgReader::open(&out_exe).expect("open icon-injected setup.exe");
+    reader
+        .verify_integrity()
+        .expect("UPKG integrity must pass after PE icon injection");
+    assert_eq!(
+        reader.icon_png_bytes().expect("read embedded icon png"),
+        Some(png)
+    );
+
+    // 2. 验证 Windows PE 资源表确实包含 RT_ICON(id=1) 与 RT_GROUP_ICON(id=1)。
+    let wide_out: Vec<u16> = out_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 以纯数据文件方式加载刚生成的 PE 安装包，仅查询资源表后立即释放。
+    unsafe {
+        let module = LoadLibraryExW(PCWSTR(wide_out.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
+            .expect("LoadLibraryExW on packed exe");
+        let icon_res = FindResourceW(
+            Some(module),
+            PCWSTR(std::ptr::without_provenance(1)),
+            PCWSTR(std::ptr::without_provenance(3)),
+        );
+        let group_res = FindResourceW(
+            Some(module),
+            PCWSTR(std::ptr::without_provenance(1)),
+            PCWSTR(std::ptr::without_provenance(14)),
+        );
+        let _ = FreeLibrary(module);
+        assert!(!icon_res.is_invalid(), "RT_ICON id=1 must exist in PE");
+        assert!(
+            !group_res.is_invalid(),
+            "RT_GROUP_ICON id=1 must exist in PE"
+        );
+    }
+}

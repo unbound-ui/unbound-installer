@@ -93,6 +93,8 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 1024,
             register_uninstaller: true,
             running_processes: vec!["demo.exe".to_owned()],
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         },
         components: vec![
             ComponentSpec {

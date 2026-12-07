@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use unbound_installer_core::{InstallerError, InstallerManifest, Result};
 
 use crate::format::{MAX_MANIFEST_LEN, UPKG_FOOTER_SIZE, UpkgFooter};
+use crate::icon::{PreparedIcon, load_icon_from_path, prepare_icon_bytes};
 use crate::security::sanitize_archive_path;
 
 /// 默认 Zstd 压缩级别。
@@ -37,10 +38,11 @@ pub struct PackSummary {
     pub sha256_hex: String,
 }
 
-/// `UPKG` 安装包构建器，支持自定义 Zstd 压缩级别以及带 Stub 或纯包两种模式。
+/// `UPKG` 安装包构建器，支持自定义 Zstd 压缩级别、应用图标嵌入/PE 注入以及带 Stub 或纯包两种模式。
 #[derive(Debug, Clone)]
 pub struct UpkgPacker {
     compression_level: i32,
+    icon: Option<PreparedIcon>,
 }
 
 impl Default for UpkgPacker {
@@ -55,7 +57,20 @@ impl UpkgPacker {
     pub fn new() -> Self {
         Self {
             compression_level: DEFAULT_COMPRESSION_LEVEL,
+            icon: None,
         }
+    }
+
+    /// 从磁盘文件（`.png` 或 `.ico`）配置应用图标，打包时内嵌 PNG 并在 Windows 上注入 PE Stub 资源。
+    pub fn with_icon_path(mut self, icon_path: impl AsRef<Path>) -> Result<Self> {
+        self.icon = Some(load_icon_from_path(icon_path.as_ref())?);
+        Ok(self)
+    }
+
+    /// 从原始图标字节（`.png` 或 `.ico`）配置应用图标。
+    pub fn with_icon_bytes(mut self, icon_bytes: &[u8]) -> Result<Self> {
+        self.icon = Some(prepare_icon_bytes(icon_bytes)?);
+        Ok(self)
     }
 
     /// 设置 Zstd 压缩级别（合法范围 `1..=22`）。
@@ -78,6 +93,8 @@ impl UpkgPacker {
     /// 从可选 Stub 文件路径、`InstallerManifest` 与载荷源目录打包生成 `UPKG` 文件。
     ///
     /// 当 `stub_path` 为 `None` 时以纯包模式输出（`stub_bytes = 0`）。
+    /// 若配置了图标且运行在 Windows 平台，则先复制 Stub 至临时文件执行 PE 图标资源注入，
+    /// 再将 `[Manifest][Zstd+Tar][72B Footer]` 追加在修改后的 Stub 末尾。
     pub fn pack(
         &self,
         stub_path: Option<&Path>,
@@ -85,11 +102,33 @@ impl UpkgPacker {
         source_root: &Path,
         output_path: &Path,
     ) -> Result<PackSummary> {
+        let effective_manifest = self.prepare_manifest_with_icon(manifest);
         if let Some(stub) = stub_path {
+            #[cfg(windows)]
+            if let Some(icon) = &self.icon {
+                let tmp_dir = tempfile::tempdir()?;
+                let staged_stub = tmp_dir.path().join("stub.exe");
+                fs::copy(stub, &staged_stub)?;
+                let _ = crate::icon::inject_pe_icon(&staged_stub, &icon.ico_bytes)?;
+                let mut stub_file = File::open(&staged_stub)?;
+                return self.pack_with_stub_reader(
+                    &mut stub_file,
+                    &effective_manifest,
+                    source_root,
+                    output_path,
+                );
+            }
+
             let mut stub_file = File::open(stub)?;
-            self.pack_with_stub_reader(&mut stub_file, manifest, source_root, output_path)
+            self.pack_with_stub_reader(
+                &mut stub_file,
+                &effective_manifest,
+                source_root,
+                output_path,
+            )
         } else {
-            self.pack_with_stub_bytes(&[], manifest, source_root, output_path)
+            let mut cursor = io::Cursor::new(&[][..]);
+            self.pack_with_stub_reader(&mut cursor, &effective_manifest, source_root, output_path)
         }
     }
 
@@ -103,8 +142,39 @@ impl UpkgPacker {
         source_root: &Path,
         output_path: &Path,
     ) -> Result<PackSummary> {
+        let effective_manifest = self.prepare_manifest_with_icon(manifest);
+
+        #[cfg(windows)]
+        if !stub_bytes.is_empty()
+            && crate::icon::is_pe_executable(stub_bytes)
+            && let Some(icon) = &self.icon
+        {
+            let tmp_dir = tempfile::tempdir()?;
+            let staged_stub = tmp_dir.path().join("stub.exe");
+            fs::write(&staged_stub, stub_bytes)?;
+            let _ = crate::icon::inject_pe_icon(&staged_stub, &icon.ico_bytes)?;
+            let mut stub_file = File::open(&staged_stub)?;
+            return self.pack_with_stub_reader(
+                &mut stub_file,
+                &effective_manifest,
+                source_root,
+                output_path,
+            );
+        }
+
         let mut cursor = io::Cursor::new(stub_bytes);
-        self.pack_with_stub_reader(&mut cursor, manifest, source_root, output_path)
+        self.pack_with_stub_reader(&mut cursor, &effective_manifest, source_root, output_path)
+    }
+
+    /// 若配置了含 PNG 字节的应用图标，则将其零解压内嵌到清单的 `theme.icon_png_base64`。
+    fn prepare_manifest_with_icon(&self, manifest: &InstallerManifest) -> InstallerManifest {
+        let mut cloned = manifest.clone();
+        if let Some(icon) = &self.icon
+            && let Some(png_bytes) = &icon.png_bytes
+        {
+            cloned.theme.set_icon_png_bytes(png_bytes);
+        }
+        cloned
     }
 
     /// 内部核心流式打包实现：按 `[Stub][Manifest][Zstd+Tar][72B Footer]` 顺序写出文件。
