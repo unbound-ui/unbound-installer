@@ -911,3 +911,301 @@ fn native_unix_adapter_real_filesystem_install_and_uninstall() {
     assert!(!install_dir.join("bin/demo.exe").exists());
     assert!(!InstallReceipt::receipt_path(&install_dir).exists());
 }
+
+#[test]
+fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+
+    // 先完整安装 1.0.0 版本（不含外部钩子，聚焦系统集成项回滚）。
+    let mut v1 = build_sample_manifest("1.0.0");
+    v1.hooks = HooksSpec::default();
+    let payload_v1 = InMemoryPayload::new(v1.clone(), build_v1_payload_files(), &sys);
+    let outcome_v1 = engine
+        .execute(
+            InstallRequest::for_manifest(v1, InstallAction::Install),
+            Some(&payload_v1),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v1 install should succeed");
+    let v1_receipt = outcome_v1.receipt.expect("v1 receipt");
+    assert!(!v1_receipt.shortcuts.is_empty());
+    assert!(!v1_receipt.file_associations.is_empty());
+    assert_eq!(
+        sys.arp_entry(InstallScope::PerUser, "com.unbound.demo")
+            .expect("v1 ARP must exist")
+            .display_version,
+        "1.0.0"
+    );
+
+    // 升级到 2.0.0 时在最后广播阶段注入失败，强制触发事务回滚。
+    sys.inject_fail_on_broadcast(true);
+    let mut v2 = build_sample_manifest("2.0.0");
+    v2.hooks = HooksSpec::default();
+    let payload_v2 = InMemoryPayload::new(v2.clone(), build_v2_payload_files(), &sys);
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(v2, InstallAction::Upgrade),
+            Some(&payload_v2),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("upgrade should fail on broadcast");
+    assert!(matches!(err, InstallerError::System { .. }));
+
+    // 确认回滚后旧版 ARP 仍然存在且版本已恢复为 1.0.0。
+    let restored_arp = sys
+        .arp_entry(InstallScope::PerUser, "com.unbound.demo")
+        .expect("previous ARP must be preserved after failed upgrade rollback");
+    assert_eq!(restored_arp.display_version, "1.0.0");
+
+    // 确认旧版快捷方式与文件关联均未被回滚误删。
+    for shortcut in &v1_receipt.shortcuts {
+        assert!(
+            sys.path_exists(shortcut),
+            "existing shortcut '{}' must survive failed upgrade rollback",
+            shortcut.display()
+        );
+    }
+    for assoc in &v1_receipt.file_associations {
+        assert!(
+            sys.file_association(InstallScope::PerUser, &assoc.extension)
+                .is_some(),
+            "existing file association '{}' must survive failed upgrade rollback",
+            assoc.extension
+        );
+    }
+}
+
+#[test]
+fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+
+    let mut manifest = build_sample_manifest("1.0.0");
+    manifest.hooks = HooksSpec::default();
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let uninstaller_path = installed
+        .receipt
+        .expect("receipt")
+        .uninstaller_path
+        .expect("uninstaller path");
+
+    // 模拟从已安装的 uninstall.exe 自身启动卸载（不同分隔符与大小写）并锁住自删。
+    let alt_self_path = uninstaller_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_uppercase();
+    sys.set_current_executable(&alt_self_path, b"RUNNING_UNINSTALLER".to_vec());
+
+    // 先手动移除业务文件与收据的顺序由引擎保证：在业务文件全部移除后仅剩自删触发 remove_file 失败。
+    // 为精准拦截 uninstall.exe 的 remove_file，在卸载前先确保当前已安装文件为空或由故障注入拦截自删。
+    let mut single_file_manifest = manifest.clone();
+    single_file_manifest.components.truncate(1);
+    let mut empty_payload_map = BTreeMap::new();
+    empty_payload_map.insert("core".to_owned(), Vec::new());
+    let empty_payload =
+        InMemoryPayload::new(single_file_manifest.clone(), empty_payload_map, &sys);
+    let mut repair_req =
+        InstallRequest::for_manifest(single_file_manifest.clone(), InstallAction::Modify);
+    repair_req.install_dir = Some(installed.install_dir.clone());
+    repair_req.selected_components = vec!["core".to_owned()];
+    engine
+        .execute(
+            repair_req,
+            Some(&empty_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("modify to empty payload should succeed");
+    // 重新将当前可执行文件设为目标 uninstall.exe 路径，并注入 remove_file 失败（仅剩 receipt 与 uninstall.exe 时先删 receipt）。
+    let receipt_path = InstallReceipt::receipt_path(&installed.install_dir);
+    assert!(sys.path_exists(&receipt_path));
+    // 使用自定义小包装测试：直接通过 fail_on_operation("remove_file") 验证在无收据或自删失败时的降级行为；
+    // 这里直接删除旧业务文件后只保留 receipt 和 uninstall.exe，因 receipt 也会调用 remove_file，故用自定义包装适配器精准模拟仅锁定 uninstaller。
+    struct LockedSelfUninstallerAdapter<'a> {
+        inner: &'a MockSystemAdapter,
+        locked_target: PathBuf,
+    }
+
+    impl SystemAdapter for LockedSelfUninstallerAdapter<'_> {
+        fn env_var(&self, name: &str) -> Option<String> {
+            self.inner.env_var(name)
+        }
+        fn available_disk_space(&self, path: &Path) -> Result<u64> {
+            self.inner.available_disk_space(path)
+        }
+        fn is_elevated(&self) -> bool {
+            self.inner.is_elevated()
+        }
+        fn relaunch_elevated(&self, args: &[String]) -> Result<()> {
+            self.inner.relaunch_elevated(args)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<()> {
+            self.inner.create_dir_all(path)
+        }
+        fn remove_dir(&self, path: &Path) -> Result<()> {
+            self.inner.remove_dir(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> Result<()> {
+            self.inner.remove_dir_all(path)
+        }
+        fn path_exists(&self, path: &Path) -> bool {
+            self.inner.path_exists(path)
+        }
+        fn is_dir(&self, path: &Path) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+            self.inner.read_file(path)
+        }
+        fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
+            self.inner.write_file(path, content)
+        }
+        fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+            self.inner.copy_file(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> Result<()> {
+            if path == self.locked_target {
+                return Err(InstallerError::System {
+                    operation: "remove_file".to_owned(),
+                    detail: "sharing violation: uninstaller executable is running".to_owned(),
+                });
+            }
+            self.inner.remove_file(path)
+        }
+        fn current_executable(&self) -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                self.locked_target
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_uppercase(),
+            ))
+        }
+        fn read_registry(
+            &self,
+            hive: RegistryHive,
+            scope: InstallScope,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<Option<RegistryValue>> {
+            self.inner.read_registry(hive, scope, subkey, value_name)
+        }
+        fn write_registry(
+            &self,
+            hive: RegistryHive,
+            scope: InstallScope,
+            subkey: &str,
+            value_name: &str,
+            value: &RegistryValue,
+        ) -> Result<()> {
+            self.inner
+                .write_registry(hive, scope, subkey, value_name, value)
+        }
+        fn delete_registry_value(
+            &self,
+            hive: RegistryHive,
+            scope: InstallScope,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<()> {
+            self.inner
+                .delete_registry_value(hive, scope, subkey, value_name)
+        }
+        fn delete_registry_key(
+            &self,
+            hive: RegistryHive,
+            scope: InstallScope,
+            subkey: &str,
+        ) -> Result<()> {
+            self.inner.delete_registry_key(hive, scope, subkey)
+        }
+        fn register_arp(&self, entry: &unbound_installer_core::ArpEntry) -> Result<()> {
+            self.inner.register_arp(entry)
+        }
+        fn unregister_arp(&self, app_id: &str, scope: InstallScope) -> Result<()> {
+            self.inner.unregister_arp(app_id, scope)
+        }
+        fn create_shortcut(
+            &self,
+            req: &unbound_installer_core::ShortcutRequest,
+        ) -> Result<PathBuf> {
+            self.inner.create_shortcut(req)
+        }
+        fn remove_shortcut(&self, path: &Path) -> Result<()> {
+            self.inner.remove_shortcut(path)
+        }
+        fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+            self.inner.add_to_path(dir, scope)
+        }
+        fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+            self.inner.remove_from_path(dir, scope)
+        }
+        fn broadcast_environment_change(&self) -> Result<()> {
+            self.inner.broadcast_environment_change()
+        }
+        fn register_file_association(
+            &self,
+            req: &unbound_installer_core::FileAssociationRequest,
+        ) -> Result<()> {
+            self.inner.register_file_association(req)
+        }
+        fn unregister_file_association(
+            &self,
+            extension: &str,
+            prog_id: &str,
+            scope: InstallScope,
+        ) -> Result<()> {
+            self.inner
+                .unregister_file_association(extension, prog_id, scope)
+        }
+        fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
+            self.inner.find_running_processes(names)
+        }
+        fn run_command(
+            &self,
+            program: &str,
+            args: &[String],
+            working_dir: Option<&Path>,
+        ) -> Result<unbound_installer_core::CommandOutput> {
+            self.inner.run_command(program, args, working_dir)
+        }
+    }
+
+    let wrapped = LockedSelfUninstallerAdapter {
+        inner: &sys,
+        locked_target: uninstaller_path.clone(),
+    };
+    let wrapped_engine = InstallEngine::new(&wrapped);
+    let mut uninstall_req =
+        InstallRequest::for_manifest(single_file_manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(installed.install_dir.clone());
+    let outcome = wrapped_engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall should succeed with warning when self uninstaller is locked");
+
+    assert!(!sys.path_exists(&receipt_path));
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("deferred removal of running uninstaller")),
+        "expected self-delete warning, got: {:?}",
+        outcome.warnings
+    );
+}

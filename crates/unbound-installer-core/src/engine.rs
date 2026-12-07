@@ -378,7 +378,7 @@ impl<'a> InstallEngine<'a> {
             .iter()
             .filter(|c| selected_set.contains(c.id.as_str()))
             .map(|c| c.size_bytes)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         let required_bytes = manifest.install.min_disk_space_bytes.max(components_size);
         let available_bytes = self.sys.available_disk_space(&install_dir)?;
         if available_bytes < required_bytes {
@@ -508,6 +508,7 @@ impl<'a> InstallEngine<'a> {
 
         // 阶段 2：备份旧版本已记录文件与旧收据。
         let mut backed_up_originals: HashSet<PathBuf> = HashSet::new();
+        let mut backup_index: usize = 0;
         if let Some(old_receipt) = existing_receipt {
             progress.on_progress(InstallProgress::new(
                 InstallStage::BackingUp,
@@ -516,7 +517,6 @@ impl<'a> InstallEngine<'a> {
                 None,
             ));
             self.sys.create_dir_all(backup_root)?;
-            let mut backup_index: usize = 0;
 
             let mut files_to_backup = old_receipt.installed_files.clone();
             let old_receipt_path = InstallReceipt::receipt_path(install_dir);
@@ -561,6 +561,7 @@ impl<'a> InstallEngine<'a> {
             None,
         ));
         let mut installed_files: Vec<PathBuf> = Vec::new();
+        let mut recorded_created_dirs: HashSet<PathBuf> = HashSet::new();
         let total_components = resolved_components.len().max(1);
 
         for (idx, comp_id) in resolved_components.iter().enumerate() {
@@ -569,13 +570,44 @@ impl<'a> InstallEngine<'a> {
                 return Err(InstallerError::ComponentNotFound(comp_id.clone()));
             };
 
+            // 解压前预扫描将要创建的子目录与待覆写的既有文件，确保回滚可完整清理或还原。
+            let (preview_files, preview_dirs) =
+                payload.preview_component_entries(&spec.id, &spec.payload_prefix)?;
+            for rel_dir in preview_dirs {
+                let full_dir = install_dir.join(&rel_dir);
+                if !self.sys.path_exists(&full_dir) && recorded_created_dirs.insert(full_dir.clone())
+                {
+                    journal.record(JournalEntry::CreatedDir(full_dir));
+                }
+            }
+            for rel_file in preview_files {
+                cancel.check()?;
+                let full_file = install_dir.join(&rel_file);
+                if self.sys.path_exists(&full_file)
+                    && !self.sys.is_dir(&full_file)
+                    && !backed_up_originals.contains(&full_file)
+                {
+                    if !self.sys.is_dir(backup_root) {
+                        self.sys.create_dir_all(backup_root)?;
+                    }
+                    let backup_path = backup_root.join(format!("file_{backup_index}.bak"));
+                    backup_index += 1;
+                    self.sys.copy_file(&full_file, &backup_path)?;
+                    journal.record(JournalEntry::BackedUpFile {
+                        original: full_file.clone(),
+                        backup: backup_path,
+                    });
+                    backed_up_originals.insert(full_file);
+                }
+            }
+
             let base_percent = 35u8.saturating_add(((idx * 35) / total_components) as u8);
             let mut on_file = |file_path: &Path, _bytes: u64| -> Result<()> {
-                cancel.check()?;
                 let owned = file_path.to_path_buf();
                 if !backed_up_originals.contains(&owned) {
                     journal.record(JournalEntry::CreatedFile(owned.clone()));
                 }
+                cancel.check()?;
                 progress.on_progress(InstallProgress::new(
                     InstallStage::Extracting,
                     base_percent,
@@ -603,6 +635,24 @@ impl<'a> InstallEngine<'a> {
         // 从 removed_files 中排除已被新版本重新写入的文件。
         let installed_set: HashSet<&PathBuf> = installed_files.iter().collect();
         removed_files.retain(|path| !installed_set.contains(path));
+
+        // 在 Upgrade / Repair / Modify 模式下保留旧版本已存在的系统集成项，防止回滚时误删。
+        let preserve_existing_integrations = existing_receipt.is_some()
+            && matches!(
+                request.action,
+                InstallAction::Upgrade | InstallAction::Repair | InstallAction::Modify
+            );
+        let existing_shortcuts: HashSet<PathBuf> = existing_receipt
+            .map(|r| r.shortcuts.iter().cloned().collect())
+            .unwrap_or_default();
+        let existing_assocs: HashSet<(String, String)> = existing_receipt
+            .map(|r| {
+                r.file_associations
+                    .iter()
+                    .map(|a| (a.extension.clone(), a.prog_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // 阶段 4：创建快捷方式。
         let mut created_shortcuts: Vec<PathBuf> = Vec::new();
@@ -636,7 +686,9 @@ impl<'a> InstallEngine<'a> {
                     program_folder: Some(manifest.app.name.clone()),
                 };
                 let shortcut_path = self.sys.create_shortcut(&req)?;
-                journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
+                if !(preserve_existing_integrations && existing_shortcuts.contains(&shortcut_path)) {
+                    journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
+                }
                 created_shortcuts.push(shortcut_path);
             }
         }
@@ -701,11 +753,15 @@ impl<'a> InstallEngine<'a> {
                     scope: request.scope,
                 };
                 self.sys.register_file_association(&req)?;
-                journal.record(JournalEntry::RegisteredFileAssociation {
-                    extension: assoc.extension.clone(),
-                    prog_id: assoc.prog_id.clone(),
-                    scope: request.scope,
-                });
+                if !(preserve_existing_integrations
+                    && existing_assocs.contains(&(assoc.extension.clone(), assoc.prog_id.clone())))
+                {
+                    journal.record(JournalEntry::RegisteredFileAssociation {
+                        extension: assoc.extension.clone(),
+                        prog_id: assoc.prog_id.clone(),
+                        scope: request.scope,
+                    });
+                }
                 registered_assocs.push(ReceiptFileAssociation {
                     extension: assoc.extension.clone(),
                     prog_id: assoc.prog_id.clone(),
@@ -813,7 +869,7 @@ impl<'a> InstallEngine<'a> {
                 .iter()
                 .filter(|c| selected_set.contains(c.id.as_str()))
                 .map(|c| c.size_bytes)
-                .sum::<u64>()
+                .fold(0u64, u64::saturating_add)
                 .div_ceil(1024);
 
             let uninstall_cmd = format!(
@@ -837,17 +893,50 @@ impl<'a> InstallEngine<'a> {
                 install_location: install_dir.to_path_buf(),
                 uninstall_string: uninstall_cmd,
                 quiet_uninstall_string: Some(quiet_uninstall_cmd),
-                display_icon,
+                display_icon: display_icon.clone(),
                 url_info_about: manifest.app.homepage.clone(),
                 help_link: manifest.app.support_url.clone(),
                 estimated_size_kb,
                 scope: request.scope,
             };
             self.sys.register_arp(&arp_entry)?;
-            journal.record(JournalEntry::RegisteredArp {
-                app_id: manifest.app.id.clone(),
-                scope: request.scope,
-            });
+            if preserve_existing_integrations
+                && let Some(old_receipt) = existing_receipt
+                && old_receipt.arp_registered
+                && old_receipt.app_id == manifest.app.id
+                && old_receipt.scope == request.scope
+            {
+                let old_uninstaller = old_receipt
+                    .uninstaller_path
+                    .clone()
+                    .unwrap_or_else(|| old_receipt.install_dir.join(UNINSTALLER_FILENAME));
+                let old_uninstall_cmd = format!(
+                    "\"{}\" --uninstall --dir \"{}\"",
+                    old_uninstaller.display(),
+                    old_receipt.install_dir.display()
+                );
+                let old_quiet_cmd = format!("{old_uninstall_cmd} --silent");
+                let previous_arp = ArpEntry {
+                    app_id: old_receipt.app_id.clone(),
+                    display_name: old_receipt.app_name.clone(),
+                    display_version: old_receipt.version.clone(),
+                    publisher: manifest.app.publisher.clone(),
+                    install_location: old_receipt.install_dir.clone(),
+                    uninstall_string: old_uninstall_cmd,
+                    quiet_uninstall_string: Some(old_quiet_cmd),
+                    display_icon,
+                    url_info_about: manifest.app.homepage.clone(),
+                    help_link: manifest.app.support_url.clone(),
+                    estimated_size_kb,
+                    scope: old_receipt.scope,
+                };
+                journal.record(JournalEntry::ReplacedArp(Box::new(previous_arp)));
+            } else {
+                journal.record(JournalEntry::RegisteredArp {
+                    app_id: manifest.app.id.clone(),
+                    scope: request.scope,
+                });
+            }
             arp_registered = true;
             uninstaller_path = Some(target_uninstaller);
         }
@@ -1031,15 +1120,7 @@ impl<'a> InstallEngine<'a> {
             self.sys.unregister_arp(&receipt.app_id, receipt.scope)?;
         }
 
-        // 6. 删除自包含卸载器副本。
-        if let Some(uninstaller) = &receipt.uninstaller_path
-            && self.sys.path_exists(uninstaller)
-        {
-            self.sys.remove_file(uninstaller)?;
-            removed_files.push(uninstaller.clone());
-        }
-
-        // 7. 删除已安装文件与收据文件。
+        // 6. 删除已安装业务文件与收据文件。
         for file_path in &receipt.installed_files {
             cancel.check()?;
             if self.sys.path_exists(file_path) {
@@ -1050,6 +1131,30 @@ impl<'a> InstallEngine<'a> {
         let receipt_path = InstallReceipt::receipt_path(&install_dir);
         if self.sys.path_exists(&receipt_path) {
             self.sys.remove_file(&receipt_path)?;
+        }
+
+        // 7. 最后尝试删除自包含卸载器副本；若当前进程即该卸载器导致文件被锁则降级为非致命 warning。
+        if let Some(uninstaller) = &receipt.uninstaller_path
+            && self.sys.path_exists(uninstaller)
+        {
+            match self.sys.remove_file(uninstaller) {
+                Ok(()) => removed_files.push(uninstaller.clone()),
+                Err(err) => {
+                    let is_self_exe = self
+                        .sys
+                        .current_executable()
+                        .ok()
+                        .is_some_and(|cur| paths_equivalent_case_insensitive(uninstaller, &cur));
+                    if is_self_exe {
+                        warnings.push(format!(
+                            "deferred removal of running uninstaller '{}': {err}",
+                            uninstaller.display()
+                        ));
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         // 8. 尝试按由深到浅顺序清理空目录（含安装根目录）。
@@ -1199,4 +1304,15 @@ fn component_is_active(component: &Option<String>, selected: &HashSet<&str>) -> 
         Some(id) => selected.contains(id.as_str()),
         None => true,
     }
+}
+
+/// 跨平台比较两条路径是否等价（统一分隔符、去除尾部斜杠并忽略 ASCII 大小写）。
+fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
+    let normalize = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    normalize(lhs) == normalize(rhs)
 }

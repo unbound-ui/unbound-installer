@@ -233,6 +233,17 @@ pub trait PayloadSource: Send + Sync {
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,
     ) -> Result<Vec<PathBuf>>;
+
+    /// 预览指定组件将要创建的相对文件路径与相对目录路径列表（从外到内有序）。
+    ///
+    /// 返回 `(relative_files, relative_dirs)`；默认实现返回空集合，供无需预扫描的测试桩复用。
+    fn preview_component_entries(
+        &self,
+        _component_id: &str,
+        _payload_prefix: &str,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
 }
 
 /// 安装引擎生命周期阶段枚举。

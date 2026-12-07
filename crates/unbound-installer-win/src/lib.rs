@@ -44,3 +44,73 @@ pub fn default_system_adapter() -> Box<dyn SystemAdapter> {
         Box::new(NativeSystemAdapter::new())
     }
 }
+
+/// 将命令行参数列表按 Windows CRT（`CommandLineToArgvW`）规则转义并拼接为单个参数字符串。
+///
+/// 针对包含空白、引号或空字符串的实参，按双倍反斜杠规则转义引号前与闭合引号前的连续反斜杠。
+#[must_use]
+pub fn format_windows_command_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| escape_windows_command_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 按 Windows CRT 规则转义单个命令行参数。
+fn escape_windows_command_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    // 闭合引号前的连续反斜杠必须加倍，防止转义掉闭合引号。
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_windows_command_args;
+
+    #[test]
+    fn format_windows_command_args_escapes_trailing_and_quote_backslashes() {
+        let args = vec![
+            "--silent".to_owned(),
+            "--dir".to_owned(),
+            r"C:\Program Files\My App\".to_owned(),
+            r#"say "hi" \"there\"#.to_owned(),
+            String::new(),
+        ];
+        let formatted = format_windows_command_args(&args);
+        assert_eq!(
+            formatted,
+            r#"--silent --dir "C:\Program Files\My App\\" "say \"hi\" \\\"there\\" """#
+        );
+    }
+}

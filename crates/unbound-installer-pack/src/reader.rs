@@ -1,5 +1,6 @@
 //! `UPKG` 零解压读取器、完整性校验、安全组件解压与 `PayloadSource` 实现。
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -221,7 +222,81 @@ impl UpkgReader {
         Ok(())
     }
 
+    /// 预扫描指定组件归档条目，返回 `(relative_files, relative_dirs)`（目录按从外到内排序并去重）。
+    pub fn preview_component_entries(
+        &self,
+        component_id: &str,
+        payload_prefix: &str,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let normalized_prefix = normalize_prefix(payload_prefix)?;
+
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.layout.payload_offset))?;
+        let limited = file.take(self.layout.payload_len);
+        let reader = BufReader::new(limited);
+        let decoder = zstd::stream::read::Decoder::new(reader).map_err(|err| {
+            InstallerError::PayloadError(format!(
+                "failed to initialize zstd decoder for component '{component_id}': {err}"
+            ))
+        })?;
+
+        let mut archive = tar::Archive::new(decoder);
+        let entries = archive.entries().map_err(|err| {
+            InstallerError::PayloadError(format!(
+                "failed to read tar entries for component '{component_id}': {err}"
+            ))
+        })?;
+
+        let mut files = Vec::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut dirs = Vec::new();
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                InstallerError::PayloadError(format!(
+                    "failed to decode tar entry for component '{component_id}': {err}"
+                ))
+            })?;
+
+            let entry_type = entry.header().entry_type();
+            let raw_path = entry
+                .path()
+                .map_err(|err| {
+                    InstallerError::PayloadError(format!(
+                        "failed to read tar entry path for component '{component_id}': {err}"
+                    ))
+                })?
+                .into_owned();
+
+            ensure_entry_type_allowed(entry_type, &raw_path)?;
+            let clean_path = sanitize_archive_path(&raw_path)?;
+
+            let Some(rel_dest) = strip_component_prefix(&clean_path, &normalized_prefix) else {
+                continue;
+            };
+
+            if entry_type.is_dir() {
+                push_relative_dirs(&rel_dest, &mut dirs, &mut seen_dirs);
+            } else {
+                if let Some(parent) = rel_dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    push_relative_dirs(parent, &mut dirs, &mut seen_dirs);
+                }
+                if seen_files.insert(rel_dest.clone()) {
+                    files.push(rel_dest);
+                }
+            }
+        }
+
+        Ok((files, dirs))
+    }
+
     /// 按 `payload_prefix` 过滤并安全解压对应组件文件至 `dest_dir`。
+    ///
+    /// 每个文件先写入同目录 `.unbound-part-<idx>` 临时文件并由 RAII 守卫兜底清理，
+    /// 写完并关闭句柄后再原子重命名到目标路径；若解压中途失败则由内向外清理本次新建的空子目录。
     pub fn extract_component(
         &self,
         component_id: &str,
@@ -229,6 +304,34 @@ impl UpkgReader {
         dest_dir: &Path,
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut created_dirs = Vec::new();
+        let result = self.extract_component_inner(
+            component_id,
+            payload_prefix,
+            dest_dir,
+            cancel,
+            on_file,
+            &mut created_dirs,
+        );
+        if result.is_err() {
+            // 解压中途失败或取消时，由内向外清理本次新建的空子目录，避免目录残留。
+            for dir in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        result
+    }
+
+    /// 组件安全解压内部执行体，配合外层目录回滚清理守卫使用。
+    fn extract_component_inner(
+        &self,
+        component_id: &str,
+        payload_prefix: &str,
+        dest_dir: &Path,
+        cancel: &CancellationToken,
+        on_file: &mut FileExtractCallback<'_>,
+        created_dirs: &mut Vec<PathBuf>,
     ) -> Result<Vec<PathBuf>> {
         cancel.check()?;
         let normalized_prefix = normalize_prefix(payload_prefix)?;
@@ -247,6 +350,7 @@ impl UpkgReader {
         let mut quota = ExtractionQuota::new(self.max_extract_bytes);
         let mut extracted_files = Vec::new();
         let mut copy_buf = vec![0u8; STREAM_BUFFER_SIZE];
+        let mut part_idx: u64 = 0;
 
         let entries = archive.entries().map_err(|err| {
             InstallerError::PayloadError(format!(
@@ -282,33 +386,114 @@ impl UpkgReader {
 
             let target_path = dest_dir.join(&rel_dest);
             if entry_type.is_dir() {
-                fs::create_dir_all(&target_path)?;
+                create_dir_all_tracked(&target_path, created_dirs)?;
                 continue;
             }
 
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
+            let parent_dir = target_path.parent().unwrap_or(dest_dir);
+            create_dir_all_tracked(parent_dir, created_dirs)?;
+
+            // 先写入同目录临时分片文件，写完刷盘并释放句柄后再原子重命名到目标路径。
+            let part_path = parent_dir.join(format!(".unbound-part-{part_idx}"));
+            part_idx += 1;
+            let mut part_guard = TempPartGuard::new(part_path.clone());
+
+            let mut file_bytes = 0u64;
+            {
+                let mut out_file = File::create(&part_path)?;
+                loop {
+                    cancel.check()?;
+                    let read_len = entry.read(&mut copy_buf)?;
+                    if read_len == 0 {
+                        break;
+                    }
+                    quota.consume(read_len as u64)?;
+                    out_file.write_all(&copy_buf[..read_len])?;
+                    file_bytes += read_len as u64;
+                }
+                out_file.flush()?;
             }
 
-            let mut out_file = File::create(&target_path)?;
-            let mut file_bytes = 0u64;
-            loop {
-                cancel.check()?;
-                let read_len = entry.read(&mut copy_buf)?;
-                if read_len == 0 {
-                    break;
-                }
-                quota.consume(read_len as u64)?;
-                out_file.write_all(&copy_buf[..read_len])?;
-                file_bytes += read_len as u64;
-            }
-            out_file.flush()?;
+            cancel.check()?;
+            fs::rename(&part_path, &target_path)?;
+            part_guard.commit();
 
             on_file(&target_path, file_bytes)?;
             extracted_files.push(target_path);
         }
 
         Ok(extracted_files)
+    }
+}
+
+/// 解压临时分片文件的 RAII 清理守卫，在未提交前离开作用域自动删除残留文件。
+struct TempPartGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl TempPartGuard {
+    /// 绑定指定临时分片文件路径。
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    /// 标记临时文件已成功原子重命名，无需在 Drop 时删除。
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 递归创建目录并按从外到内顺序记录本次实际新建的目录路径。
+fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() || path.exists() {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        cursor = path.parent();
+    }
+    for path in missing.into_iter().rev() {
+        match fs::create_dir(&path) {
+            Ok(()) => created_dirs.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// 将相对目录路径及其所有非空祖先按从外到内顺序追加至结果列表并去重。
+fn push_relative_dirs(rel_dir: &Path, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let mut chain = Vec::new();
+    let mut cursor = Some(rel_dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        chain.push(path.to_path_buf());
+        cursor = path.parent();
+    }
+    for path in chain.into_iter().rev() {
+        if seen.insert(path.clone()) {
+            dirs.push(path);
+        }
     }
 }
 
@@ -365,5 +550,14 @@ impl PayloadSource for UpkgPayloadSource {
     ) -> Result<Vec<PathBuf>> {
         self.reader
             .extract_component(component_id, payload_prefix, dest_dir, cancel, on_file)
+    }
+
+    fn preview_component_entries(
+        &self,
+        component_id: &str,
+        payload_prefix: &str,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        self.reader
+            .preview_component_entries(component_id, payload_prefix)
     }
 }
