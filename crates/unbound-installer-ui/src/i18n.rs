@@ -101,7 +101,10 @@ impl Language {
         }
         // 剥离编码后缀（`.UTF-8`）与修饰符（`@euro`）。
         let without_encoding = trimmed.split('.').next().unwrap_or(trimmed);
-        let base = without_encoding.split('@').next().unwrap_or(without_encoding);
+        let base = without_encoding
+            .split('@')
+            .next()
+            .unwrap_or(without_encoding);
         let normalized = base.to_ascii_lowercase().replace('_', "-");
         if normalized.is_empty() || normalized == "c" || normalized == "posix" {
             return None;
@@ -439,7 +442,10 @@ impl UiStrings {
         total: usize,
     ) -> String {
         if self.step_of.is_empty() {
-            format!("{app_name} {version}  |  {} {step}/{total}", self.step_prefix)
+            format!(
+                "{app_name} {version}  |  {} {step}/{total}",
+                self.step_prefix
+            )
         } else {
             format!(
                 "{app_name} {version}  |  {} {step} {} {total}",
@@ -563,7 +569,10 @@ impl UiStrings {
     #[must_use]
     pub fn component_label(&self, name: &str, formatted_size: &str, required: bool) -> String {
         if required {
-            format!("{name} ({}, {formatted_size})", self.component_required_badge)
+            format!(
+                "{name} ({}, {formatted_size})",
+                self.component_required_badge
+            )
         } else {
             format!("{name} ({formatted_size})")
         }
@@ -1520,14 +1529,26 @@ mod tests {
     #[test]
     fn locale_tag_parsing_covers_posix_bcp47_and_windows_tags() {
         assert_eq!(Language::from_locale_tag("en_US.UTF-8"), Some(Language::En));
-        assert_eq!(Language::from_locale_tag("zh_CN.UTF-8"), Some(Language::ZhCn));
-        assert_eq!(Language::from_locale_tag("zh-Hans-CN"), Some(Language::ZhCn));
+        assert_eq!(
+            Language::from_locale_tag("zh_CN.UTF-8"),
+            Some(Language::ZhCn)
+        );
+        assert_eq!(
+            Language::from_locale_tag("zh-Hans-CN"),
+            Some(Language::ZhCn)
+        );
         assert_eq!(
             Language::from_locale_tag("Chinese_China.936"),
             Some(Language::ZhCn)
         );
-        assert_eq!(Language::from_locale_tag("zh_TW.UTF-8"), Some(Language::ZhTw));
-        assert_eq!(Language::from_locale_tag("zh-Hant-HK"), Some(Language::ZhTw));
+        assert_eq!(
+            Language::from_locale_tag("zh_TW.UTF-8"),
+            Some(Language::ZhTw)
+        );
+        assert_eq!(
+            Language::from_locale_tag("zh-Hant-HK"),
+            Some(Language::ZhTw)
+        );
         assert_eq!(
             Language::from_locale_tag("Chinese_Taiwan.950"),
             Some(Language::ZhTw)

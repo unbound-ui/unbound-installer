@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unbound_abi::{Dim, Edges, RawNodeDesc};
-use unbound_app::assets::ExternalTextureHandle;
 use unbound_app::icon::AppIcon;
 use unbound_app::{
     AppContext, AppEvent, Application, DirtyFlags, EventOutcome, TitleBarSlots, ViewBuilder,
@@ -27,8 +26,8 @@ use unbound_platform::{
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
-    ContextMenuState, MenuDesc, MenuItem, ObjectFit, PathPickerDesc, ProgressDesc, Severity,
-    TitleBarDesc, WindowCaptionLabels, append_subdir_if_missing,
+    ContextClose, ContextMenuState, ImageDesc, MenuDesc, MenuItem, ObjectFit, PathPickerDesc,
+    ProgressDesc, Severity, TitleBarDesc, WindowCaptionLabels, append_subdir_if_missing,
 };
 
 use unbound_installer_core::{
@@ -210,8 +209,8 @@ pub struct InstallerState {
     language: Language,
     /// 标题栏语言切换下拉菜单状态。
     lang_menu: ContextMenuState,
-    /// 可选的已上传 GPU 外部应用图标纹理句柄（用于标题栏与欢迎页）。
-    app_icon_handle: Option<ExternalTextureHandle>,
+    /// 可选的内嵌应用 PNG 图标原始字节（用于标题栏与欢迎页）。
+    app_icon_png: Option<Vec<u8>>,
     /// 当前活跃安装任务的协作式取消令牌。
     cancel_token: Option<CancellationToken>,
     /// 后台任务是否正在运行。
@@ -367,20 +366,9 @@ impl InstallerApp {
         }
     }
 
-    /// 尝试从清单内嵌 PNG 图标解码并上传为外部 GPU RGBA8 纹理。
-    fn upload_manifest_icon(
-        manifest: &InstallerManifest,
-        ctx: &mut AppContext,
-    ) -> Option<ExternalTextureHandle> {
-        let png_bytes = manifest.theme.icon_png_bytes().ok().flatten()?;
-        let app_icon = AppIcon::from_png_bytes(&png_bytes).ok()?;
-        let frame = app_icon.best_frame(64)?;
-        Some(ctx.asset_hub_mut().upload_external_rgba8(
-            frame.width,
-            frame.height,
-            true,
-            frame.rgba.clone(),
-        ))
+    /// 提取清单内嵌的应用 PNG 图标字节（零解压直接读取）。
+    fn extract_manifest_icon_png(manifest: &InstallerManifest) -> Option<Vec<u8>> {
+        manifest.theme.icon_png_bytes().ok().flatten()
     }
 
     /// 启动后台安装执行线程并绑定跨线程进度/完成回传通道。
@@ -549,13 +537,19 @@ impl InstallerApp {
             .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |v| {
-            if let Some(handle) = state.app_icon_handle {
+            if let Some(png_bytes) = state.app_icon_png.clone() {
                 v.row_center(1100, 14.0, |hdr| {
-                    hdr.image_external(
+                    let asset_id = hdr.request_png(png_bytes);
+                    hdr.image(
                         keys::WELCOME_APP_ICON,
-                        handle,
-                        Vec2::new(48.0, 48.0),
-                        ObjectFit::Contain,
+                        ImageDesc::new(
+                            Rect::new(0.0, 0.0, 48.0, 48.0),
+                            Vec2::new(48.0, 48.0),
+                            0,
+                        )
+                        .with_asset(asset_id)
+                        .with_fit(ObjectFit::Contain)
+                        .without_placeholder(),
                     );
                     hdr.col_stretch(1108, 4.0, |titles| {
                         titles.text_primary(1101, welcome_title, 20.0, 600);
@@ -627,7 +621,11 @@ impl InstallerApp {
                             keys::MAINT_UPGRADE,
                             ButtonDesc::new(
                                 Rect::ZERO,
-                                if selected { s.btn_selected } else { s.btn_select },
+                                if selected {
+                                    s.btn_selected
+                                } else {
+                                    s.btn_select
+                                },
                             )
                             .with_variant(if selected {
                                 ButtonVariant::Primary
@@ -650,7 +648,11 @@ impl InstallerApp {
                             keys::MAINT_REPAIR,
                             ButtonDesc::new(
                                 Rect::ZERO,
-                                if selected { s.btn_selected } else { s.btn_select },
+                                if selected {
+                                    s.btn_selected
+                                } else {
+                                    s.btn_select
+                                },
                             )
                             .with_variant(if selected {
                                 ButtonVariant::Primary
@@ -673,7 +675,11 @@ impl InstallerApp {
                             keys::MAINT_MODIFY,
                             ButtonDesc::new(
                                 Rect::ZERO,
-                                if selected { s.btn_selected } else { s.btn_select },
+                                if selected {
+                                    s.btn_selected
+                                } else {
+                                    s.btn_select
+                                },
                             )
                             .with_variant(if selected {
                                 ButtonVariant::Primary
@@ -696,7 +702,11 @@ impl InstallerApp {
                             keys::MAINT_UNINSTALL,
                             ButtonDesc::new(
                                 Rect::ZERO,
-                                if selected { s.btn_selected } else { s.btn_select },
+                                if selected {
+                                    s.btn_selected
+                                } else {
+                                    s.btn_select
+                                },
                             )
                             .with_variant(if selected {
                                 ButtonVariant::Primary
@@ -1021,7 +1031,7 @@ impl InstallerApp {
                     ),
                 }
             }
-            None => s.complete_summary_fallback(lang, app_name),
+            None => format!("{app_name} - {}", s.complete_alert_title),
         };
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
@@ -1131,11 +1141,14 @@ impl InstallerApp {
                             InstallAction::Modify => s.btn_apply,
                             _ => s.btn_install,
                         };
+                        let variant = if vm.can_go_next() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        };
                         right.button(
                             keys::BTN_NEXT,
-                            ButtonDesc::new(Rect::ZERO, label)
-                                .with_variant(ButtonVariant::Primary)
-                                .disabled(!vm.can_go_next()),
+                            ButtonDesc::new(Rect::ZERO, label).with_variant(variant),
                         );
                     }
                     WizardPage::UninstallConfirm => {
@@ -1174,7 +1187,7 @@ impl Application for InstallerApp {
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
         let vm = self.initial_vm.clone();
         Self::apply_manifest_theme(vm.manifest(), ctx);
-        let app_icon_handle = Self::upload_manifest_icon(vm.manifest(), ctx);
+        let app_icon_png = Self::extract_manifest_icon_png(vm.manifest());
 
         let initial_dir = vm.install_dir().display().to_string();
         ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, initial_dir.clone());
@@ -1183,7 +1196,7 @@ impl Application for InstallerApp {
             vm,
             language: self.initial_language,
             lang_menu: ContextMenuState::default(),
-            app_icon_handle,
+            app_icon_png,
             cancel_token: None,
             worker_running: false,
             dir_input_cache: initial_dir,
@@ -1202,7 +1215,7 @@ impl Application for InstallerApp {
             if let Some(&lang) = Language::all().get(idx) {
                 state.set_language(lang);
             }
-            state.lang_menu.close();
+            state.lang_menu.close(ContextClose::Selection);
             return EventOutcome::new(DirtyFlags::PAINT);
         }
 
@@ -1234,7 +1247,7 @@ impl Application for InstallerApp {
                     EventOutcome::new(DirtyFlags::NONE)
                 }
             }
-            AppEvent::Click { node, .. } => self.handle_click(node, state, ctx),
+            AppEvent::Click { node, pos, .. } => self.handle_click(node, pos, state, ctx),
             _ => EventOutcome::new(DirtyFlags::NONE),
         }
     }
@@ -1251,7 +1264,7 @@ impl Application for InstallerApp {
             .maximize(s.caption_maximize)
             .restore(s.caption_restore)
             .close(s.caption_close);
-        let left_reserved = if state.app_icon_handle.is_some() {
+        let left_reserved = if state.app_icon_png.is_some() {
             28.0
         } else {
             0.0
@@ -1263,7 +1276,7 @@ impl Application for InstallerApp {
             .caption_labels(caption_labels)
             .with_reserved_widths(left_reserved, 44.0);
 
-        let icon_handle = state.app_icon_handle;
+        let icon_png = state.app_icon_png.clone();
         let mut slots = TitleBarSlots::default().actions(|bar| {
             bar.button(
                 keys::BTN_LANGUAGE,
@@ -1273,13 +1286,19 @@ impl Application for InstallerApp {
                     .with_size(ButtonSize::Sm),
             );
         });
-        if let Some(handle) = icon_handle {
+        if let Some(png_bytes) = icon_png {
             slots = slots.leading(move |bar| {
-                bar.image_external(
+                let asset_id = bar.request_png(png_bytes);
+                bar.image(
                     keys::TITLE_APP_ICON,
-                    handle,
-                    Vec2::new(18.0, 18.0),
-                    ObjectFit::Contain,
+                    ImageDesc::new(
+                        Rect::new(0.0, 0.0, 18.0, 18.0),
+                        Vec2::new(18.0, 18.0),
+                        0,
+                    )
+                    .with_asset(asset_id)
+                    .with_fit(ObjectFit::Contain)
+                    .without_placeholder(),
                 );
             });
         }
@@ -1349,6 +1368,7 @@ impl InstallerApp {
     fn handle_click(
         &self,
         node: u64,
+        pos: Vec2,
         state: &mut InstallerState,
         ctx: &mut AppContext,
     ) -> EventOutcome {
@@ -1380,17 +1400,12 @@ impl InstallerApp {
         match node {
             keys::BTN_LANGUAGE => {
                 if state.lang_menu.open {
-                    state.lang_menu.close();
+                    state.lang_menu.close(ContextClose::Escape);
                 } else {
-                    let anchor = ctx.widget_rect(keys::BTN_LANGUAGE).map_or_else(
-                        || Vec2::new(560.0, 36.0),
-                        |rect| Vec2::new(rect.origin.x, rect.max().y + 4.0),
-                    );
-                    state.lang_menu.open_at(
-                        anchor,
-                        keys::BTN_LANGUAGE,
-                        Some(keys::BTN_LANGUAGE),
-                    );
+                    let anchor = Vec2::new((pos.x - 100.0).max(8.0), pos.y + 14.0);
+                    state
+                        .lang_menu
+                        .open_at(anchor, keys::BTN_LANGUAGE, Some(keys::BTN_LANGUAGE));
                 }
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
