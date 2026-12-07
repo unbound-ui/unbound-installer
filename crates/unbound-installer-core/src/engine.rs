@@ -26,7 +26,12 @@ const UNINSTALLER_FILENAME_UNIX: &str = "uninstall";
 
 /// 根据清单主程序扩展名确定自包含卸载器副本文件名。
 fn uninstaller_filename_for(manifest: &InstallerManifest) -> &'static str {
-    if manifest.app.executable.to_ascii_lowercase().ends_with(".exe") {
+    if manifest
+        .app
+        .executable
+        .to_ascii_lowercase()
+        .ends_with(".exe")
+    {
         UNINSTALLER_FILENAME_WINDOWS
     } else {
         UNINSTALLER_FILENAME_UNIX
@@ -933,10 +938,11 @@ impl<'a> InstallEngine<'a> {
                 && old_receipt.app_id == manifest.app.id
                 && old_receipt.scope == request.scope
             {
-                let old_uninstaller = old_receipt
-                    .uninstaller_path
-                    .clone()
-                    .unwrap_or_else(|| old_receipt.install_dir.join(uninstaller_filename_for(manifest)));
+                let old_uninstaller = old_receipt.uninstaller_path.clone().unwrap_or_else(|| {
+                    old_receipt
+                        .install_dir
+                        .join(uninstaller_filename_for(manifest))
+                });
                 let old_uninstall_cmd = format!(
                     "\"{}\" --uninstall --dir \"{}\"",
                     old_uninstaller.display(),
