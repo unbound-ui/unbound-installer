@@ -1,4 +1,20 @@
-//! 开发者打包与校验 CLI 占位入口（后续工单实现）。
+//! `unbound-installer-cli` 二进制入口。
 
-/// 占位主函数，等待打包 CLI 子工单完善。
-fn main() {}
+use std::process::ExitCode;
+
+use clap::Parser;
+use unbound_installer_cli::{Cli, run_cli};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli) {
+        Ok(output) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            err.exit_code().into()
+        }
+    }
+}

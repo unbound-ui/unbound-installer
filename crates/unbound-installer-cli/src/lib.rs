@@ -1,0 +1,468 @@
+//! `unbound-installer-cli`：面向开发者与 CI 的 `UPKG` 安装包构建、校验与检视 CLI。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use clap::{Args, Parser, Subcommand};
+use unbound_installer_core::{InstallerError, InstallerManifest, Result};
+use unbound_installer_pack::{
+    DEFAULT_COMPRESSION_LEVEL, PackSummary, UpkgInspection, UpkgPacker, UpkgReader,
+};
+
+/// 开发者打包与包检视命令行顶层参数。
+#[derive(Debug, Parser)]
+#[command(
+    name = "unbound-installer-cli",
+    version,
+    about = "Developer CLI for creating, validating, inspecting, and verifying UPKG installers"
+)]
+pub struct Cli {
+    /// 需要执行的子命令。
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+/// 支持的 CLI 子命令集合。
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// 生成规范的模板 `installer.toml` 清单文件。
+    #[command(about = "Generate a starter installer.toml manifest template")]
+    Init(InitArgs),
+
+    /// 解析并校验 `installer.toml` 清单文件。
+    #[command(about = "Parse and validate an installer.toml manifest")]
+    Validate(ValidateArgs),
+
+    /// 将清单、源目录与可选 Stub 打包为单文件 `UPKG` 安装程序。
+    #[command(about = "Pack a manifest, source directory, and optional stub into a UPKG package")]
+    Pack(PackArgs),
+
+    /// 零解压读取并展示 `UPKG` 安装包元数据与组件列表。
+    #[command(about = "Inspect UPKG metadata and components without decompressing payload")]
+    Inspect(InspectArgs),
+
+    /// 全量流式校验 `UPKG` 安装包的 SHA-256 完整性。
+    #[command(about = "Verify the SHA-256 integrity of a UPKG package")]
+    Verify(VerifyArgs),
+}
+
+/// `init` 子命令参数。
+#[derive(Debug, Clone, Args)]
+pub struct InitArgs {
+    /// 输出清单文件路径。
+    #[arg(long, value_name = "FILE", default_value = "installer.toml")]
+    pub output: PathBuf,
+
+    /// 应用唯一标识符（反向域名或 slug）。
+    #[arg(long, value_name = "ID", default_value = "com.example.myapp")]
+    pub app_id: String,
+
+    /// 应用展示名称。
+    #[arg(long, value_name = "NAME", default_value = "My Application")]
+    pub name: String,
+
+    /// 应用 SemVer 版本号。
+    #[arg(long, value_name = "VER", default_value = "0.1.0")]
+    pub version: String,
+}
+
+/// `validate` 子命令参数。
+#[derive(Debug, Clone, Args)]
+pub struct ValidateArgs {
+    /// 待校验的 `installer.toml` 文件路径。
+    #[arg(value_name = "MANIFEST")]
+    pub manifest: PathBuf,
+}
+
+/// `pack` 子命令参数。
+#[derive(Debug, Clone, Args)]
+pub struct PackArgs {
+    /// 清单文件路径。
+    #[arg(long, value_name = "MANIFEST")]
+    pub manifest: PathBuf,
+
+    /// 载荷文件源目录路径。
+    #[arg(long, value_name = "DIR")]
+    pub source: PathBuf,
+
+    /// 输出安装包文件路径。
+    #[arg(long, value_name = "OUT")]
+    pub output: PathBuf,
+
+    /// 可选前置自解压 Stub 可执行文件路径（省略时输出纯包）。
+    #[arg(long, value_name = "STUB_EXE")]
+    pub stub: Option<PathBuf>,
+
+    /// Zstd 压缩级别（1..=22）。
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        default_value_t = DEFAULT_COMPRESSION_LEVEL,
+        value_parser = clap::value_parser!(i32).range(1..=22)
+    )]
+    pub level: i32,
+
+    /// 打包完成后调用的外部签名钩子命令（会将输出路径作为最后一个参数传入）。
+    #[arg(long, value_name = "CMD")]
+    pub sign_hook: Option<String>,
+}
+
+/// `inspect` 子命令参数。
+#[derive(Debug, Clone, Args)]
+pub struct InspectArgs {
+    /// 待检视的 `UPKG` 文件路径。
+    #[arg(value_name = "PACKAGE")]
+    pub package: PathBuf,
+
+    /// 以格式化 JSON 输出检视结果。
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `verify` 子命令参数。
+#[derive(Debug, Clone, Args)]
+pub struct VerifyArgs {
+    /// 待校验完整性的 `UPKG` 文件路径。
+    #[arg(value_name = "PACKAGE")]
+    pub package: PathBuf,
+}
+
+/// 解析进程命令行参数并执行对应子命令，返回可打印的标准输出文本。
+pub fn run_cli(cli: Cli) -> Result<String> {
+    match cli.command {
+        CliCommand::Init(args) => {
+            let path = cmd_init(&args)?;
+            Ok(format!("Created manifest template at {}", path.display()))
+        }
+        CliCommand::Validate(args) => {
+            let manifest = cmd_validate(&args.manifest)?;
+            Ok(format!(
+                "Manifest valid: {} ({}) v{} with {} component(s)",
+                manifest.app.name,
+                manifest.app.id,
+                manifest.app.version,
+                manifest.components.len()
+            ))
+        }
+        CliCommand::Pack(args) => {
+            let summary = cmd_pack(&args)?;
+            Ok(format_pack_summary(&args.output, &summary))
+        }
+        CliCommand::Inspect(args) => {
+            let inspection = cmd_inspect(&args.package)?;
+            if args.json {
+                serde_json::to_string_pretty(&inspection)
+                    .map_err(|err| InstallerError::PayloadError(err.to_string()))
+            } else {
+                Ok(format_inspection(&inspection))
+            }
+        }
+        CliCommand::Verify(args) => {
+            let sha256_hex = cmd_verify(&args.package)?;
+            Ok(format!(
+                "Verified OK: {} (sha256: {sha256_hex})",
+                args.package.display()
+            ))
+        }
+    }
+}
+
+/// 生成规范的模板 `installer.toml` 内容（全英文注释与示例字段）并校验可解析性。
+pub fn render_manifest_template(app_id: &str, name: &str, version: &str) -> Result<String> {
+    let exe_slug = app_id
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("app");
+    let template = format!(
+        r#"# Unbound Installer declarative manifest
+schema_version = 1
+
+[app]
+id = "{app_id}"
+name = "{name}"
+version = "{version}"
+publisher = "Example Publisher"
+description = "Application installer package"
+executable = "{exe_slug}.exe"
+
+[install]
+scope = "per_user"
+default_scope = "per_user"
+allow_dir_change = true
+allow_scope_change = false
+register_uninstaller = true
+
+[[components]]
+id = "core"
+name = "Core Application"
+description = "Required application binaries and resources"
+required = true
+default_selected = true
+payload_prefix = ""
+
+[[shortcuts]]
+name = "{name}"
+target = "{exe_slug}.exe"
+location = "start_menu_program_folder"
+component = "core"
+
+[theme]
+mode = "system"
+use_mica = true
+"#
+    );
+
+    // 校验模板本身符合清单约束，防止传入非法 app_id 或 version 产生无效文件。
+    let _ = InstallerManifest::from_toml_str(&template)?;
+    Ok(template)
+}
+
+/// 执行 `init` 命令：写出模板 `installer.toml`。
+pub fn cmd_init(args: &InitArgs) -> Result<PathBuf> {
+    let content = render_manifest_template(&args.app_id, &args.name, &args.version)?;
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.output, content)?;
+    Ok(args.output.clone())
+}
+
+/// 执行 `validate` 命令：读取、解析并语义校验清单文件。
+pub fn cmd_validate(manifest_path: &Path) -> Result<InstallerManifest> {
+    let content = fs::read_to_string(manifest_path)?;
+    InstallerManifest::from_toml_str(&content)
+}
+
+/// 执行 `pack` 命令：打包 `UPKG` 并在提供 `--sign-hook` 时触发外部签名钩子。
+pub fn cmd_pack(args: &PackArgs) -> Result<PackSummary> {
+    let manifest = cmd_validate(&args.manifest)?;
+    let packer = UpkgPacker::new().with_compression_level(args.level)?;
+    let summary = packer.pack(args.stub.as_deref(), &manifest, &args.source, &args.output)?;
+
+    if let Some(hook_cmd) = &args.sign_hook {
+        run_sign_hook(hook_cmd, &args.output)?;
+    }
+
+    Ok(summary)
+}
+
+/// 执行 `inspect` 命令：零解压读取 `UPKG` 安装包元数据。
+pub fn cmd_inspect(package_path: &Path) -> Result<UpkgInspection> {
+    let reader = UpkgReader::open(package_path)?;
+    reader.inspect()
+}
+
+/// 执行 `verify` 命令：全量流式校验 `UPKG` SHA-256 完整性，返回十六进制摘要。
+pub fn cmd_verify(package_path: &Path) -> Result<String> {
+    let reader = UpkgReader::open(package_path)?;
+    reader.verify_integrity()?;
+    Ok(reader.footer().sha256_hex())
+}
+
+/// 执行外部签名钩子命令，并将输出包路径作为参数及环境变量 `UPKG_OUTPUT_PATH` 传入。
+fn run_sign_hook(hook_cmd: &str, output_path: &Path) -> Result<()> {
+    let trimmed = hook_cmd.trim();
+    if trimmed.is_empty() {
+        return Err(InstallerError::InvalidArguments(
+            "sign-hook command must not be empty".to_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{trimmed} \"$1\""))
+        .arg("sign-hook")
+        .arg(output_path)
+        .env("UPKG_OUTPUT_PATH", output_path)
+        .output()?;
+
+    #[cfg(windows)]
+    let output = Command::new("cmd")
+        .arg("/C")
+        .arg(format!("{trimmed} \"%UPKG_OUTPUT_PATH%\""))
+        .env("UPKG_OUTPUT_PATH", output_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(InstallerError::HookFailed {
+            program: trimmed.to_owned(),
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// 格式化打包结果的人类可读摘要。
+fn format_pack_summary(output_path: &Path, summary: &PackSummary) -> String {
+    format!(
+        "Packed {}\n  stub_bytes:     {}\n  manifest_bytes: {}\n  payload_bytes:  {}\n  total_bytes:    {}\n  file_count:     {}\n  sha256:         {}",
+        output_path.display(),
+        summary.stub_bytes,
+        summary.manifest_bytes,
+        summary.payload_bytes,
+        summary.total_bytes,
+        summary.file_count,
+        summary.sha256_hex
+    )
+}
+
+/// 格式化安装包元数据的人类可读检视文本。
+fn format_inspection(info: &UpkgInspection) -> String {
+    let mut lines = vec![
+        format!("UPKG Format v{} (flags: {})", info.version, info.flags),
+        format!(
+            "App: {} ({}) v{}",
+            info.manifest.app.name, info.manifest.app.id, info.manifest.app.version
+        ),
+        format!("Publisher: {}", info.manifest.app.publisher),
+        format!(
+            "Sizes: total={}B (stub={}B, manifest={}B, payload={}B)",
+            info.total_bytes, info.stub_bytes, info.manifest_bytes, info.payload_bytes
+        ),
+        format!("SHA-256: {}", info.sha256_hex),
+        format!("Components ({}):", info.manifest.components.len()),
+    ];
+
+    for comp in &info.manifest.components {
+        let req_tag = if comp.required {
+            "required"
+        } else {
+            "optional"
+        };
+        let prefix = if comp.payload_prefix.is_empty() {
+            "<root>"
+        } else {
+            comp.payload_prefix.as_str()
+        };
+        lines.push(format!(
+            "  - {} ({}, {}, prefix: {})",
+            comp.id, comp.name, req_tag, prefix
+        ));
+    }
+
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use clap::Parser;
+    use tempfile::TempDir;
+    use unbound_installer_core::InstallerError;
+    use unbound_installer_pack::UpkgReader;
+
+    use super::{
+        Cli, InitArgs, PackArgs, cmd_init, cmd_inspect, cmd_pack, cmd_validate, cmd_verify, run_cli,
+    };
+
+    #[test]
+    fn end_to_end_init_validate_pack_inspect_verify_and_tamper() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest_path = tmp.path().join("installer.toml");
+        let source_dir = tmp.path().join("payload");
+        let package_path = tmp.path().join("demo-setup.upkg");
+        fs::create_dir_all(&source_dir).expect("create payload dir");
+        fs::write(source_dir.join("demo.exe"), b"binary-content-v1").expect("write binary");
+        fs::write(source_dir.join("readme.txt"), b"hello world").expect("write readme");
+
+        // 1. init 生成清单模板。
+        let init_args = InitArgs {
+            output: manifest_path.clone(),
+            app_id: "com.unbound.demo".to_owned(),
+            name: "Unbound Demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let created = cmd_init(&init_args).expect("init manifest");
+        assert_eq!(created, manifest_path);
+
+        // 2. validate 校验通过。
+        let manifest = cmd_validate(&manifest_path).expect("validate manifest");
+        assert_eq!(manifest.app.id, "com.unbound.demo");
+        assert_eq!(manifest.app.version, "1.0.0");
+
+        // 3. pack 打包（包含可选签名钩子验证）。
+        let hook_marker = tmp.path().join("signed.marker");
+        let sign_hook = if cfg!(unix) {
+            Some(format!(
+                "sh -c 'printf \"%s\" \"$1\" > \"{}\"' --",
+                hook_marker.display()
+            ))
+        } else {
+            None
+        };
+        let pack_args = PackArgs {
+            manifest: manifest_path.clone(),
+            source: source_dir.clone(),
+            output: package_path.clone(),
+            stub: None,
+            level: 3,
+            sign_hook,
+        };
+        let summary = cmd_pack(&pack_args).expect("pack package");
+        assert_eq!(summary.file_count, 2);
+        assert_eq!(summary.stub_bytes, 0);
+        if cfg!(unix) {
+            let recorded = fs::read_to_string(&hook_marker).expect("read hook marker");
+            assert_eq!(recorded, package_path.to_string_lossy());
+        }
+
+        // 4. inspect 零解压读取元数据与 JSON 输出。
+        let inspection = cmd_inspect(&package_path).expect("inspect package");
+        assert_eq!(inspection.manifest.app.id, "com.unbound.demo");
+        assert_eq!(inspection.sha256_hex, summary.sha256_hex);
+
+        let cli = Cli::try_parse_from([
+            "unbound-installer-cli",
+            "inspect",
+            package_path.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .expect("parse inspect cli");
+        let json_out = run_cli(cli).expect("run inspect json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["manifest"]["app"]["id"], "com.unbound.demo");
+
+        // 5. verify 全量校验通过。
+        let verified_hex = cmd_verify(&package_path).expect("verify package");
+        assert_eq!(verified_hex, summary.sha256_hex);
+
+        // 6. 篡改载荷区单字节后，verify 必须返回 IntegrityError。
+        let payload_offset = UpkgReader::open(&package_path)
+            .expect("open")
+            .layout()
+            .payload_offset;
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&package_path)
+                .expect("open rw");
+            f.seek(SeekFrom::Start(payload_offset)).expect("seek");
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).expect("read byte");
+            b[0] ^= 0xFF;
+            f.seek(SeekFrom::Start(payload_offset)).expect("seek back");
+            f.write_all(&b).expect("write tampered byte");
+        }
+
+        let err = cmd_verify(&package_path).expect_err("tampered package must fail verify");
+        assert!(matches!(err, InstallerError::IntegrityError(_)));
+    }
+
+    #[test]
+    fn validate_reports_error_on_invalid_manifest() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bad_path = tmp.path().join("bad.toml");
+        fs::write(&bad_path, "schema_version = 99\n").expect("write bad toml");
+        assert!(cmd_validate(&bad_path).is_err());
+    }
+}
