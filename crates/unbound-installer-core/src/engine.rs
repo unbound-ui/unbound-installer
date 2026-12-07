@@ -18,8 +18,20 @@ use crate::vars::{VarContext, expand_path, expand_template};
 /// 升级或修改期间存放覆盖备份文件的内部子目录名。
 const BACKUP_DIR_NAME: &str = ".unbound-backup";
 
-/// 自包含卸载器副本的默认文件名。
-const UNINSTALLER_FILENAME: &str = "uninstall.exe";
+/// Windows 平台自包含卸载器副本的默认文件名。
+const UNINSTALLER_FILENAME_WINDOWS: &str = "uninstall.exe";
+
+/// 类 Unix 平台自包含卸载器副本的默认文件名。
+const UNINSTALLER_FILENAME_UNIX: &str = "uninstall";
+
+/// 根据清单主程序扩展名确定自包含卸载器副本文件名。
+fn uninstaller_filename_for(manifest: &InstallerManifest) -> &'static str {
+    if manifest.app.executable.to_ascii_lowercase().ends_with(".exe") {
+        UNINSTALLER_FILENAME_WINDOWS
+    } else {
+        UNINSTALLER_FILENAME_UNIX
+    }
+}
 
 /// 安装引擎支持的生命周期动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,9 +177,22 @@ impl<'a> InstallEngine<'a> {
         if let Some(dir) = dir_override {
             return dir.to_path_buf();
         }
-        let template = manifest.default_dir_for_scope(scope);
+        let raw_template = manifest.default_dir_for_scope(scope);
+        let effective_template = if cfg!(not(windows))
+            && raw_template.contains("%LOCALAPPDATA%")
+            && self.sys.env_var("LOCALAPPDATA").is_none()
+        {
+            "$HOME/.local/share/{app_id}"
+        } else if cfg!(not(windows))
+            && raw_template.contains("%PROGRAMFILES%")
+            && self.sys.env_var("PROGRAMFILES").is_none()
+        {
+            "/opt/{app_id}"
+        } else {
+            raw_template
+        };
         let ctx = VarContext::from_manifest(manifest, None);
-        expand_path(template, &ctx, self.sys)
+        expand_path(effective_template, &ctx, self.sys)
     }
 
     /// 探测目标安装目录是否存在既有收据，并与清单 SemVer 版本进行比对。
@@ -842,7 +867,7 @@ impl<'a> InstallEngine<'a> {
                 None,
             ));
             cancel.check()?;
-            let target_uninstaller = install_dir.join(UNINSTALLER_FILENAME);
+            let target_uninstaller = install_dir.join(uninstaller_filename_for(manifest));
             if let Ok(current_exe) = self.sys.current_executable()
                 && current_exe != target_uninstaller
                 && self.sys.path_exists(&current_exe)
@@ -911,7 +936,7 @@ impl<'a> InstallEngine<'a> {
                 let old_uninstaller = old_receipt
                     .uninstaller_path
                     .clone()
-                    .unwrap_or_else(|| old_receipt.install_dir.join(UNINSTALLER_FILENAME));
+                    .unwrap_or_else(|| old_receipt.install_dir.join(uninstaller_filename_for(manifest)));
                 let old_uninstall_cmd = format!(
                     "\"{}\" --uninstall --dir \"{}\"",
                     old_uninstaller.display(),

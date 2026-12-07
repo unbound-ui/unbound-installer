@@ -206,6 +206,13 @@ impl UpkgPacker {
         let footer = UpkgFooter::new(manifest_len, payload_bytes, sha256);
         writer.write_all(&footer.to_bytes())?;
         writer.flush()?;
+        drop(writer);
+
+        #[cfg(unix)]
+        if stub_bytes > 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(output_path, fs::Permissions::from_mode(0o755))?;
+        }
 
         let total_bytes = stub_bytes
             .checked_add(manifest_len)

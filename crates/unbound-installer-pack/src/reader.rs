@@ -367,6 +367,8 @@ impl UpkgReader {
             })?;
 
             let entry_type = entry.header().entry_type();
+            #[cfg(unix)]
+            let entry_mode = entry.header().mode().ok();
             let raw_path = entry
                 .path()
                 .map_err(|err| {
@@ -412,6 +414,14 @@ impl UpkgReader {
                     file_bytes += read_len as u64;
                 }
                 out_file.flush()?;
+            }
+
+            #[cfg(unix)]
+            if let Some(mode) = entry_mode {
+                use std::os::unix::fs::PermissionsExt;
+                // 保留归档中的可执行位并确保当前用户至少拥有读写权限。
+                let safe_mode = (mode & 0o777) | 0o600;
+                fs::set_permissions(&part_path, fs::Permissions::from_mode(safe_mode))?;
             }
 
             cancel.check()?;
