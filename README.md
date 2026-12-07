@@ -1,0 +1,154 @@
+# unbound-installer
+
+面向 Windows 11 的现代化、声明式、双模式自包含桌面应用安装框架，基于 Rust 与 [Unbound-UI](https://github.com/unbound-ui/unbound-ui) 构建。
+
+## 特性亮点
+
+- **双模式单文件运行时**：同一个安装包可执行文件默认启动 Win11 Fluent 图形安装向导，传入 `--silent` / `-S` 即刻切换为无头静默 CLI，无缝适配企业部署与自动化 CI。
+- **Win11 Fluent 原生体验**：支持 Mica 背景材质、圆角无最大化标题栏、深浅色主题与强调色自动跟随系统、原生文件夹选择器以及跨线程实时进度与日志流。
+- **事务级安全安装引擎**：全流程支持全新安装、版本升级、损坏修复、组件修改与精准卸载；基于 LIFO 事务日志（`TransactionJournal`），任何阶段失败或取消均自动回滚文件、注册表、快捷方式、PATH 与 ARP 注册项。
+- **UPKG 自解压归档协议**：采用 `[Stub 可执行文件][UTF-8 TOML 清单][Zstd+Tar 载荷][72 字节定长尾缀]` 布局，支持 O(1) 零解压元数据读取、全量流式 SHA-256 完整性校验、路径穿越与符号链接防护及解压配额限制。
+- **跨平台可测试架构**：通过 `SystemAdapter`、`PayloadSource`、`ProgressSink`、`CancellationToken` 四大抽象接缝，在 Linux 与 Windows 上均可离线运行全链路端到端测试与无头 UI 交互测试。
+
+## 6-Crate Workspace 架构
+
+| Crate | 职责定位 |
+| --- | --- |
+| `unbound-installer-core` | 零操作系统依赖的核心库：声明式清单（`InstallerManifest`）、变量展开、事务引擎（`InstallEngine`）、LIFO 回滚日志、持久化收据（`InstallReceipt`）与运行时 CLI 解析。 |
+| `unbound-installer-pack` | `UPKG` 单文件自解压打包器（`UpkgPacker`）、零解压读取器（`UpkgReader`）、安全解压防护与 `PayloadSource` 实现。 |
+| `unbound-installer-win` | Windows 原生 Win32/COM 系统集成层（`WindowsSystemAdapter`）、非 Windows 本地文件系统适配器（`NativeSystemAdapter`）与支持故障注入的内存模拟器（`MockSystemAdapter`）。 |
+| `unbound-installer-ui` | 基于 Unbound-UI 的 Win11 Fluent 图形安装向导（`InstallerApp`）与无头向导状态机（`WizardViewModel`）。 |
+| `unbound-installer-cli` | 面向开发者与 CI 的打包命令行工具（`init` / `validate` / `pack` / `inspect` / `verify`）。 |
+| `unbound-installer`（根包） | 统一 SDK 导出与双模式自包含运行时 Stub 入口（`runtime` 模块与二进制可执行文件）。 |
+
+## 声明式清单示例（`installer.toml`）
+
+```toml
+schema_version = 1
+
+[app]
+id = "com.example.myapp"
+name = "My Application"
+version = "1.0.0"
+publisher = "Example Publisher"
+description = "Modern desktop application"
+executable = "bin/myapp.exe"
+
+[install]
+scope = "user_choice"
+default_scope = "per_user"
+allow_dir_change = true
+allow_scope_change = true
+min_disk_space_bytes = 10485760
+register_uninstaller = true
+
+[[components]]
+id = "core"
+name = "Core Application"
+description = "Required application binaries"
+required = true
+default_selected = true
+payload_prefix = "core"
+
+[[components]]
+id = "cli"
+name = "CLI Tools"
+description = "Optional command-line helper"
+required = false
+default_selected = true
+depends_on = ["core"]
+payload_prefix = "cli"
+
+[[shortcuts]]
+name = "My Application"
+target = "bin/myapp.exe"
+location = "start_menu_program_folder"
+component = "core"
+
+[[path_entries]]
+relative_dir = "bin"
+component = "cli"
+
+[theme]
+mode = "system"
+use_mica = true
+```
+
+## 开发者打包 CLI 命令一览
+
+`unbound-installer-cli` 提供从清单脚手架到签名打包、检视与完整性校验的完整工具链：
+
+```bash
+# 生成规范的 starter installer.toml
+unbound-installer-cli init --output installer.toml --app-id com.example.myapp --name "My App" --version 1.0.0
+
+# 解析并执行语义校验
+unbound-installer-cli validate installer.toml
+
+# 打包为单文件自解压安装程序（可选 --stub、--level 1..=22 与 --sign-hook）
+unbound-installer-cli pack \
+  --manifest installer.toml \
+  --source ./dist \
+  --stub ./target/release/unbound-installer.exe \
+  --output ./myapp-setup.exe \
+  --level 9
+
+# 零解压读取安装包元数据与组件列表（支持 --json）
+unbound-installer-cli inspect ./myapp-setup.exe --json
+
+# 全量流式校验 SHA-256 完整性
+unbound-installer-cli verify ./myapp-setup.exe
+```
+
+## 静默安装 CLI 参数与退出码
+
+### 运行时命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `-S, --silent` | 以无头静默模式运行（不启动图形向导窗口） |
+| `--dir <PATH>` | 覆盖目标安装目录 |
+| `--scope <user\|machine>` | 指定安装作用域（当前用户或全机安装） |
+| `--components <A,B>` | 显式指定要安装的组件 ID 列表（逗号分隔） |
+| `--upgrade` / `--repair` / `--modify` / `--uninstall` | 显式指定生命周期操作（互斥） |
+| `--no-shortcuts` | 跳过创建快捷方式 |
+| `--no-path` | 跳过修改 `PATH` 环境变量 |
+| `--dry-run` | 仅执行前置检查与完整性校验，不产生系统副作用 |
+| `--force` | 强制执行（忽略运行中进程或同版本拦截） |
+| `--log <FILE>` | 将安装进度与结果追加写入指定日志文件 |
+| `--package <FILE>` | 使用外部 `UPKG` 安装包文件（覆盖内嵌载荷） |
+| `-h, --help` / `-V, --version` | 输出帮助信息或版本号并退出 |
+
+### 标准化进程退出码
+
+| 退出码 | 枚举名 | 含义 |
+| --- | --- | --- |
+| `0` | `Success` | 执行成功 |
+| `1` | `GeneralError` | 未分类通用错误（清单、I/O、钩子或系统调用失败） |
+| `2` | `InvalidArguments` | 命令行参数无效或缺少载荷 |
+| `3` | `ElevationRequired` | 需要管理员（UAC）权限 |
+| `4` | `ProcessRunning` | 检测到冲突进程正在运行 |
+| `5` | `InsufficientDiskSpace` | 目标卷可用磁盘空间不足 |
+| `6` | `IntegrityError` | 载荷 SHA-256 完整性校验失败 |
+| `7` | `Cancelled` | 用户或外部取消信号中断操作 |
+| `8` | `AlreadyInstalled` | 相同版本已安装且未指定 `--force` |
+
+## 本地构建与验证
+
+仓库采用 Rust Edition 2024 与声明式测试分区（`core`、`cli`、`ui`）：
+
+```bash
+# 代码格式检查
+cargo fmt --all -- --check
+
+# 全工作区 Clippy 静态检查（零告警）
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# 运行全工作区测试
+cargo nextest run --workspace
+
+# 运行仓库治理门禁（语言守卫与 ADR 检查）
+pengj-templates-cli gate check
+pengj-templates-cli gate check-adr
+pengj-templates-cli check-lang --dir .
+```
