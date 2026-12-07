@@ -1,0 +1,442 @@
+//! `unbound-installer-pack` 协议、打包、校验、安全解压与 `PayloadSource` 单元测试。
+
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use unbound_installer_core::{
+    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, HooksSpec,
+    InstallConfig, InstallerError, InstallerManifest, PayloadSource, ThemeSpec,
+};
+
+use crate::format::{
+    MAX_MANIFEST_LEN, UPKG_FOOTER_MAGIC, UPKG_FOOTER_SIZE, UPKG_MAGIC, UPKG_VERSION, UpkgFooter,
+};
+use crate::packer::{UpkgPacker, pack_installer};
+use crate::reader::{UpkgPayloadSource, UpkgReader, has_embedded_payload};
+use crate::security::{ExtractionQuota, sanitize_archive_path};
+
+/// 构造一个包含双组件的合法测试清单。
+fn sample_manifest() -> InstallerManifest {
+    InstallerManifest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app: AppMetadata {
+            id: "com.unbound.demo".to_owned(),
+            name: "Unbound Demo".to_owned(),
+            version: "1.2.3".to_owned(),
+            publisher: "Unbound UI".to_owned(),
+            description: Some("Demo package for UPKG tests".to_owned()),
+            homepage: None,
+            support_url: None,
+            license_file: None,
+            license_text: None,
+            executable: "demo.exe".to_owned(),
+            icon: None,
+        },
+        install: InstallConfig::default(),
+        components: vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core Files".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core".to_owned(),
+            },
+            ComponentSpec {
+                id: "extras".to_owned(),
+                name: "Extra Plugins".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 512,
+                depends_on: vec!["core".to_owned()],
+                payload_prefix: "extras".to_owned(),
+            },
+        ],
+        shortcuts: Vec::new(),
+        path_entries: Vec::new(),
+        file_associations: Vec::new(),
+        registry_entries: Vec::new(),
+        hooks: HooksSpec::default(),
+        theme: ThemeSpec::default(),
+    }
+}
+
+/// 在临时目录下生成包含多组件文件的载荷源目录。
+fn create_sample_source(dir: &Path) {
+    fs::create_dir_all(dir.join("core/sub")).expect("create core dir");
+    fs::create_dir_all(dir.join("extras")).expect("create extras dir");
+    fs::write(dir.join("core/demo.exe"), b"MZ-demo-binary").expect("write demo.exe");
+    fs::write(dir.join("core/sub/config.toml"), b"mode = \"default\"\n").expect("write config");
+    fs::write(dir.join("extras/plugin.dll"), b"plugin-bytes-12345").expect("write plugin");
+}
+
+/// 手工构造包含原始 Tar 条目的 `UPKG` 测试包，用于验证恶意归档防护。
+fn build_raw_upkg(output_path: &Path, manifest: &InstallerManifest, raw_tar_bytes: &[u8]) {
+    let manifest_raw = manifest.to_toml_string().expect("serialize manifest");
+    let manifest_bytes = manifest_raw.as_bytes();
+    let compressed = zstd::stream::encode_all(raw_tar_bytes, 1).expect("zstd compress");
+
+    let mut hasher = Sha256::new();
+    hasher.update(manifest_bytes);
+    hasher.update(&compressed);
+    let provisional = UpkgFooter::new(
+        manifest_bytes.len() as u64,
+        compressed.len() as u64,
+        [0; 32],
+    );
+    hasher.update(provisional.header_prefix_bytes());
+    let sha256: [u8; 32] = hasher.finalize().into();
+
+    let footer = UpkgFooter::new(manifest_bytes.len() as u64, compressed.len() as u64, sha256);
+
+    let mut file = fs::File::create(output_path).expect("create raw upkg");
+    file.write_all(manifest_bytes).expect("write manifest");
+    file.write_all(&compressed).expect("write payload");
+    file.write_all(&footer.to_bytes()).expect("write footer");
+}
+
+/// 构造包含手工路径名（绕过 tar Builder 路径校验）的单条目 Tar 字节流。
+fn build_malicious_tar_with_path(
+    raw_path: &str,
+    entry_type: tar::EntryType,
+    content: &[u8],
+) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+
+    // 直接写入原始名称字段，绕过 tar::Builder 对 `..` 或绝对路径的防御。
+    let path_bytes = raw_path.as_bytes();
+    let header_bytes = header.as_mut_bytes();
+    header_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
+    if entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link {
+        let link_target = b"/etc/passwd";
+        header_bytes[157..157 + link_target.len()].copy_from_slice(link_target);
+    }
+    header.set_cksum();
+
+    let mut tar_data = Vec::new();
+    tar_data.extend_from_slice(header.as_bytes());
+    tar_data.extend_from_slice(content);
+    let rem = content.len() % 512;
+    if rem != 0 {
+        tar_data.resize(tar_data.len() + (512 - rem), 0);
+    }
+    // Tar 结束标记（两个 512 字节全零块）。
+    tar_data.resize(tar_data.len() + 1024, 0);
+    tar_data
+}
+
+#[test]
+fn footer_roundtrip_and_layout() {
+    let sha = [0xAB; 32];
+    let footer = UpkgFooter::new(256, 4096, sha);
+    let bytes = footer.to_bytes();
+    assert_eq!(bytes.len(), UPKG_FOOTER_SIZE);
+    assert_eq!(&bytes[0..8], &UPKG_MAGIC);
+    assert_eq!(&bytes[64..72], &UPKG_FOOTER_MAGIC);
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), UPKG_VERSION);
+    assert!(UpkgFooter::has_magic(&bytes));
+
+    let decoded = UpkgFooter::from_bytes(&bytes).expect("decode footer");
+    assert_eq!(decoded, footer);
+
+    let total_len = 1000 + 256 + 4096 + UPKG_FOOTER_SIZE as u64;
+    let layout = decoded.compute_layout(total_len).expect("compute layout");
+    assert_eq!(layout.stub_len, 1000);
+    assert_eq!(layout.manifest_offset, 1000);
+    assert_eq!(layout.manifest_len, 256);
+    assert_eq!(layout.payload_offset, 1256);
+    assert_eq!(layout.payload_len, 4096);
+    assert_eq!(layout.footer_offset, 5352);
+    assert_eq!(layout.total_len, total_len);
+}
+
+#[test]
+fn footer_rejects_invalid_magic_version_and_bounds() {
+    let valid = UpkgFooter::new(128, 512, [0x11; 32]).to_bytes();
+
+    let mut bad_start = valid;
+    bad_start[0] ^= 0xFF;
+    assert!(UpkgFooter::from_bytes(&bad_start).is_err());
+
+    let mut bad_end = valid;
+    bad_end[71] ^= 0xFF;
+    assert!(UpkgFooter::from_bytes(&bad_end).is_err());
+
+    let mut bad_ver = valid;
+    bad_ver[8..10].copy_from_slice(&2u16.to_le_bytes());
+    assert!(UpkgFooter::from_bytes(&bad_ver).is_err());
+
+    let mut huge_manifest = valid;
+    huge_manifest[12..20].copy_from_slice(&(MAX_MANIFEST_LEN + 1).to_le_bytes());
+    assert!(UpkgFooter::from_bytes(&huge_manifest).is_err());
+
+    let mut bad_reserved = valid;
+    bad_reserved[60] = 1;
+    assert!(UpkgFooter::from_bytes(&bad_reserved).is_err());
+
+    let footer = UpkgFooter::new(128, 512, [0; 32]);
+    assert!(footer.compute_layout(100).is_err());
+}
+
+#[test]
+fn pack_inspect_verify_and_extract_with_stub() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("src");
+    create_sample_source(&source);
+
+    let stub_path = tmp.path().join("stub.exe");
+    let stub_content = b"MZ-fake-windows-stub-binary-0123456789";
+    fs::write(&stub_path, stub_content).expect("write stub");
+    assert!(!has_embedded_payload(&stub_path).expect("check plain stub"));
+
+    let output = tmp.path().join("demo-setup.exe");
+    let manifest = sample_manifest();
+    let summary = pack_installer(Some(&stub_path), &manifest, &source, &output, Some(3))
+        .expect("pack installer");
+
+    assert_eq!(summary.stub_bytes, stub_content.len() as u64);
+    assert_eq!(summary.file_count, 3);
+    assert_eq!(
+        summary.total_bytes,
+        summary.stub_bytes
+            + summary.manifest_bytes
+            + summary.payload_bytes
+            + UPKG_FOOTER_SIZE as u64
+    );
+    assert!(has_embedded_payload(&output).expect("check packed exe"));
+
+    let reader = UpkgReader::open(&output).expect("open reader");
+    let inspection = reader.inspect().expect("inspect");
+    assert_eq!(inspection.version, UPKG_VERSION);
+    assert_eq!(inspection.manifest.app.id, "com.unbound.demo");
+    assert_eq!(inspection.stub_bytes, stub_content.len() as u64);
+    assert_eq!(inspection.sha256_hex, summary.sha256_hex);
+
+    reader.verify_integrity().expect("verify integrity");
+
+    // 仅解压 core 组件，验证前缀过滤与回调。
+    let dest = tmp.path().join("installed");
+    let cancel = CancellationToken::new();
+    let mut callback_count = 0usize;
+    let mut on_file = |_path: &Path, _bytes: u64| {
+        callback_count += 1;
+        Ok(())
+    };
+    let extracted = reader
+        .extract_component("core", "core", &dest, &cancel, &mut on_file)
+        .expect("extract core");
+
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(callback_count, 2);
+    assert_eq!(
+        fs::read(dest.join("demo.exe")).expect("read demo.exe"),
+        b"MZ-demo-binary"
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/config.toml")).expect("read config"),
+        b"mode = \"default\"\n"
+    );
+    assert!(!dest.join("plugin.dll").exists());
+}
+
+#[test]
+fn pure_package_mode_and_payload_source_trait() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("src");
+    create_sample_source(&source);
+
+    let output = tmp.path().join("demo.upkg");
+    let manifest = sample_manifest();
+    let summary = UpkgPacker::new()
+        .pack(None, &manifest, &source, &output)
+        .expect("pack pure package");
+    assert_eq!(summary.stub_bytes, 0);
+
+    let payload_source = UpkgPayloadSource::from_path(&output).expect("open payload source");
+    fn assert_send_sync<T: Send + Sync + PayloadSource>() {}
+    assert_send_sync::<UpkgPayloadSource>();
+
+    assert_eq!(payload_source.manifest().expect("manifest"), manifest);
+    payload_source.verify_integrity().expect("verify");
+
+    let dest = tmp.path().join("out");
+    let cancel = CancellationToken::new();
+    let mut on_file = |_path: &Path, _bytes: u64| Ok(());
+    let files = payload_source
+        .extract_component("extras", "extras", &dest, &cancel, &mut on_file)
+        .expect("extract extras");
+    assert_eq!(files, vec![dest.join("plugin.dll")]);
+}
+
+#[test]
+fn tamper_detection_and_zero_decompression_inspect() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("src");
+    create_sample_source(&source);
+
+    let output = tmp.path().join("tamper.upkg");
+    let manifest = sample_manifest();
+    UpkgPacker::new()
+        .pack(None, &manifest, &source, &output)
+        .expect("pack");
+
+    let layout = *UpkgReader::open(&output).expect("open").layout();
+
+    // 篡改压缩载荷区的单个字节：零解压 inspect 仍可读出清单，但 verify_integrity 必须报错。
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&output)
+            .expect("open rw");
+        f.seek(SeekFrom::Start(layout.payload_offset))
+            .expect("seek");
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut f, &mut byte).expect("read");
+        byte[0] ^= 0x01;
+        f.seek(SeekFrom::Start(layout.payload_offset))
+            .expect("seek back");
+        f.write_all(&byte).expect("write flipped byte");
+    }
+
+    let reader = UpkgReader::open(&output).expect("open succeeds without decompressing payload");
+    assert_eq!(reader.manifest().app.id, "com.unbound.demo");
+
+    let err = reader
+        .verify_integrity()
+        .expect_err("tampered payload must fail integrity check");
+    assert!(matches!(err, InstallerError::IntegrityError(_)));
+}
+
+#[test]
+fn extraction_respects_cancellation_token() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("src");
+    create_sample_source(&source);
+    let output = tmp.path().join("cancel.upkg");
+    UpkgPacker::new()
+        .pack(None, &sample_manifest(), &source, &output)
+        .expect("pack");
+
+    let reader = UpkgReader::open(&output).expect("open");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let mut on_file = |_path: &Path, _bytes: u64| Ok(());
+    let err = reader
+        .extract_component(
+            "core",
+            "core",
+            &tmp.path().join("dest"),
+            &cancel,
+            &mut on_file,
+        )
+        .expect_err("cancelled extraction must fail");
+    assert!(matches!(err, InstallerError::Cancelled));
+}
+
+#[test]
+fn security_rejects_traversal_drive_unc_and_reserved_names() {
+    let forbidden = [
+        "../evil.exe",
+        "core/../../evil.exe",
+        r"core\..\evil.exe",
+        "/etc/passwd",
+        r"\Windows\System32\evil.dll",
+        r"\\server\share\evil.exe",
+        "//server/share/evil.exe",
+        r"C:\evil.exe",
+        "C:evil.exe",
+        "core/file.txt:ads",
+        "CON",
+        "core/con.txt",
+        "PRN.exe",
+        "AUX",
+        "NUL.dat",
+        "COM1",
+        "core/com9.log",
+        "LPT1",
+        "lpt9.txt",
+    ];
+    for candidate in forbidden {
+        assert!(
+            sanitize_archive_path(Path::new(candidate)).is_err(),
+            "expected '{candidate}' to be rejected"
+        );
+    }
+
+    let ok = sanitize_archive_path(Path::new("core/sub/app.exe")).expect("valid path");
+    assert_eq!(ok, PathBuf::from("core").join("sub").join("app.exe"));
+}
+
+#[test]
+fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest = sample_manifest();
+    let cancel = CancellationToken::new();
+
+    // 1. 路径遍历攻击包。
+    let traversal_pkg = tmp.path().join("traversal.upkg");
+    let traversal_tar =
+        build_malicious_tar_with_path("../escape.txt", tar::EntryType::Regular, b"boom");
+    build_raw_upkg(&traversal_pkg, &manifest, &traversal_tar);
+    let reader = UpkgReader::open(&traversal_pkg).expect("open traversal pkg");
+    let mut on_file = |_p: &Path, _b: u64| Ok(());
+    let err = reader
+        .extract_component("core", "", &tmp.path().join("d1"), &cancel, &mut on_file)
+        .expect_err("traversal must be rejected");
+    assert!(matches!(err, InstallerError::PayloadError(_)));
+
+    // 2. 符号链接攻击包。
+    let symlink_pkg = tmp.path().join("symlink.upkg");
+    let symlink_tar = build_malicious_tar_with_path("core/link", tar::EntryType::Symlink, b"");
+    build_raw_upkg(&symlink_pkg, &manifest, &symlink_tar);
+    let reader = UpkgReader::open(&symlink_pkg).expect("open symlink pkg");
+    let mut on_file = |_p: &Path, _b: u64| Ok(());
+    let err = reader
+        .extract_component(
+            "core",
+            "core",
+            &tmp.path().join("d2"),
+            &cancel,
+            &mut on_file,
+        )
+        .expect_err("symlink must be rejected");
+    assert!(matches!(err, InstallerError::PayloadError(_)));
+
+    // 3. 解压炸弹配额超限保护。
+    let bomb_pkg = tmp.path().join("bomb.upkg");
+    let payload = vec![b'A'; 4096];
+    let bomb_tar =
+        build_malicious_tar_with_path("core/large.bin", tar::EntryType::Regular, &payload);
+    build_raw_upkg(&bomb_pkg, &manifest, &bomb_tar);
+    let reader = UpkgReader::open(&bomb_pkg)
+        .expect("open bomb pkg")
+        .with_max_extract_bytes(1024);
+    let mut on_file = |_p: &Path, _b: u64| Ok(());
+    let err = reader
+        .extract_component(
+            "core",
+            "core",
+            &tmp.path().join("d3"),
+            &cancel,
+            &mut on_file,
+        )
+        .expect_err("oversized extraction must be rejected");
+    assert!(matches!(err, InstallerError::PayloadError(_)));
+
+    let mut quota = ExtractionQuota::new(10);
+    quota.consume(6).expect("within quota");
+    assert_eq!(quota.extracted_bytes(), 6);
+    assert!(quota.consume(5).is_err());
+}
