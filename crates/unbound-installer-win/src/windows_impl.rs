@@ -951,7 +951,7 @@ impl SystemAdapter for WindowsSystemAdapter {
         let dir_str = install_dir.display().to_string().replace('"', "");
         // 延迟约 2 秒待当前卸载进程退出后删除自身可执行文件，并仅在目录为空时清理安装根目录。
         let script = format!(
-            "ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1"
+            r#"ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1"#
         );
         let _ = Command::new("cmd.exe")
             .args(["/C", &script])
