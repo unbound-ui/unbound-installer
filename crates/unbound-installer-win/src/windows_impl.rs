@@ -949,9 +949,9 @@ impl SystemAdapter for WindowsSystemAdapter {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe_str = exe_path.display().to_string().replace('"', "");
         let dir_str = install_dir.display().to_string().replace('"', "");
-        // 使用 raw_arg 避免 Rust 默认参数引号转义破坏 cmd.exe 语法，并将工作目录切至临时目录避免占用安装根目录锁。
+        // 使用重试循环等待当前卸载进程（含 GUI 完成页停留期间）真正退出后立即删除自身与空安装目录，最长等待约 10 分钟。
         let raw = format!(
-            r#"/C "ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1""#
+            r#"/C "for /L %i in (1,1,600) do (del /F /Q "{exe_str}" >NUL 2>&1 & if not exist "{exe_str}" (rmdir "{dir_str}" >NUL 2>&1 & exit /b 0) & ping 127.0.0.1 -n 2 >NUL)""#
         );
         let _ = Command::new("cmd.exe")
             .raw_arg(&raw)

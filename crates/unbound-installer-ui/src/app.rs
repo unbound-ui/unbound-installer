@@ -15,7 +15,7 @@ use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
 use unbound_app::{
     AppContext, AppEvent, Application, DirtyFlags, EventOutcome, MultiWindowConfig, TitleBarSlots,
-    ViewBuilder, WindowCommand, run_multi_window_with_config,
+    ViewBuilder, WidgetSpec, WindowCommand, run_multi_window_with_config,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -28,8 +28,9 @@ use unbound_platform::{
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
-    ContextClose, ContextMenuState, ImageDesc, MenuDesc, MenuItem, ObjectFit, PathPickerDesc,
-    ProgressDesc, Severity, TitleBarDesc, WindowCaptionLabels, append_subdir_if_missing,
+    ContextClose, ContextMenuState, DevToolsPolicy, ImageDesc, MenuDesc, MenuItem, ObjectFit,
+    PathPickerDesc, ProgressDesc, Severity, TitleBarDesc, WindowCaptionLabels,
+    append_subdir_if_missing,
 };
 
 use unbound_installer_core::{
@@ -766,7 +767,8 @@ impl InstallerApp {
                     });
                 });
             });
-            v.checkbox(
+            controlled_checkbox(
+                v,
                 keys::CHECK_LICENSE,
                 CheckboxDesc::new(Rect::ZERO, s.license_accept_checkbox)
                     .with_checked(vm.license_accepted()),
@@ -819,12 +821,14 @@ impl InstallerApp {
                     card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
                     card.row_start(1408, 16.0, |opts| {
-                        opts.checkbox(
+                        controlled_checkbox(
+                            opts,
                             keys::CHECK_SHORTCUTS,
                             CheckboxDesc::new(Rect::ZERO, s.opt_create_shortcuts)
                                 .with_checked(vm.create_shortcuts()),
                         );
-                        opts.checkbox(
+                        controlled_checkbox(
+                            opts,
                             keys::CHECK_PATH,
                             CheckboxDesc::new(Rect::ZERO, s.opt_add_to_path)
                                 .with_checked(vm.add_to_path()),
@@ -873,7 +877,8 @@ impl InstallerApp {
                                 .with_variant(ButtonVariant::Subtle)
                                 .with_size(ButtonSize::Sm),
                         );
-                        root_row.checkbox(
+                        controlled_checkbox(
+                            root_row,
                             keys::TREE_CHECK_ALL,
                             CheckboxDesc::new(Rect::ZERO, root_label).with_state(root_state),
                         );
@@ -905,7 +910,8 @@ impl InstallerApp {
                                     comp.name,
                                     format_bytes(comp.size_bytes)
                                 );
-                                children.checkbox(
+                                controlled_checkbox(
+                                    children,
                                     key,
                                     CheckboxDesc::new(Rect::ZERO, label)
                                         .with_checked(selected)
@@ -941,7 +947,8 @@ impl InstallerApp {
                                                 sub_comp.name,
                                                 format_bytes(sub_comp.size_bytes)
                                             );
-                                            sub_list.checkbox(
+                                            controlled_checkbox(
+                                                sub_list,
                                                 sub_key,
                                                 CheckboxDesc::new(Rect::ZERO, sub_label)
                                                     .with_checked(sub_selected)
@@ -985,7 +992,8 @@ impl InstallerApp {
 
                 // 1. 软件本体（必选，默认勾选）。
                 card.row_between(1453, |row| {
-                    row.checkbox(
+                    controlled_checkbox(
+                        row,
                         1454,
                         CheckboxDesc::new(
                             Rect::ZERO,
@@ -1002,7 +1010,8 @@ impl InstallerApp {
 
                 // 2. 缓存文件（默认勾选，可取消）。
                 card.row_between(1457, |row| {
-                    row.checkbox(
+                    controlled_checkbox(
+                        row,
                         keys::CHECK_REMOVE_CACHE,
                         CheckboxDesc::new(Rect::ZERO, s.uninstall_cache_title)
                             .with_checked(vm.remove_cache()),
@@ -1013,7 +1022,8 @@ impl InstallerApp {
 
                 // 3. 用户数据（默认不勾选，勾选时提示不可恢复风险）。
                 card.row_between(1460, |row| {
-                    row.checkbox(
+                    controlled_checkbox(
+                        row,
                         keys::CHECK_REMOVE_DATA,
                         CheckboxDesc::new(Rect::ZERO, s.uninstall_user_data_title)
                             .with_checked(vm.remove_data()),
@@ -1114,7 +1124,8 @@ impl InstallerApp {
                 .outcome()
                 .is_none_or(|outcome| outcome.action != InstallAction::Uninstall);
             if can_launch {
-                card.checkbox(
+                controlled_checkbox(
+                    card,
                     keys::CHECK_LAUNCH,
                     CheckboxDesc::new(Rect::ZERO, format!("{} {app_name}", s.launch_app_prefix))
                         .with_checked(vm.launch_after_finish()),
@@ -1305,6 +1316,13 @@ impl Application for InstallerApp {
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
         let vm = self.initial_vm.clone();
         Self::apply_manifest_theme(vm.manifest(), ctx);
+        // 默认禁止向业务下拉菜单注入「Inspect Element」，开发者仍可通过热键或设置 `UNBOUND_DEVTOOLS` 开启。
+        let devtools_policy = if std::env::var_os("UNBOUND_DEVTOOLS").is_some() {
+            DevToolsPolicy::Enabled
+        } else {
+            DevToolsPolicy::HotkeyOnly
+        };
+        ctx.set_devtools_policy(devtools_policy);
         let app_icon_png = Self::extract_manifest_icon_png(vm.manifest());
 
         let initial_dir = vm.install_dir().display().to_string();
@@ -1729,6 +1747,13 @@ impl InstallerApp {
 
         EventOutcome::new(DirtyFlags::NONE)
     }
+}
+
+/// 发射完全受控的复选框（直接按每帧 `CheckboxDesc::state` 渲染，避免内部缓存状态与视图模型不同步）。
+fn controlled_checkbox(ui: &mut ViewBuilder<'_>, key: u64, desc: CheckboxDesc) {
+    let mut layout = RawNodeDesc::container();
+    layout.flex_shrink = 0.0;
+    ui.widget(key, layout, WidgetSpec::Checkbox(desc));
 }
 
 /// 将应用展示名清洗为安全的单级目录名片段（用于自动补全安装路径）。
