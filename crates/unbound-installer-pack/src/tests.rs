@@ -534,8 +534,7 @@ fn png_to_ico_and_group_icon_resource_layout_valid() {
     assert_eq!(prepared_from_ico.png_bytes, Some(png_256));
 
     // 非法格式应报错。
-    let err = crate::icon::prepare_icon_bytes(b"not-an-icon")
-        .expect_err("invalid icon must fail");
+    let err = crate::icon::prepare_icon_bytes(b"not-an-icon").expect_err("invalid icon must fail");
     assert!(matches!(err, InstallerError::InvalidArguments(_)));
 }
 
@@ -558,7 +557,10 @@ fn pack_with_png_icon_embeds_zero_decompression_icon_and_verifies() {
 
     let reader = UpkgReader::open(&out_pkg).expect("open packed file");
     reader.verify_integrity().expect("verify integrity");
-    assert_eq!(reader.icon_png_bytes().expect("read embedded png"), Some(png));
+    assert_eq!(
+        reader.icon_png_bytes().expect("read embedded png"),
+        Some(png)
+    );
 }
 
 #[cfg(windows)]
@@ -607,12 +609,8 @@ fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
         .collect();
     // SAFETY: 以纯数据文件方式加载刚生成的 PE 安装包，仅查询资源表后立即释放。
     unsafe {
-        let module = LoadLibraryExW(
-            PCWSTR(wide_out.as_ptr()),
-            None,
-            LOAD_LIBRARY_AS_DATAFILE,
-        )
-        .expect("LoadLibraryExW on packed exe");
+        let module = LoadLibraryExW(PCWSTR(wide_out.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
+            .expect("LoadLibraryExW on packed exe");
         let icon_res = FindResourceW(
             Some(module),
             PCWSTR(1usize as *const u16),

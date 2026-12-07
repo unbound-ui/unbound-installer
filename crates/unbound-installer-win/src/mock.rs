@@ -594,7 +594,9 @@ impl SystemAdapter for MockSystemAdapter {
         let total = state
             .files
             .iter()
-            .filter(|(file_path, _)| *file_path == norm || file_path.starts_with(&norm))
+            .filter(|(file_path, _)| {
+                file_path.as_path() == norm.as_path() || file_path.starts_with(&norm)
+            })
             .map(|(_, data)| data.len() as u64)
             .fold(0u64, u64::saturating_add);
         Ok(total)

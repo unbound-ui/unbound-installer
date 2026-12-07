@@ -732,10 +732,7 @@ fn encode_base64(input: &[u8]) -> String {
 
 /// 将标准 Base64 字符串（忽略 ASCII 空白）解码为原始字节向量。
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !clean.len().is_multiple_of(4) {
         return Err(InstallerError::ManifestValidation(
             "theme.icon_png_base64 has invalid base64 length".to_owned(),
@@ -756,8 +753,16 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
             ));
         }
 
-        let v2 = if pad2 { 0 } else { decode_base64_char(chunk[2])? };
-        let v3 = if pad3 { 0 } else { decode_base64_char(chunk[3])? };
+        let v2 = if pad2 {
+            0
+        } else {
+            decode_base64_char(chunk[2])?
+        };
+        let v3 = if pad3 {
+            0
+        } else {
+            decode_base64_char(chunk[3])?
+        };
 
         out.push((v0 << 2) | (v1 >> 4));
         if !pad2 {

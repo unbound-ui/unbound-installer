@@ -43,10 +43,7 @@ pub fn is_uninstaller_executable(path: &Path) -> bool {
 /// 且目标目录（优先 `--dir`，其次可执行文件所在目录）存在 `.unbound-installer-receipt.json` 时，
 /// 即使当前可执行文件自身携带内嵌 `UPKG` 载荷，也强制视为维护/卸载启动。
 #[must_use]
-pub fn detect_uninstall_launch(
-    args: &RuntimeCliArgs,
-    sys: &dyn SystemAdapter,
-) -> Option<PathBuf> {
+pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -> Option<PathBuf> {
     let is_uninst_exe = sys
         .current_executable()
         .ok()
@@ -580,9 +577,7 @@ mod tests {
         };
         use unbound_installer_pack::UpkgPacker;
 
-        use super::{
-            detect_uninstall_launch, load_runtime_context, prepare_gui_launch_config,
-        };
+        use super::{detect_uninstall_launch, load_runtime_context, prepare_gui_launch_config};
 
         let tmp = TempDir::new().expect("tempdir");
         let install_dir = tmp.path().join("installed_app");

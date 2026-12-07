@@ -76,12 +76,7 @@ pub fn prepare_icon_bytes(raw: &[u8]) -> Result<PreparedIcon> {
         });
     }
 
-    if raw.len() >= ICO_HEADER_SIZE
-        && raw[0] == 0
-        && raw[1] == 0
-        && raw[2] == 1
-        && raw[3] == 0
-    {
+    if raw.len() >= ICO_HEADER_SIZE && raw[0] == 0 && raw[1] == 0 && raw[2] == 1 && raw[3] == 0 {
         let frames = parse_ico_frames(raw)?;
         // 若 `.ico` 内包含 PNG 帧，挑选像素宽度最大（0 代表 256）的一帧供 GUI 零解压使用。
         let png_bytes = frames
@@ -285,11 +280,7 @@ pub fn inject_pe_icon(exe_path: &Path, ico_bytes: &[u8]) -> Result<bool> {
 
 /// Windows 平台原生 PE 图标资源写入实现。
 #[cfg(windows)]
-fn inject_pe_icon_windows(
-    exe_path: &Path,
-    frames: &[IcoFrame],
-    group_dir: &[u8],
-) -> Result<bool> {
+fn inject_pe_icon_windows(exe_path: &Path, frames: &[IcoFrame], group_dir: &[u8]) -> Result<bool> {
     use std::ffi::c_void;
     use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
@@ -322,14 +313,13 @@ fn inject_pe_icon_windows(
         .collect();
 
     // SAFETY: wide_path 为以 NUL 结尾的有效 UTF-16 路径指针，在调用期间保持存活。
-    let handle = unsafe { BeginUpdateResourceW(PCWSTR(wide_path.as_ptr()), false) }.map_err(
-        |err| {
+    let handle =
+        unsafe { BeginUpdateResourceW(PCWSTR(wide_path.as_ptr()), false) }.map_err(|err| {
             InstallerError::PayloadError(format!(
                 "BeginUpdateResourceW failed for '{}': {err}",
                 exe_path.display()
             ))
-        },
-    )?;
+        })?;
 
     let update_res: Result<()> = (|| {
         for (idx, frame) in frames.iter().enumerate() {

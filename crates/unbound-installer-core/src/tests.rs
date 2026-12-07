@@ -1085,9 +1085,15 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
     sys.write_file(&data_dir.join("profile.db"), &vec![0xBBu8; 8192])
         .expect("seed data file");
 
-    let mut payload = StubPayload::new(manifest.clone(), &sys);
-    payload.add_file("core/", "bin/demo.exe", &vec![0x11u8; 10 * 1024]);
-    payload.add_file("cli/", "bin/demo-cli.exe", &vec![0x22u8; 6 * 1024]);
+    let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    payload.files_by_component.insert(
+        "core".to_owned(),
+        vec![("bin/demo.exe".to_owned(), vec![0x11u8; 10 * 1024])],
+    );
+    payload.files_by_component.insert(
+        "cli".to_owned(),
+        vec![("bin/demo-cli.exe".to_owned(), vec![0x22u8; 6 * 1024])],
+    );
 
     let req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     let outcome = engine
