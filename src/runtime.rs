@@ -445,6 +445,7 @@ fn run_silent(
     request.add_to_path = !args.no_path;
     request.dry_run = args.dry_run;
     request.force = args.force;
+    request.close_running_processes = args.close_running;
 
     let logger = LogSink::new(args.log.as_deref())?;
     let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
@@ -605,10 +606,15 @@ fn prepare_gui_launch_config_with_options(
                 if let Some(logger) = &file_logger {
                     logger.write_line(&format!("Failed: {err}"));
                 }
+                let running_processes = match &err {
+                    InstallerError::ProcessRunning(procs) => procs.clone(),
+                    _ => Vec::new(),
+                };
                 WorkerCompletion::Failed {
                     rolled_back: saw_rollback.load(Ordering::SeqCst),
                     exit_code: err.exit_code(),
                     message: err.to_string(),
+                    running_processes,
                 }
             }
         };

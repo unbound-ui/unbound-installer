@@ -89,6 +89,8 @@ pub mod keys {
     pub const BTN_RETRY: u64 = 204;
     /// 完成页结束按钮键。
     pub const BTN_FINISH: u64 = 205;
+    /// 错误页“关闭运行中程序并重试”按钮键。
+    pub const BTN_CLOSE_AND_RETRY: u64 = 206;
 
     /// 许可协议同意复选框键。
     pub const CHECK_LICENSE: u64 = 300;
@@ -154,6 +156,8 @@ pub enum WorkerCompletion {
         rolled_back: bool,
         /// 映射后的进程退出码。
         exit_code: ExitCode,
+        /// 若失败原因为目标程序正在运行，携带命中的进程名列表。
+        running_processes: Vec<String>,
     },
 }
 
@@ -457,6 +461,7 @@ impl InstallerApp {
                     message: format!("Installer worker panicked: {panic_msg}"),
                     rolled_back: false,
                     exit_code: ExitCode::GeneralError,
+                    running_processes: Vec::new(),
                 }));
                 if let Some(tx) = &sender_panic {
                     let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
@@ -492,11 +497,16 @@ impl InstallerApp {
                     message,
                     rolled_back,
                     exit_code,
+                    running_processes,
                 }) => {
                     state.worker_running = false;
                     state.cancel_token = None;
                     state.set_exit_code(exit_code);
-                    state.vm.finish_error(message, rolled_back);
+                    state.vm.finish_error_with_processes(
+                        message,
+                        rolled_back,
+                        running_processes,
+                    );
                 }
                 WorkerMessage::FolderPicked(path) => {
                     // 用户选择目录后，若末尾不是软件名则自动补全应用目录名。
@@ -860,14 +870,10 @@ impl InstallerApp {
                         };
                         root_row.button(
                             keys::TREE_TOGGLE_EXPAND,
-                            ButtonDesc::icon_btn(if expanded {
-                                s.component_collapse_tooltip
-                            } else {
-                                s.component_expand_tooltip
-                            })
-                            .with_shell_icon(expand_icon)
-                            .with_variant(ButtonVariant::Subtle)
-                            .with_size(ButtonSize::Sm),
+                            ButtonDesc::icon_btn("")
+                                .with_shell_icon(expand_icon)
+                                .with_variant(ButtonVariant::Subtle)
+                                .with_size(ButtonSize::Sm),
                         );
                         root_row.checkbox(
                             keys::TREE_CHECK_ALL,
@@ -882,11 +888,16 @@ impl InstallerApp {
                             .padding(Edges::ltrb(28.0, 4.0, 0.0, 0.0));
                         tree_children_desc.min_width = Dim::px(0.0);
 
+                        let comps = &vm.manifest().components;
                         card.container(1415, tree_children_desc, |children| {
-                            for (idx, comp) in vm.manifest().components.iter().enumerate() {
+                            for (idx, comp) in comps.iter().enumerate() {
+                                if comp.parent.is_some() {
+                                    continue;
+                                }
                                 let key = keys::COMPONENT_BASE + idx as u64;
                                 let selected = vm.is_component_selected(&comp.id);
-                                let badge = if comp.required {
+                                let locked = vm.is_component_locked(&comp.id);
+                                let badge = if locked {
                                     s.component_required_badge
                                 } else {
                                     s.component_optional_badge
@@ -898,8 +909,49 @@ impl InstallerApp {
                                 );
                                 children.checkbox(
                                     key,
-                                    CheckboxDesc::new(Rect::ZERO, label).with_checked(selected),
+                                    CheckboxDesc::new(Rect::ZERO, label)
+                                        .with_checked(selected)
+                                        .with_disabled(locked),
                                 );
+
+                                let sub_indices: Vec<usize> = comps
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| c.parent.as_deref() == Some(comp.id.as_str()))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if !sub_indices.is_empty() {
+                                    let mut sub_desc = RawNodeDesc::container()
+                                        .column()
+                                        .gap(4.0)
+                                        .padding(Edges::ltrb(28.0, 2.0, 0.0, 2.0));
+                                    sub_desc.min_width = Dim::px(0.0);
+                                    children.container(1430 + idx as u64, sub_desc, |sub_list| {
+                                        for sub_idx in sub_indices {
+                                            let sub_comp = &comps[sub_idx];
+                                            let sub_key = keys::COMPONENT_BASE + sub_idx as u64;
+                                            let sub_selected =
+                                                vm.is_component_selected(&sub_comp.id);
+                                            let sub_locked = vm.is_component_locked(&sub_comp.id);
+                                            let sub_badge = if sub_locked {
+                                                s.component_required_badge
+                                            } else {
+                                                s.component_optional_badge
+                                            };
+                                            let sub_label = format!(
+                                                "{} ({sub_badge}, {})",
+                                                sub_comp.name,
+                                                format_bytes(sub_comp.size_bytes)
+                                            );
+                                            sub_list.checkbox(
+                                                sub_key,
+                                                CheckboxDesc::new(Rect::ZERO, sub_label)
+                                                    .with_checked(sub_selected)
+                                                    .with_disabled(sub_locked),
+                                            );
+                                        }
+                                    });
+                                }
                             }
                         });
                     }
@@ -1073,7 +1125,7 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染错误与回滚状态页。
+    /// 渲染错误与回滚状态页（若检测到目标程序正在运行则展示进程清单与自动关闭提示）。
     fn view_error(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let detail = vm.error_message().unwrap_or(s.error_default_detail);
         let rollback_note = if vm.rolled_back() {
@@ -1081,14 +1133,24 @@ impl InstallerApp {
         } else {
             s.error_no_rollback_note
         };
+        let running = vm.blocking_processes();
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
-            card.alert(
-                1701,
-                AlertDesc::new(Rect::ZERO, Severity::Error, s.error_alert_title)
-                    .with_message(detail),
-            );
-            card.text_wrapped_muted(1702, rollback_note, 13.0);
+            if !running.is_empty() {
+                let proc_list = running.join(", ");
+                card.alert(
+                    1701,
+                    AlertDesc::new(Rect::ZERO, Severity::Warning, s.error_running_process_title)
+                        .with_message(format!("{} {proc_list}", s.error_running_process_hint)),
+                );
+            } else {
+                card.alert(
+                    1701,
+                    AlertDesc::new(Rect::ZERO, Severity::Error, s.error_alert_title)
+                        .with_message(detail),
+                );
+                card.text_wrapped_muted(1702, rollback_note, 13.0);
+            }
         });
     }
 
@@ -1213,11 +1275,24 @@ impl InstallerApp {
                             );
                         }
                         WizardPage::Error => {
-                            right.button(
-                                keys::BTN_RETRY,
-                                ButtonDesc::new(Rect::ZERO, s.btn_retry)
-                                    .with_variant(ButtonVariant::Primary),
-                            );
+                            if !vm.blocking_processes().is_empty() {
+                                right.button(
+                                    keys::BTN_RETRY,
+                                    ButtonDesc::new(Rect::ZERO, s.btn_retry)
+                                        .with_variant(ButtonVariant::Secondary),
+                                );
+                                right.button(
+                                    keys::BTN_CLOSE_AND_RETRY,
+                                    ButtonDesc::new(Rect::ZERO, s.btn_close_and_retry)
+                                        .with_variant(ButtonVariant::Primary),
+                                );
+                            } else {
+                                right.button(
+                                    keys::BTN_RETRY,
+                                    ButtonDesc::new(Rect::ZERO, s.btn_retry)
+                                        .with_variant(ButtonVariant::Primary),
+                                );
+                            }
                         }
                     }
                 }
@@ -1547,6 +1622,12 @@ impl InstallerApp {
                     let display = state.vm.install_dir().display().to_string();
                     state.dir_input_cache.clone_from(&display);
                     ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
+                    return EventOutcome::new(DirtyFlags::PAINT);
+                }
+            }
+            keys::BTN_CLOSE_AND_RETRY => {
+                if state.vm.retry_with_close_running() {
+                    self.start_worker(state, ctx);
                     return EventOutcome::new(DirtyFlags::PAINT);
                 }
             }
