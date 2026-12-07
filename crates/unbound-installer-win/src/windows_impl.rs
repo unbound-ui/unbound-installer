@@ -1024,8 +1024,8 @@ fn encode_utf16_bytes(input: &str) -> Vec<u8> {
 /// 将 `REG_SZ` / `REG_EXPAND_SZ` 的 UTF-16LE 字节流解码为 Rust 字符串并去除尾部 NUL。
 fn decode_utf16_bytes(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    for &chunk in bytes.as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes(chunk));
     }
     while units.last() == Some(&0) {
         units.pop();
