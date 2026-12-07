@@ -15,8 +15,8 @@ use unbound_installer_core::{
     RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, LPARAM,
-    RPC_E_CHANGED_MODE, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    HANDLE, LPARAM, RPC_E_CHANGED_MODE, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -30,12 +30,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD,
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-    RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonDesktop, FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Desktop,
-    FOLDERID_Programs, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
+    FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_Programs,
+    FOLDERID_PublicDesktop, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
     SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -57,6 +58,9 @@ const CLASSES_SUBKEY_ROOT: &str = r"Software\Classes";
 
 /// `SendMessageTimeoutW` 广播环境变量变更时的单窗口超时时间（毫秒）。
 const BROADCAST_TIMEOUT_MS: u32 = 5_000;
+
+/// 注册表读取遇 `ERROR_MORE_DATA`（并发写入扩容）时的最大重试次数。
+const MAX_REGISTRY_READ_RETRIES: usize = 8;
 
 /// Windows 平台原生 [`SystemAdapter`] 实现，直接集成真实 Win32 API。
 #[derive(Debug, Default, Clone, Copy)]
@@ -186,7 +190,7 @@ impl SystemAdapter for WindowsSystemAdapter {
     fn relaunch_elevated(&self, args: &[String]) -> Result<()> {
         let exe = self.current_executable()?;
         let exe_wide = path_to_wide_null(&exe);
-        let params = format_windows_command_args(args);
+        let params = crate::format_windows_command_args(args);
         let params_wide = to_wide_null(&params);
 
         // SAFETY: 所有 PCWSTR 参数均以 NUL 结尾且在 ShellExecuteW 调用期间保持存活。
@@ -196,7 +200,7 @@ impl SystemAdapter for WindowsSystemAdapter {
                 w!("runas"),
                 PCWSTR(exe_wide.as_ptr()),
                 PCWSTR(params_wide.as_ptr()),
-                None,
+                PCWSTR::null(),
                 SW_SHOWNORMAL,
             )
         };
@@ -317,22 +321,34 @@ impl SystemAdapter for WindowsSystemAdapter {
         }
         check_win32("read_registry", size_err)?;
 
-        let mut buffer = vec![0u8; usize::try_from(byte_len).unwrap_or(0)];
-        // SAFETY: `buffer` 容量已按首次查询结果精确分配，`byte_len` 与缓冲区长度一致。
-        let read_err = unsafe {
-            RegQueryValueExW(
-                key.0,
-                PCWSTR(value_wide.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buffer.as_mut_ptr()),
-                Some(&mut byte_len),
-            )
-        };
-        if is_not_found(read_err) {
-            return Ok(None);
+        let mut buffer = Vec::new();
+        let mut completed = false;
+        for _ in 0..MAX_REGISTRY_READ_RETRIES {
+            buffer.resize(usize::try_from(byte_len).unwrap_or(0), 0);
+            // SAFETY: `buffer` 容量已按最新 `byte_len` 精确分配，满足 RegQueryValueExW 写入契约。
+            let read_err = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    PCWSTR(value_wide.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some(buffer.as_mut_ptr()),
+                    Some(&mut byte_len),
+                )
+            };
+            if read_err == ERROR_MORE_DATA {
+                continue;
+            }
+            if is_not_found(read_err) {
+                return Ok(None);
+            }
+            check_win32("read_registry", read_err)?;
+            completed = true;
+            break;
         }
-        check_win32("read_registry", read_err)?;
+        if !completed {
+            check_win32("read_registry", ERROR_MORE_DATA)?;
+        }
         buffer.truncate(usize::try_from(byte_len).unwrap_or(buffer.len()));
 
         let parsed = match reg_type {
@@ -803,7 +819,12 @@ impl SystemAdapter for WindowsSystemAdapter {
             self.read_registry(hive, scope, &ext_subkey, "")?
             && current_prog_id == prog_id
         {
-            self.delete_registry_key(hive, scope, &ext_subkey)?;
+            // 仅删除扩展名主键的默认值并尝试删除空主键，避免误删其他程序的 OpenWithProgids 子键。
+            self.delete_registry_value(hive, scope, &ext_subkey, "")?;
+            let root = resolve_hkey(hive, scope);
+            let ext_wide = to_wide_null(&ext_subkey);
+            // SAFETY: `root` 为预定义有效根键，`ext_wide` 以 NUL 结尾；主键非空时忽略删除错误。
+            let _ = unsafe { RegDeleteKeyW(root, PCWSTR(ext_wide.as_ptr())) };
         }
 
         self.delete_registry_key(hive, scope, &prog_subkey)?;
@@ -943,7 +964,7 @@ fn find_existing_ancestor(path: &Path) -> PathBuf {
 fn resolve_known_folder(location: ShortcutLocation, scope: InstallScope) -> Result<PathBuf> {
     let folder_id = match (location, scope) {
         (ShortcutLocation::Desktop, InstallScope::PerUser) => &FOLDERID_Desktop,
-        (ShortcutLocation::Desktop, InstallScope::PerMachine) => &FOLDERID_CommonDesktop,
+        (ShortcutLocation::Desktop, InstallScope::PerMachine) => &FOLDERID_PublicDesktop,
         (ShortcutLocation::StartMenu, InstallScope::PerUser) => &FOLDERID_StartMenu,
         (ShortcutLocation::StartMenu, InstallScope::PerMachine) => &FOLDERID_CommonStartMenu,
         (ShortcutLocation::StartMenuProgramFolder, InstallScope::PerUser) => &FOLDERID_Programs,
@@ -1020,17 +1041,3 @@ fn normalize_path_segment(segment: &str) -> String {
         .replace('/', "\\")
 }
 
-/// 将命令行参数列表按 Windows 命令行规则转义并拼接为单个参数字符串。
-fn format_windows_command_args(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-                let escaped = arg.replace('"', "\\\"");
-                format!("\"{escaped}\"")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}

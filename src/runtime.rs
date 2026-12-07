@@ -4,14 +4,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use unbound_installer_core::{
     AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExitCode,
     FnProgressSink, InstallAction, InstallConfig, InstallEngine, InstallProgress, InstallReceipt,
-    InstallRequest, InstallScope, InstallerError, InstallerManifest, PayloadSource, ProgressSink,
-    Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
+    InstallRequest, InstallScope, InstallStage, InstallerError, InstallerManifest, PayloadSource,
+    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
 };
 use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
 use unbound_installer_ui::{
@@ -272,36 +272,51 @@ fn run_gui(
 
     let log_path = args.log.clone();
     let sys_worker = Arc::clone(&sys);
+    // `InstallerApp::start_worker` 已在独立后台线程中调用该回调，此处直接同步执行避免双层建线程。
     let worker: InstallWorkerFn = Arc::new(move |request, progress, cancel, done| {
-        let sys_thread = Arc::clone(&sys_worker);
-        let payload_thread = payload.clone();
-        let log_thread = log_path.clone();
+        let file_logger = log_path
+            .as_deref()
+            .and_then(|p| LogSink::new(Some(p)).ok())
+            .map(Arc::new);
+        let logger_for_sink = file_logger.clone();
+        let saw_rollback = Arc::new(AtomicBool::new(false));
+        let saw_rollback_sink = Arc::clone(&saw_rollback);
 
-        thread::spawn(move || {
-            let file_logger = log_thread
-                .as_deref()
-                .and_then(|p| LogSink::new(Some(p)).ok());
-            let combined_sink = FnProgressSink::new(move |event: InstallProgress| {
+        let combined_sink = FnProgressSink::new(move |event: InstallProgress| {
+            if event.stage == InstallStage::RollingBack {
+                saw_rollback_sink.store(true, Ordering::SeqCst);
+            }
+            if let Some(logger) = &logger_for_sink {
+                logger.on_progress(event.clone());
+            }
+            progress.on_progress(event);
+        });
+
+        let engine = InstallEngine::new(sys_worker.as_ref());
+        let payload_ref = payload.as_deref().map(|src| src as &dyn PayloadSource);
+        let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
+            Ok(outcome) => {
                 if let Some(logger) = &file_logger {
-                    logger.on_progress(event.clone());
+                    logger.write_line(&format!(
+                        "Completed {:?} in {}",
+                        outcome.action,
+                        outcome.install_dir.display()
+                    ));
                 }
-                progress.on_progress(event);
-            });
-
-            let engine = InstallEngine::new(sys_thread.as_ref());
-            let payload_ref = payload_thread
-                .as_deref()
-                .map(|src| src as &dyn PayloadSource);
-            let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
-                Ok(outcome) => WorkerCompletion::Succeeded(Box::new(outcome)),
-                Err(err) => WorkerCompletion::Failed {
-                    rolled_back: error_implies_rollback(&err),
+                WorkerCompletion::Succeeded(Box::new(outcome))
+            }
+            Err(err) => {
+                if let Some(logger) = &file_logger {
+                    logger.write_line(&format!("Failed: {err}"));
+                }
+                WorkerCompletion::Failed {
+                    rolled_back: saw_rollback.load(Ordering::SeqCst),
                     exit_code: err.exit_code(),
                     message: err.to_string(),
-                },
-            };
-            done(completion);
-        });
+                }
+            }
+        };
+        done(completion);
     });
 
     let sys_resolver = Arc::clone(&sys);
@@ -329,25 +344,6 @@ fn run_gui(
     };
 
     run_installer_gui(config)
-}
-
-/// 判断给定错误是否发生在事务副作用之后（需要提示已回滚）。
-const fn error_implies_rollback(err: &InstallerError) -> bool {
-    !matches!(
-        err,
-        InstallerError::ManifestParse(_)
-            | InstallerError::ManifestValidation(_)
-            | InstallerError::InvalidArguments(_)
-            | InstallerError::ElevationRequired
-            | InstallerError::ProcessRunning(_)
-            | InstallerError::InsufficientDiskSpace { .. }
-            | InstallerError::IntegrityError(_)
-            | InstallerError::AlreadyInstalled { .. }
-            | InstallerError::DowngradeBlocked { .. }
-            | InstallerError::NotInstalled(_)
-            | InstallerError::MissingPayload
-            | InstallerError::ComponentNotFound(_)
-    )
 }
 
 /// 静默模式进度日志接收器：将每条进度同步写入可选日志文件。

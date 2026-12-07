@@ -62,6 +62,21 @@ pub fn sanitize_archive_path(raw: &Path) -> Result<PathBuf> {
                 "archive entry path '{raw_str}' contains parent traversal '..'"
             )));
         }
+        if segment.bytes().all(|b| b == b'.') {
+            return Err(InstallerError::PayloadError(format!(
+                "archive entry path '{raw_str}' contains forbidden all-dots segment '{segment}'"
+            )));
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return Err(InstallerError::PayloadError(format!(
+                "archive entry path '{raw_str}' contains segment '{segment}' with trailing dot or space"
+            )));
+        }
+        if has_windows_forbidden_chars(segment) {
+            return Err(InstallerError::PayloadError(format!(
+                "archive entry path '{raw_str}' contains forbidden Windows characters in '{segment}'"
+            )));
+        }
         if has_windows_drive_or_colon(segment) {
             return Err(InstallerError::PayloadError(format!(
                 "archive entry path '{raw_str}' contains forbidden Windows drive prefix or colon"
@@ -159,6 +174,13 @@ impl ExtractionQuota {
     pub fn extracted_bytes(&self) -> u64 {
         self.extracted_bytes
     }
+}
+
+/// 检查路径段是否包含 Windows 非法字符（`< > " | ? *` 或 ASCII 控制字符 `0x00..=0x1F`）。
+fn has_windows_forbidden_chars(segment: &str) -> bool {
+    segment
+        .chars()
+        .any(|ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*') || ch.is_ascii_control())
 }
 
 /// 检查路径段是否包含 Windows 盘符前缀（如 `C:`）或冒号字符（如 NTFS ADS）。

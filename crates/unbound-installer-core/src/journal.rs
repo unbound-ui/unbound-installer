@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::manifest::{InstallScope, RegistryHive, RegistryValue};
-use crate::traits::SystemAdapter;
+use crate::traits::{ArpEntry, SystemAdapter};
 
 /// 单条可逆系统变更记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,8 @@ pub enum JournalEntry {
         /// 安装作用域。
         scope: InstallScope,
     },
+    /// 本次事务覆写的既有 ARP 卸载入口（回滚时恢复旧版 ARP 元数据而非注销）。
+    ReplacedArp(Box<ArpEntry>),
 }
 
 /// 线程安全的事务变更日志，用于在失败或取消时按 LIFO 逆序恢复系统状态。
@@ -213,6 +215,14 @@ impl TransactionJournal {
                 JournalEntry::RegisteredArp { app_id, scope } => {
                     if let Err(err) = sys.unregister_arp(&app_id, scope) {
                         diagnostics.push(format!("failed to unregister ARP for '{app_id}': {err}"));
+                    }
+                }
+                JournalEntry::ReplacedArp(previous) => {
+                    if let Err(err) = sys.register_arp(&previous) {
+                        diagnostics.push(format!(
+                            "failed to restore previous ARP for '{}': {err}",
+                            previous.app_id
+                        ));
                     }
                 }
             }

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unbound_app::{
@@ -188,24 +189,37 @@ impl InstallerState {
     /// 返回当前记录的退出码快照。
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
-        self.shared_exit_code
+        *self
+            .shared_exit_code
             .lock()
-            .map(|guard| *guard)
-            .unwrap_or(ExitCode::GeneralError)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 更新共享进程退出码。
     fn set_exit_code(&self, code: ExitCode) {
-        if let Ok(mut guard) = self.shared_exit_code.lock() {
-            *guard = code;
+        let mut guard = self
+            .shared_exit_code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = code;
+    }
+}
+
+impl Drop for InstallerState {
+    fn drop(&mut self) {
+        // 窗口异常关闭或状态机释放时，若后台安装线程仍在运行则主动触发取消信号。
+        if self.worker_running
+            && let Some(token) = &self.cancel_token
+        {
+            token.cancel();
         }
     }
 }
 
 /// 基于 Unbound-UI 的 Win11 Fluent 图形安装向导应用壳。
 pub struct InstallerApp {
-    /// 初始向导视图模型模板（在 `init` 中移入状态）。
-    initial_vm: Option<WizardViewModel>,
+    /// 初始向导视图模型模板（在 `init` 中克隆移入状态）。
+    initial_vm: WizardViewModel,
     /// 后台安装执行器。
     worker: InstallWorkerFn,
     /// 可选的作用域默认目录解析器。
@@ -225,7 +239,7 @@ impl InstallerApp {
         let vm = WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
         let shared_exit_code = Arc::new(Mutex::new(ExitCode::Cancelled));
         let app = Self {
-            initial_vm: Some(vm),
+            initial_vm: vm,
             worker: config.worker,
             default_dir_resolver: config.default_dir_resolver,
             on_launch_app: config.on_launch_app,
@@ -237,16 +251,20 @@ impl InstallerApp {
 
     /// 供无头测试或宿主直接向异步队列注入一条进度事件。
     pub fn enqueue_progress(&self, event: InstallProgress) {
-        if let Ok(mut guard) = self.queue.lock() {
-            guard.push_back(WorkerMessage::Progress(event));
-        }
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_back(WorkerMessage::Progress(event));
     }
 
     /// 供无头测试或宿主直接向异步队列注入一条完成回执。
     pub fn enqueue_completion(&self, completion: WorkerCompletion) {
-        if let Ok(mut guard) = self.queue.lock() {
-            guard.push_back(WorkerMessage::Completed(completion));
-        }
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_back(WorkerMessage::Completed(completion));
     }
 
     /// 将当前清单的主题偏好与可选强调色应用到 `AppContext`。
@@ -290,39 +308,73 @@ impl InstallerApp {
         let request = state.vm.build_install_request();
         let queue_progress = Arc::clone(&self.queue);
         let queue_done = Arc::clone(&self.queue);
+        let queue_panic = Arc::clone(&self.queue);
         let sender_progress = ctx.event_sender();
         let sender_done = ctx.event_sender();
+        let sender_panic = ctx.event_sender();
+        let done_sent = Arc::new(AtomicBool::new(false));
+        let done_sent_cb = Arc::clone(&done_sent);
 
         let progress_sink: Arc<dyn ProgressSink> = Arc::new(FnProgressSink::new(move |ev| {
-            if let Ok(mut guard) = queue_progress.lock() {
-                guard.push_back(WorkerMessage::Progress(ev));
-            }
+            let mut guard = queue_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_back(WorkerMessage::Progress(ev));
             if let Some(tx) = &sender_progress {
                 let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
             }
         }));
 
         let on_done: WorkerDoneFn = Box::new(move |completion| {
-            if let Ok(mut guard) = queue_done.lock() {
+            if !done_sent_cb.swap(true, Ordering::SeqCst) {
+                let mut guard = queue_done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.push_back(WorkerMessage::Completed(completion));
-            }
-            if let Some(tx) = &sender_done {
-                let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                if let Some(tx) = &sender_done {
+                    let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                }
             }
         });
 
         let worker = Arc::clone(&self.worker);
         std::thread::spawn(move || {
-            worker(request, progress_sink, cancel_token, on_done);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(request, progress_sink, cancel_token, on_done);
+            }));
+            if let Err(payload) = result
+                && !done_sent.swap(true, Ordering::SeqCst)
+            {
+                let panic_msg = if let Some(msg) = payload.downcast_ref::<&str>() {
+                    (*msg).to_owned()
+                } else if let Some(msg) = payload.downcast_ref::<String>() {
+                    msg.clone()
+                } else {
+                    "unexpected panic in installer worker thread".to_owned()
+                };
+                let mut guard = queue_panic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.push_back(WorkerMessage::Completed(WorkerCompletion::Failed {
+                    message: format!("Installer worker panicked: {panic_msg}"),
+                    rolled_back: false,
+                    exit_code: ExitCode::GeneralError,
+                }));
+                if let Some(tx) = &sender_panic {
+                    let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                }
+            }
         });
     }
 
     /// 排空跨线程事件队列并同步更新向导状态机。
     fn drain_queue(&self, state: &mut InstallerState, ctx: &mut AppContext) -> bool {
-        let messages: Vec<WorkerMessage> = match self.queue.lock() {
-            Ok(mut guard) => guard.drain(..).collect(),
-            Err(_) => Vec::new(),
-        };
+        let messages: Vec<WorkerMessage> = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
         if messages.is_empty() {
             return false;
         }
@@ -871,10 +923,7 @@ impl Application for InstallerApp {
     type State = InstallerState;
 
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
-        let vm = self
-            .initial_vm
-            .take()
-            .expect("InstallerApp::init must only be called once");
+        let vm = self.initial_vm.clone();
         Self::apply_manifest_theme(vm.manifest(), ctx);
 
         let initial_dir = vm.install_dir().display().to_string();
@@ -1020,9 +1069,10 @@ impl InstallerApp {
                         .initial_dir(initial);
                     pick_folder_async(cfg, move |picked| {
                         if let Some(path) = picked {
-                            if let Ok(mut guard) = queue.lock() {
-                                guard.push_back(WorkerMessage::FolderPicked(path));
-                            }
+                            let mut guard = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push_back(WorkerMessage::FolderPicked(path));
                             if let Some(tx) = sender {
                                 let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
                             }
@@ -1160,17 +1210,14 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
         detail: err.to_string(),
     })?;
 
-    let code = exit_code
+    let code = *exit_code
         .lock()
-        .map(|guard| *guard)
-        .unwrap_or(ExitCode::GeneralError);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(code)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use unbound_app::prelude::PointerButton;
     use unbound_app::testing::HeadlessTestHarness;
     use unbound_installer_core::{
@@ -1545,5 +1592,105 @@ mod tests {
         assert!(dirty.contains(DirtyFlags::PAINT));
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(harness.runtime_mut().context_mut().theme, ThemeKind::Dark);
+    }
+
+    #[test]
+    fn headless_worker_panic_transitions_to_error_page() {
+        let worker: InstallWorkerFn = Arc::new(move |_req, _sink, _cancel, _done| {
+            panic!("simulated worker crash");
+        });
+
+        let (app, exit_code) = InstallerApp::new(GuiLaunchConfig {
+            manifest: test_manifest(false, ThemeSpec::default()),
+            existing_state: ExistingInstallState::NotInstalled,
+            default_dir: PathBuf::from("/opt/unbound-wizard"),
+            worker,
+            default_dir_resolver: None,
+            on_launch_app: None,
+        });
+
+        let mut harness =
+            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        click_widget(&mut harness, keys::BTN_NEXT); // Options
+        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+
+        for _ in 0..100 {
+            let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
+                id: EVT_DRAIN_QUEUE,
+                payload: String::new(),
+            });
+            let _ = harness.step_frame(1.0 / 60.0);
+            if harness.runtime().state().view_model().page() == WizardPage::Error {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Error
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .error_message()
+                .is_some_and(|msg| msg.contains("simulated worker crash"))
+        );
+        assert_eq!(
+            *exit_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ExitCode::GeneralError
+        );
+    }
+
+    #[test]
+    fn dropping_installer_state_cancels_running_worker() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<CancellationToken>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+
+        let worker: InstallWorkerFn = Arc::new(move |_req, _sink, cancel, _done| {
+            if let Some(tx) = started_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(cancel.clone());
+            }
+            for _ in 0..200 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        let (app, _exit_code) = InstallerApp::new(GuiLaunchConfig {
+            manifest: test_manifest(false, ThemeSpec::default()),
+            existing_state: ExistingInstallState::NotInstalled,
+            default_dir: PathBuf::from("/opt/unbound-wizard"),
+            worker,
+            default_dir_resolver: None,
+            on_launch_app: None,
+        });
+
+        let mut harness =
+            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        click_widget(&mut harness, keys::BTN_NEXT); // Options
+        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+
+        let token = started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker should start and send cancel token");
+        assert!(!token.is_cancelled());
+
+        drop(harness);
+        assert!(token.is_cancelled());
     }
 }

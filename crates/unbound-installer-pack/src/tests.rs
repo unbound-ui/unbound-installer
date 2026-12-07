@@ -367,6 +367,18 @@ fn security_rejects_traversal_drive_unc_and_reserved_names() {
         "core/com9.log",
         "LPT1",
         "lpt9.txt",
+        "...",
+        "core/..../file.txt",
+        "core/trailing.",
+        "core/trailing ",
+        "core/bad<name>.txt",
+        "core/bad>name.txt",
+        "core/bad\"name.txt",
+        "core/bad|name.txt",
+        "core/bad?name.txt",
+        "core/bad*name.txt",
+        "core/ctrl\x01.txt",
+        "core/ctrl\x1f.txt",
     ];
     for candidate in forbidden {
         assert!(
@@ -435,8 +447,49 @@ fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
         .expect_err("oversized extraction must be rejected");
     assert!(matches!(err, InstallerError::PayloadError(_)));
 
+    // 配额超限时不应残留任何 `.unbound-part-*` 临时文件或新建空子目录。
+    let d3 = tmp.path().join("d3");
+    assert!(!d3.join("large.bin").exists());
+    assert!(!d3.exists());
+
     let mut quota = ExtractionQuota::new(10);
     quota.consume(6).expect("within quota");
     assert_eq!(quota.extracted_bytes(), 6);
     assert!(quota.consume(5).is_err());
+}
+
+#[test]
+fn failed_extraction_cleans_temp_part_files_and_created_subdirs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest = sample_manifest();
+    let cancel = CancellationToken::new();
+
+    let pkg_path = tmp.path().join("nested_bomb.upkg");
+    let payload = vec![b'Z'; 4096];
+    let tar_bytes = build_malicious_tar_with_path(
+        "core/deep/nested/huge.bin",
+        tar::EntryType::Regular,
+        &payload,
+    );
+    build_raw_upkg(&pkg_path, &manifest, &tar_bytes);
+
+    let dest_dir = tmp.path().join("install_root");
+    fs::create_dir_all(&dest_dir).expect("create install_root");
+
+    let reader = UpkgReader::open(&pkg_path)
+        .expect("open nested_bomb")
+        .with_max_extract_bytes(512);
+    let mut on_file = |_p: &Path, _b: u64| Ok(());
+    let err = reader
+        .extract_component("core", "core", &dest_dir, &cancel, &mut on_file)
+        .expect_err("extraction exceeding quota must fail");
+    assert!(matches!(err, InstallerError::PayloadError(_)));
+
+    // 确认新建的 `deep/nested` 子目录以及 `.unbound-part-*` 临时文件已全部清理。
+    assert!(!dest_dir.join("deep").exists());
+    let remaining: Vec<_> = fs::read_dir(&dest_dir)
+        .expect("read dest_dir")
+        .filter_map(std::result::Result::ok)
+        .collect();
+    assert!(remaining.is_empty(), "unexpected leftover entries: {remaining:?}");
 }
