@@ -20,13 +20,6 @@ use unbound_installer_ui::{
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
 
-/// 解析当前运行应当读取的 `UPKG` 安装包路径。
-///
-/// 解析优先级：
-/// 1. 显式传入的 `--package <FILE>`；
-/// 2. 当前可执行文件自身尾部是否挂载了 `UPKG` 载荷（`has_embedded_payload`）；
-/// 3. 若未挂载载荷且当前动作明确为 `--uninstall`，返回 `Ok(None)` 以回退至安装收据卸载；
-/// 4. 其余无载荷场景返回清晰的 `InstallerError::InvalidArguments`。
 /// 判断给定可执行文件路径的文件名（忽略 ASCII 大小写）是否为 `uninstall` 或 `uninstall.exe`。
 #[must_use]
 pub fn is_uninstaller_executable(path: &Path) -> bool {
@@ -66,6 +59,14 @@ pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -
     }
 }
 
+/// 解析当前运行应当读取的 `UPKG` 安装包路径。
+///
+/// 解析优先级：
+/// 1. 显式传入的 `--package <FILE>`；
+/// 2. 当前可执行文件自身尾部是否挂载了 `UPKG` 载荷（`has_embedded_payload`）；
+/// 3. 若未挂载载荷且当前为卸载启动（`--uninstall` 或可执行文件名为 `uninstall`/`uninstall.exe`），
+///    返回 `Ok(None)` 以回退至安装收据卸载；
+/// 4. 其余无载荷场景返回清晰的 `InstallerError::InvalidArguments`。
 pub fn resolve_package_path(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,

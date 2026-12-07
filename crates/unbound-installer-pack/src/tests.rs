@@ -613,13 +613,13 @@ fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
             .expect("LoadLibraryExW on packed exe");
         let icon_res = FindResourceW(
             Some(module),
-            PCWSTR(1usize as *const u16),
-            PCWSTR(3usize as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
+            PCWSTR(std::ptr::without_provenance(3)),
         );
         let group_res = FindResourceW(
             Some(module),
-            PCWSTR(1usize as *const u16),
-            PCWSTR(14usize as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
+            PCWSTR(std::ptr::without_provenance(14)),
         );
         let _ = FreeLibrary(module);
         assert!(!icon_res.is_invalid(), "RT_ICON id=1 must exist in PE");

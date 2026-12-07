@@ -331,8 +331,8 @@ fn inject_pe_icon_windows(exe_path: &Path, frames: &[IcoFrame], group_dir: &[u8]
             unsafe {
                 UpdateResourceW(
                     handle,
-                    PCWSTR(RT_ICON_TYPE as *const u16),
-                    PCWSTR(icon_id as *const u16),
+                    PCWSTR(std::ptr::without_provenance(RT_ICON_TYPE)),
+                    PCWSTR(std::ptr::without_provenance(icon_id)),
                     LANG_NEUTRAL_ID,
                     Some(frame.data.as_ptr().cast::<c_void>()),
                     data_len,
@@ -352,8 +352,8 @@ fn inject_pe_icon_windows(exe_path: &Path, frames: &[IcoFrame], group_dir: &[u8]
         unsafe {
             UpdateResourceW(
                 handle,
-                PCWSTR(RT_GROUP_ICON_TYPE as *const u16),
-                PCWSTR(1usize as *const u16),
+                PCWSTR(std::ptr::without_provenance(RT_GROUP_ICON_TYPE)),
+                PCWSTR(std::ptr::without_provenance(1)),
                 LANG_NEUTRAL_ID,
                 Some(group_dir.as_ptr().cast::<c_void>()),
                 group_len,
