@@ -182,6 +182,9 @@ pub struct ComponentSpec {
     /// 该组件文件在载荷归档中的路径前缀。
     #[serde(default)]
     pub payload_prefix: String,
+    /// 可选的父组件 ID（用于在向导组件树中呈现实体层级并受父组件控制）。
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 /// 快捷方式投放位置。
@@ -502,8 +505,22 @@ impl InstallerManifest {
             }
         }
 
-        // 校验组件依赖存在且不存在循环依赖。
+        // 校验组件父级与依赖存在且不存在循环依赖。
         for comp in &self.components {
+            if let Some(parent_id) = &comp.parent {
+                if parent_id == &comp.id {
+                    return Err(InstallerError::ManifestValidation(format!(
+                        "component '{}' cannot be its own parent",
+                        comp.id
+                    )));
+                }
+                if !component_map.contains_key(parent_id.as_str()) {
+                    return Err(InstallerError::ManifestValidation(format!(
+                        "component '{}' references unknown parent component '{parent_id}'",
+                        comp.id
+                    )));
+                }
+            }
             for dep in &comp.depends_on {
                 if !component_map.contains_key(dep.as_str()) {
                     return Err(InstallerError::ManifestValidation(format!(

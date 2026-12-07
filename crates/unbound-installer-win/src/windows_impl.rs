@@ -33,7 +33,11 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use std::os::windows::process::CommandExt;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_Programs,
     FOLDERID_PublicDesktop, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
@@ -881,6 +885,79 @@ impl SystemAdapter for WindowsSystemAdapter {
         }
 
         Ok(matched)
+    }
+
+    fn terminate_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let self_pid = std::process::id();
+
+        // SAFETY: 使用标准快照标志枚举当前系统进程并按名终止目标进程（跳过自身 PID）。
+        let raw_snapshot =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|err| {
+                sys_err(
+                    "terminate_processes",
+                    format!("CreateToolhelp32Snapshot failed: {err}"),
+                )
+            })?;
+        let snapshot = OwnedHandle(raw_snapshot);
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+            ..Default::default()
+        };
+        let mut terminated: Vec<String> = Vec::new();
+        let mut has_entry = unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok();
+        while has_entry {
+            if entry.th32ProcessID != self_pid {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                if let Some(target) = names.iter().find(|t| exe_name.eq_ignore_ascii_case(t)) {
+                    // SAFETY: 对非当前进程的命中 PID 申请终止与等待句柄并优雅等待文件锁释放。
+                    if let Ok(proc_raw) = unsafe {
+                        OpenProcess(
+                            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                            false,
+                            entry.th32ProcessID,
+                        )
+                    } {
+                        let proc_handle = OwnedHandle(proc_raw);
+                        if unsafe { TerminateProcess(proc_handle.0, 0) }.is_ok() {
+                            let _ = unsafe { WaitForSingleObject(proc_handle.0, 5_000) };
+                            if !terminated
+                                .iter()
+                                .any(|item| item.eq_ignore_ascii_case(target))
+                            {
+                                terminated.push(target.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            // SAFETY: 沿用同一快照句柄继续遍历下一条进程。
+            has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) }.is_ok();
+        }
+        Ok(terminated)
+    }
+
+    fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe_str = exe_path.display().to_string().replace('"', "");
+        let dir_str = install_dir.display().to_string().replace('"', "");
+        // 延迟约 2 秒待当前卸载进程退出后删除自身可执行文件，并仅在目录为空时清理安装根目录。
+        let script = format!(
+            "ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1"
+        );
+        let _ = Command::new("cmd.exe")
+            .args(["/C", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        Ok(())
     }
 
     fn run_command(

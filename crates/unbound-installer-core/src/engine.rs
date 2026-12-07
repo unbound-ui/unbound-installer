@@ -131,6 +131,8 @@ pub struct InstallRequest {
     pub remove_cache: bool,
     /// 卸载时是否一并清理用户数据目录（默认 `false`）。
     pub remove_data: bool,
+    /// 检测到目标应用进程仍在运行时，是否自动终止这些进程后再继续。
+    pub close_running_processes: bool,
 }
 
 impl InstallRequest {
@@ -153,6 +155,7 @@ impl InstallRequest {
             elevation_args: Vec::new(),
             remove_cache: true,
             remove_data: false,
+            close_running_processes: false,
         }
     }
 }
@@ -369,9 +372,15 @@ impl<'a> InstallEngine<'a> {
         } else {
             receipt.install_dir.clone()
         };
-        let app_bytes = self.sys.dir_size_bytes(&app_dir)?;
-        let cache_bytes = sum_dirs_size_bytes(self.sys, &receipt.cache_dirs)?;
-        let data_bytes = sum_dirs_size_bytes(self.sys, &receipt.data_dirs)?;
+        let mut app_excludes = Vec::with_capacity(receipt.data_dirs.len() + receipt.cache_dirs.len());
+        app_excludes.extend(receipt.data_dirs.iter().cloned());
+        app_excludes.extend(receipt.cache_dirs.iter().cloned());
+        let app_bytes = self
+            .sys
+            .dir_size_bytes_excluding(&app_dir, &app_excludes)?;
+        let cache_bytes = sum_dirs_size_bytes_excluding(self.sys, &receipt.cache_dirs, &[])?;
+        let data_bytes =
+            sum_dirs_size_bytes_excluding(self.sys, &receipt.data_dirs, &receipt.cache_dirs)?;
 
         Ok(UninstallSizeBreakdown {
             app_bytes,
@@ -540,7 +549,7 @@ impl<'a> InstallEngine<'a> {
         };
 
         // 3. 检查冲突运行中进程。
-        self.check_running_processes(manifest, request.force)?;
+        self.check_running_processes(manifest, request.force, request.close_running_processes, progress)?;
 
         // 4. 解析组件集合与磁盘空间预检。
         let resolved_components =
@@ -1269,7 +1278,7 @@ impl<'a> InstallEngine<'a> {
             request.allow_elevation,
             &request.elevation_args,
         )?;
-        self.check_running_processes(manifest, request.force)?;
+        self.check_running_processes(manifest, request.force, request.close_running_processes, progress)?;
 
         if request.dry_run {
             progress.on_progress(InstallProgress::new(
@@ -1381,7 +1390,25 @@ impl<'a> InstallEngine<'a> {
             self.sys.remove_file(&receipt_path)?;
         }
 
-        // 7. 最后尝试删除自包含卸载器副本；若当前进程即该卸载器导致文件被锁则降级为非致命 warning。
+        // 7. 按请求开关分别清理缓存目录（默认删）与用户数据目录（默认保留），正确处理缓存嵌套在数据目录内的场景。
+        if request.remove_cache {
+            remove_extra_dirs(self.sys, &receipt.cache_dirs, cancel)?;
+        }
+        if request.remove_data {
+            if request.remove_cache {
+                remove_extra_dirs(self.sys, &receipt.data_dirs, cancel)?;
+            } else {
+                remove_dirs_preserving_nested(
+                    self.sys,
+                    &receipt.data_dirs,
+                    &receipt.cache_dirs,
+                    cancel,
+                )?;
+            }
+        }
+
+        // 8. 尝试删除自包含卸载器副本；若当前进程即该卸载器导致文件被锁则安排退出后延迟自删。
+        let mut deferred_self_uninstaller: Option<PathBuf> = None;
         if let Some(uninstaller) = &receipt.uninstaller_path
             && self.sys.path_exists(uninstaller)
         {
@@ -1393,8 +1420,9 @@ impl<'a> InstallEngine<'a> {
                             paths_equivalent_case_insensitive(uninstaller, &cur)
                         });
                     if is_self_exe {
+                        deferred_self_uninstaller = Some(uninstaller.clone());
                         warnings.push(format!(
-                            "deferred removal of running uninstaller '{}': {err}",
+                            "scheduled deferred self-removal of running uninstaller '{}': {err}",
                             uninstaller.display()
                         ));
                     } else {
@@ -1404,14 +1432,28 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 8. 尝试按由深到浅顺序清理空目录（含安装根目录）。
-        let mut candidate_dirs: Vec<PathBuf> = receipt
-            .installed_files
-            .iter()
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .collect();
+        // 9. 沿全部祖先目录（含 runtime/ 等中间空目录直至安装根目录）按由深到浅顺序清理空目录。
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        for file_path in &receipt.installed_files {
+            let mut cur = file_path.parent();
+            while let Some(dir) = cur {
+                if !dir.starts_with(&install_dir) {
+                    break;
+                }
+                candidate_dirs.push(dir.to_path_buf());
+                if dir == install_dir {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
         candidate_dirs.push(install_dir.clone());
-        candidate_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        candidate_dirs.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
         candidate_dirs.dedup();
         for dir in candidate_dirs {
             if dir.starts_with(&install_dir) && self.sys.is_dir(&dir) {
@@ -1419,12 +1461,10 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 9. 按请求开关分别清理缓存目录（默认删）与用户数据目录（默认保留）。
-        if request.remove_cache {
-            remove_extra_dirs(self.sys, &receipt.cache_dirs, cancel)?;
-        }
-        if request.remove_data {
-            remove_extra_dirs(self.sys, &receipt.data_dirs, cancel)?;
+        if let Some(uninstaller_exe) = deferred_self_uninstaller {
+            let _ = self
+                .sys
+                .schedule_self_delete(&uninstaller_exe, &install_dir);
         }
 
         if env_changed {
@@ -1526,18 +1566,62 @@ impl<'a> InstallEngine<'a> {
         Ok(())
     }
 
-    /// 检查清单声明的冲突进程是否正在运行。
-    fn check_running_processes(&self, manifest: &InstallerManifest, force: bool) -> Result<()> {
-        if force || manifest.install.running_processes.is_empty() {
+    /// 收集需要检测冲突的目标进程名列表（自动包含主可执行文件及清单 `running_processes` 声明）。
+    #[must_use]
+    pub fn effective_running_process_names(manifest: &InstallerManifest) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !names.iter().any(|item| item.eq_ignore_ascii_case(trimmed)) {
+                names.push(trimmed.to_owned());
+            }
+        };
+        if let Some(exe_name) = Path::new(&manifest.app.executable)
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            push_unique(exe_name);
+        }
+        for name in &manifest.install.running_processes {
+            push_unique(name);
+        }
+        names
+    }
+
+    /// 检查目标应用及清单声明的冲突进程是否正在运行；若允许自动关闭则先优雅终止并复检。
+    fn check_running_processes(
+        &self,
+        manifest: &InstallerManifest,
+        force: bool,
+        close_running: bool,
+        progress: &dyn ProgressSink,
+    ) -> Result<()> {
+        let targets = Self::effective_running_process_names(manifest);
+        if targets.is_empty() {
             return Ok(());
         }
-        let running = self
-            .sys
-            .find_running_processes(&manifest.install.running_processes)?;
-        if !running.is_empty() {
-            return Err(InstallerError::ProcessRunning(running));
+        let running = self.sys.find_running_processes(&targets)?;
+        if running.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        if close_running || force {
+            progress.on_progress(InstallProgress::new(
+                InstallStage::Preflight,
+                8,
+                "Closing running applications",
+                Some(running.join(", ")),
+            ));
+            let _ = self.sys.terminate_processes(&running)?;
+            let still_running = self.sys.find_running_processes(&targets)?;
+            if still_running.is_empty() || force {
+                return Ok(());
+            }
+            return Err(InstallerError::ProcessRunning(still_running));
+        }
+        Err(InstallerError::ProcessRunning(running))
     }
 
     /// 依次执行一组外部生命周期钩子命令。
@@ -1634,6 +1718,99 @@ fn expand_unique_dirs(
         }
     }
     dirs
+}
+
+/// 统计一组目录的总磁盘占用字节数（去重、跳过嵌套在同组更外层目录中的子路径以及 `exclude` 子树）。
+fn sum_dirs_size_bytes_excluding(
+    sys: &dyn SystemAdapter,
+    dirs: &[PathBuf],
+    exclude: &[PathBuf],
+) -> Result<u64> {
+    let mut normalized: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if normalized
+            .iter()
+            .any(|existing| crate::traits::path_is_within(dir, existing))
+        {
+            continue;
+        }
+        normalized.retain(|existing| !crate::traits::path_is_within(existing, dir));
+        normalized.push(dir.clone());
+    }
+    let mut total = 0u64;
+    for dir in normalized {
+        total = total.saturating_add(sys.dir_size_bytes_excluding(&dir, exclude)?);
+    }
+    Ok(total)
+}
+
+/// 删除 `dirs` 中的目录，但完整保留嵌套在其内部的 `preserve` 子树（例如删除 data 但保留 data/cache）。
+fn remove_dirs_preserving_nested(
+    sys: &dyn SystemAdapter,
+    dirs: &[PathBuf],
+    preserve: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for dir in dirs {
+        cancel.check()?;
+        if dir.as_os_str().is_empty() || !sys.path_exists(dir) {
+            continue;
+        }
+        let has_nested_preserve = preserve
+            .iter()
+            .any(|p| !p.as_os_str().is_empty() && crate::traits::path_is_within(p, dir));
+        if !has_nested_preserve {
+            if sys.is_dir(dir) {
+                sys.remove_dir_all(dir)?;
+            } else {
+                sys.remove_file(dir)?;
+            }
+            continue;
+        }
+        remove_fs_entries_except(dir, preserve, cancel)?;
+    }
+    Ok(())
+}
+
+/// 递归删除目录中不属于 `preserve` 子树及其祖先链的条目。
+fn remove_fs_entries_except(
+    dir: &Path,
+    preserve: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    for entry_res in entries {
+        cancel.check()?;
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if preserve
+            .iter()
+            .any(|p| crate::traits::path_is_within(&path, p))
+        {
+            continue;
+        }
+        let is_ancestor_of_preserve = preserve
+            .iter()
+            .any(|p| crate::traits::path_is_within(p, &path));
+        if is_ancestor_of_preserve && path.is_dir() {
+            remove_fs_entries_except(&path, preserve, cancel)?;
+        } else if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 /// 累计多个目录路径的实际磁盘占用总字节数（自动去重）。

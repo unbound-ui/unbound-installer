@@ -108,6 +108,10 @@ pub struct WizardViewModel {
     custom_pages: Vec<CustomPageSpec>,
     /// 当前正在展示的自定义页面 ID；为 `None` 时展示内置 [`WizardPage`]。
     active_custom_page: Option<String>,
+    /// 阻塞本次操作的运行中进程名列表（非空时错误页提供“关闭程序并重试”按钮）。
+    blocking_processes: Vec<String>,
+    /// 下次执行安装/卸载时是否自动关闭阻塞进程。
+    close_running_processes: bool,
 }
 
 impl WizardViewModel {
@@ -156,6 +160,19 @@ impl WizardViewModel {
                 }
             }
         }
+        // 确保所有必选组件及其必选父组件下的子组件默认处于选中状态。
+        for comp in &manifest.components {
+            if comp.required {
+                selected_components.insert(comp.id.clone());
+            } else if let Some(parent_id) = &comp.parent
+                && manifest
+                    .components
+                    .iter()
+                    .any(|p| p.id == *parent_id && p.required)
+            {
+                selected_components.insert(comp.id.clone());
+            }
+        }
 
         let mut vm = Self {
             manifest,
@@ -183,6 +200,8 @@ impl WizardViewModel {
             components_tree_expanded: true,
             custom_pages: Vec::new(),
             active_custom_page: None,
+            blocking_processes: Vec::new(),
+            close_running_processes: false,
         };
         vm.enforce_component_invariants();
         vm
@@ -689,13 +708,48 @@ impl WizardViewModel {
     ///   否则自动取消勾选所有依赖它的非必选组件。
     ///
     /// 返回状态是否发生变更。
-    pub fn toggle_component(&mut self, id: &str) -> bool {
+    /// 判断指定组件是否被必选策略或必选父组件锁定（锁定组件在 UI 中置灰且不可取消勾选）。
+    #[must_use]
+    pub fn is_component_locked(&self, id: &str) -> bool {
         let Some(spec) = self.manifest.components.iter().find(|c| c.id == id) else {
+            return false;
+        };
+        if spec.required {
+            return true;
+        }
+        let mut cursor = spec.parent.as_deref();
+        let mut depth = 0usize;
+        while let Some(parent_id) = cursor {
+            if depth > self.manifest.components.len() {
+                break;
+            }
+            depth += 1;
+            if let Some(parent_spec) = self.manifest.components.iter().find(|c| c.id == parent_id) {
+                if parent_spec.required {
+                    return true;
+                }
+                cursor = parent_spec.parent.as_deref();
+            } else {
+                break;
+            }
+        }
+        let dependents = self.collect_reverse_dependents(id);
+        dependents.iter().any(|dep_id| {
+            self.manifest
+                .components
+                .iter()
+                .find(|c| c.id == *dep_id)
+                .is_some_and(|c| c.required)
+        })
+    }
+
+    pub fn toggle_component(&mut self, id: &str) -> bool {
+        let Some(_spec) = self.manifest.components.iter().find(|c| c.id == id) else {
             return false;
         };
 
         if self.selected_components.contains(id) {
-            if spec.required {
+            if self.is_component_locked(id) {
                 return false;
             }
             // 计算依赖该组件的所有反向依赖闭包，若其中包含必选组件则禁止取消勾选。
@@ -765,6 +819,7 @@ impl WizardViewModel {
             elevation_args: Vec::new(),
             remove_cache: self.remove_cache,
             remove_data: self.remove_data,
+            close_running_processes: self.close_running_processes,
         }
     }
 
@@ -804,12 +859,41 @@ impl WizardViewModel {
 
     /// 标记安装失败或取消并跳转到 `Error` 页。
     pub fn finish_error(&mut self, message: impl Into<String>, rolled_back: bool) {
+        self.finish_error_with_processes(message, rolled_back, Vec::new());
+    }
+
+    /// 记录执行失败状态及可选的阻塞运行中进程列表并切换至错误页。
+    pub fn finish_error_with_processes(
+        &mut self,
+        message: impl Into<String>,
+        rolled_back: bool,
+        running_processes: Vec<String>,
+    ) {
         let msg = message.into();
         self.cancelling = false;
         self.rolled_back = rolled_back;
+        self.blocking_processes = running_processes;
         self.error_message = Some(msg.clone());
         self.push_log(format!("Error: {msg}"));
         self.page = WizardPage::Error;
+    }
+
+    /// 返回阻塞本次操作的运行中进程名列表。
+    #[must_use]
+    pub fn blocking_processes(&self) -> &[String] {
+        &self.blocking_processes
+    }
+
+    /// 在错误页开启自动关闭阻塞进程开关并直接重新进入执行页。
+    pub fn retry_with_close_running(&mut self) -> bool {
+        if self.page != WizardPage::Error {
+            return false;
+        }
+        self.close_running_processes = true;
+        self.blocking_processes.clear();
+        self.reset_execution_state();
+        self.page = WizardPage::Installing;
+        true
     }
 
     /// 从错误页点击 Retry 返回配置页以便重新尝试。
@@ -1034,6 +1118,7 @@ mod tests {
                     size_bytes: 20 * 1024 * 1024,
                     depends_on: Vec::new(),
                     payload_prefix: "core".to_owned(),
+                    parent: None,
                 },
                 ComponentSpec {
                     id: "cli".to_owned(),
@@ -1044,6 +1129,7 @@ mod tests {
                     size_bytes: 5 * 1024 * 1024,
                     depends_on: vec!["core".to_owned()],
                     payload_prefix: "cli".to_owned(),
+                    parent: None,
                 },
                 ComponentSpec {
                     id: "shell-ext".to_owned(),
@@ -1054,6 +1140,7 @@ mod tests {
                     size_bytes: 2 * 1024 * 1024,
                     depends_on: vec!["cli".to_owned()],
                     payload_prefix: "shell".to_owned(),
+                    parent: None,
                 },
             ],
             shortcuts: Vec::new(),

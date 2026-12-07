@@ -48,6 +48,7 @@ impl PayloadSource for InMemoryPayload<'_> {
         &self,
         _component_id: &str,
         payload_prefix: &str,
+        parent: None,
         dest_dir: &Path,
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,
@@ -106,6 +107,7 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 4096,
                 depends_on: Vec::new(),
                 payload_prefix: "core".to_owned(),
+                parent: None,
             },
             ComponentSpec {
                 id: "cli".to_owned(),
@@ -116,6 +118,7 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 2048,
                 depends_on: vec!["core".to_owned()],
                 payload_prefix: "cli".to_owned(),
+                parent: None,
             },
             ComponentSpec {
                 id: "docs".to_owned(),
@@ -126,6 +129,7 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 1024,
                 depends_on: vec!["core".to_owned()],
                 payload_prefix: "docs".to_owned(),
+                parent: None,
             },
         ],
         shortcuts: vec![

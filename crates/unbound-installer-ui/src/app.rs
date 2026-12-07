@@ -1783,6 +1783,7 @@ mod tests {
                     size_bytes: 16 * 1024 * 1024,
                     depends_on: Vec::new(),
                     payload_prefix: "core".to_owned(),
+                    parent: None,
                 },
                 ComponentSpec {
                     id: "cli".to_owned(),
@@ -1793,6 +1794,7 @@ mod tests {
                     size_bytes: 4 * 1024 * 1024,
                     depends_on: vec!["core".to_owned()],
                     payload_prefix: "cli".to_owned(),
+                    parent: None,
                 },
             ],
             shortcuts: Vec::new(),

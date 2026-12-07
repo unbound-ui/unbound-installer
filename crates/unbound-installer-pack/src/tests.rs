@@ -46,6 +46,7 @@ fn sample_manifest() -> InstallerManifest {
                 size_bytes: 1024,
                 depends_on: Vec::new(),
                 payload_prefix: "core".to_owned(),
+                parent: None,
             },
             ComponentSpec {
                 id: "extras".to_owned(),
@@ -56,6 +57,7 @@ fn sample_manifest() -> InstallerManifest {
                 size_bytes: 512,
                 depends_on: vec!["core".to_owned()],
                 payload_prefix: "extras".to_owned(),
+                parent: None,
             },
         ],
         shortcuts: Vec::new(),

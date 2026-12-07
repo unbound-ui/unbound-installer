@@ -874,6 +874,35 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(matched)
     }
 
+    fn terminate_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut state = self.lock();
+        let mut removed = Vec::new();
+        state.running_processes.retain(|proc_name| {
+            if names.iter().any(|t| proc_name.eq_ignore_ascii_case(t)) {
+                removed.push(proc_name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Ok(removed)
+    }
+
+    fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+        let state = self.lock();
+        let mut total = 0u64;
+        for (file_path, bytes) in &state.files {
+            if unbound_installer_core::traits::path_is_within(file_path, path)
+                && !exclude
+                    .iter()
+                    .any(|ex| unbound_installer_core::traits::path_is_within(file_path, ex))
+            {
+                total = total.saturating_add(bytes.len() as u64);
+            }
+        }
+        Ok(total)
+    }
+
     fn run_command(
         &self,
         program: &str,

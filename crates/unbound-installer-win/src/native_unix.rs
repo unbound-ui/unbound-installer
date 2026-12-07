@@ -456,8 +456,72 @@ impl SystemAdapter for NativeSystemAdapter {
         })
     }
 
-    fn find_running_processes(&self, _names: &[String]) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let self_pid = std::process::id();
+        let mut matched = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Ok(matched);
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            let proc_name = comm.trim();
+            for target in names {
+                if proc_name.eq_ignore_ascii_case(target)
+                    && !matched.iter().any(|item: &String| item.eq_ignore_ascii_case(target))
+                {
+                    matched.push(target.clone());
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    fn terminate_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut terminated = Vec::new();
+        let self_pid = std::process::id();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Ok(terminated);
+        };
+        let mut pids = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            let proc_name = comm.trim();
+            if let Some(target) = names.iter().find(|t| proc_name.eq_ignore_ascii_case(t)) {
+                pids.push(pid);
+                if !terminated
+                    .iter()
+                    .any(|item: &String| item.eq_ignore_ascii_case(target))
+                {
+                    terminated.push(target.clone());
+                }
+            }
+        }
+        for pid in pids {
+            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+        }
+        if !terminated.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        Ok(terminated)
     }
 
     fn run_command(

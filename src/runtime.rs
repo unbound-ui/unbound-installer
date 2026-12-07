@@ -362,6 +362,7 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
             size_bytes: 0,
             depends_on: Vec::new(),
             payload_prefix: String::new(),
+            parent: None,
         }]
     } else {
         receipt
@@ -377,6 +378,7 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
                 size_bytes: 0,
                 depends_on: Vec::new(),
                 payload_prefix: String::new(),
+                parent: None,
             })
             .collect()
     };
@@ -826,6 +828,7 @@ mod tests {
                 size_bytes: 1024,
                 depends_on: Vec::new(),
                 payload_prefix: String::new(),
+                parent: None,
             }],
             shortcuts: Vec::new(),
             path_entries: Vec::new(),
@@ -959,6 +962,7 @@ mod tests {
                 size_bytes: 4,
                 depends_on: Vec::new(),
                 payload_prefix: String::new(),
+                parent: None,
             }],
             shortcuts: Vec::new(),
             path_entries: Vec::new(),
