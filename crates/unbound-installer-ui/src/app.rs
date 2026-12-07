@@ -1724,7 +1724,7 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     let mut primary_app = Some(app);
     run_multi_window_with_config(
         mw_config,
-        move |_id: unbound_app::WindowId, _cfg: &WindowConfig| {
+        move |_id: unbound_platform::WindowId, _cfg: &WindowConfig| {
             primary_app.take().unwrap_or_else(|| fallback_app.clone())
         },
     )

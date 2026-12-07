@@ -1196,7 +1196,8 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
 
 #[test]
 fn detects_existing_custom_install_dir_via_arp_and_cross_scope() {
-    let sys = FakeSystemAdapter::new(true);
+    let sys = StubSystem::new();
+    sys.with_state(|s| s.elevated = true);
     let manifest_v1 = sample_manifest("1.0.0");
     let custom_dir = PathBuf::from("/virtual/custom/apps/DemoApp");
     let payload = StubPayload::new(&sys, manifest_v1.clone(), "v1");
@@ -1278,7 +1279,7 @@ impl CustomStep for RecordingStep {
 
 #[test]
 fn custom_steps_execute_in_phase_order_and_rollback_lifo_on_failure() {
-    let sys = FakeSystemAdapter::new(false);
+    let sys = StubSystem::new();
     let manifest = sample_manifest("1.0.0");
     let payload = StubPayload::new(&sys, manifest.clone(), "v1");
     let cancel = CancellationToken::new();
