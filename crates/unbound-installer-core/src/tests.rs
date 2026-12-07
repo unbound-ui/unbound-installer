@@ -532,7 +532,6 @@ impl PayloadSource for StubPayload<'_> {
         &self,
         component_id: &str,
         _payload_prefix: &str,
-        parent: None,
         dest_dir: &Path,
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,

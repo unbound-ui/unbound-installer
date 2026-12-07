@@ -376,9 +376,7 @@ impl<'a> InstallEngine<'a> {
             Vec::with_capacity(receipt.data_dirs.len() + receipt.cache_dirs.len());
         app_excludes.extend(receipt.data_dirs.iter().cloned());
         app_excludes.extend(receipt.cache_dirs.iter().cloned());
-        let app_bytes = self
-            .sys
-            .dir_size_bytes_excluding(&app_dir, &app_excludes)?;
+        let app_bytes = self.sys.dir_size_bytes_excluding(&app_dir, &app_excludes)?;
         let cache_bytes = sum_dirs_size_bytes_excluding(self.sys, &receipt.cache_dirs, &[])?;
         let data_bytes =
             sum_dirs_size_bytes_excluding(self.sys, &receipt.data_dirs, &receipt.cache_dirs)?;
