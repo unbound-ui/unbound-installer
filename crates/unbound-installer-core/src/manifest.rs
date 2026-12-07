@@ -740,7 +740,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
+    for (chunk_idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (chunk_idx + 1) * 4 == clean.len();
         let v0 = decode_base64_char(chunk[0])?;
         let v1 = decode_base64_char(chunk[1])?;

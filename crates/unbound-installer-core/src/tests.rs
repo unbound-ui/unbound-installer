@@ -1078,8 +1078,8 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
     }
 
     // 预置既有缓存目录与用户数据目录文件。
-    let cache_dir = PathBuf::from("/virtual/users/alice/AppData/Local/com.unbound.demo/cache");
-    let data_dir = PathBuf::from("/virtual/users/alice/AppData/Roaming/com.unbound.demo/data");
+    let cache_dir = PathBuf::from("/virtual/users/alice/AppData/Local/io.unbound.demo/cache");
+    let data_dir = PathBuf::from("/virtual/users/alice/AppData/Roaming/io.unbound.demo/data");
     sys.write_file(&cache_dir.join("tiles.bin"), &vec![0xAAu8; 4096])
         .expect("seed cache file");
     sys.write_file(&data_dir.join("profile.db"), &vec![0xBBu8; 8192])
