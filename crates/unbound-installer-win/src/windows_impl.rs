@@ -949,12 +949,13 @@ impl SystemAdapter for WindowsSystemAdapter {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe_str = exe_path.display().to_string().replace('"', "");
         let dir_str = install_dir.display().to_string().replace('"', "");
-        // 延迟约 2 秒待当前卸载进程退出后删除自身可执行文件，并仅在目录为空时清理安装根目录。
-        let script = format!(
-            r#"ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1"#
+        // 使用 raw_arg 避免 Rust 默认参数引号转义破坏 cmd.exe 语法，并将工作目录切至临时目录避免占用安装根目录锁。
+        let raw = format!(
+            r#"/C "ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_str}" >NUL 2>&1 & rmdir "{dir_str}" >NUL 2>&1""#
         );
         let _ = Command::new("cmd.exe")
-            .args(["/C", &script])
+            .raw_arg(&raw)
+            .current_dir(std::env::temp_dir())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         Ok(())
