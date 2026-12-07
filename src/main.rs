@@ -1,18 +1,7 @@
-/// 返回空白模板仓库的默认问候输出。
-fn greeting() -> &'static str {
-    "hello pengj-templates"
-}
+//! `unbound-installer` 双模式自包含安装运行时 Stub 入口。
 
-fn main() {
-    println!("{}", greeting());
-}
+use std::process::ExitCode;
 
-#[cfg(test)]
-mod tests {
-    use super::greeting;
-
-    #[test]
-    fn greeting_returns_expected_message() {
-        assert_eq!(greeting(), "hello pengj-templates");
-    }
+fn main() -> ExitCode {
+    unbound_installer::run_from_env().into()
 }

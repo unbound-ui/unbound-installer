@@ -34,17 +34,28 @@ full_run_paths = [
     ".github/workflows/ci.yml",
 ]
 
-# 工作区扩大后，按需取消注释并拆分为多个 [[partition]]：
-# fallback_partition = "core"
-#
-# [[partition]]
-# name = "core"
-# packages = ["my-core"]
-#
-# [[partition]]
-# name = "app"
-# packages = ["my-app"]
-# features = []
-# apt_packages = []
-# [partition.env]
-# RUST_LOG = "info"
+fallback_partition = "core"
+
+[[partition]]
+name = "core"
+description = "核心事务安装引擎、UPKG 打包协议与 Windows/模拟系统集成层"
+packages = [
+    "unbound-installer-core",
+    "unbound-installer-pack",
+    "unbound-installer-win",
+]
+
+[[partition]]
+name = "cli"
+description = "面向开发者与 CI 的 UPKG 打包、校验与检视 CLI"
+packages = [
+    "unbound-installer-cli",
+]
+
+[[partition]]
+name = "ui"
+description = "Win11 Fluent 图形安装向导与双模式自包含运行时 Stub 端到端测试"
+packages = [
+    "unbound-installer-ui",
+    "unbound-installer",
+]

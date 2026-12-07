@@ -27,6 +27,9 @@ tar = "0.4"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 unbound-installer-core = { path = "crates/unbound-installer-core" }
+unbound-installer-pack = { path = "crates/unbound-installer-pack" }
+unbound-installer-win = { path = "crates/unbound-installer-win" }
+unbound-installer-ui = { path = "crates/unbound-installer-ui" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -38,6 +41,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+unbound-installer-core.workspace = true
+unbound-installer-pack.workspace = true
+unbound-installer-win.workspace = true
+unbound-installer-ui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
