@@ -162,19 +162,6 @@ impl WizardViewModel {
                 }
             }
         }
-        // 确保所有必选组件及其必选父组件下的子组件默认处于选中状态。
-        for comp in &manifest.components {
-            if comp.required {
-                selected_components.insert(comp.id.clone());
-            } else if let Some(parent_id) = &comp.parent
-                && manifest
-                    .components
-                    .iter()
-                    .any(|p| p.id == *parent_id && p.required)
-            {
-                selected_components.insert(comp.id.clone());
-            }
-        }
 
         let mut vm = Self {
             manifest,
@@ -313,18 +300,21 @@ impl WizardViewModel {
                 .all(|comp| self.selected_components.contains(&comp.id))
     }
 
-    /// 点击树形组件根节点复选框：未全选时一键全选，已全选时仅保留必选组件。
+    /// 点击树形组件根节点复选框：未全选时一键全选，已全选时仅保留被锁定的组件。
     pub fn toggle_all_components(&mut self) {
         if self.are_all_components_locked() {
             return;
         }
         if self.are_all_components_selected() {
+            let locked_ids: Vec<String> = self
+                .manifest
+                .components
+                .iter()
+                .filter(|comp| self.is_component_locked(&comp.id))
+                .map(|comp| comp.id.clone())
+                .collect();
             self.selected_components.clear();
-            for comp in &self.manifest.components {
-                if comp.required {
-                    self.selected_components.insert(comp.id.clone());
-                }
-            }
+            self.selected_components.extend(locked_ids);
         } else {
             for comp in &self.manifest.components {
                 self.selected_components.insert(comp.id.clone());
@@ -1049,20 +1039,23 @@ impl WizardViewModel {
         self.recent_logs.push(line);
     }
 
-    /// 补齐全部必选组件以及已选组件的传递依赖。
+    /// 补齐全部锁定组件（含必选组件、必选祖先子孙及必选依赖）以及已选组件的传递依赖。
     fn enforce_component_invariants(&mut self) {
+        let locked_ids: Vec<String> = self
+            .manifest
+            .components
+            .iter()
+            .filter(|comp| self.is_component_locked(&comp.id))
+            .map(|comp| comp.id.clone())
+            .collect();
+        self.selected_components.extend(locked_ids);
+
         let comp_map: HashMap<&str, &ComponentSpec> = self
             .manifest
             .components
             .iter()
             .map(|c| (c.id.as_str(), c))
             .collect();
-
-        for comp in &self.manifest.components {
-            if comp.required {
-                self.selected_components.insert(comp.id.clone());
-            }
-        }
 
         let mut queue: Vec<String> = self.selected_components.iter().cloned().collect();
         let mut idx = 0;
@@ -1578,5 +1571,88 @@ mod tests {
         );
         assert!(!empty_vm.are_all_components_locked());
         assert!(!empty_vm.are_any_components_selected());
+    }
+
+    #[test]
+    fn toggle_all_and_init_preserve_required_ancestor_locked_descendants() {
+        let mut manifest = sample_manifest(false);
+        manifest.components = vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 10 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core".to_owned(),
+                parent: None,
+            },
+            ComponentSpec {
+                id: "core-runtime".to_owned(),
+                name: "Core Runtime".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 4 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core-runtime".to_owned(),
+                parent: Some("core".to_owned()),
+            },
+            ComponentSpec {
+                id: "core-runtime-symbols".to_owned(),
+                name: "Core Runtime Symbols".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 2 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core-runtime-symbols".to_owned(),
+                parent: Some("core-runtime".to_owned()),
+            },
+            ComponentSpec {
+                id: "optional-cli".to_owned(),
+                name: "Optional CLI".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "optional-cli".to_owned(),
+                parent: None,
+            },
+        ];
+
+        let mut vm =
+            WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "/apps/demo");
+
+        // 构造后必选祖先下的非必选子/孙组件即使 default_selected 为 false 也应被锁定并默认选中。
+        assert!(!vm.are_all_components_locked());
+        assert!(!vm.are_all_components_selected());
+        for locked_id in ["core", "core-runtime", "core-runtime-symbols"] {
+            assert!(vm.is_component_locked(locked_id));
+            assert!(vm.is_component_selected(locked_id));
+        }
+        assert!(!vm.is_component_locked("optional-cli"));
+        assert!(!vm.is_component_selected("optional-cli"));
+
+        // 反复在全选与取消全选之间切换：可选兄弟组件正常切换，必选祖先锁定的子/孙组件始终保持选中且锁定。
+        for _ in 0..2 {
+            vm.toggle_all_components();
+            assert!(vm.are_all_components_selected());
+            assert!(vm.is_component_selected("optional-cli"));
+            for locked_id in ["core", "core-runtime", "core-runtime-symbols"] {
+                assert!(vm.is_component_locked(locked_id));
+                assert!(vm.is_component_selected(locked_id));
+            }
+
+            vm.toggle_all_components();
+            assert!(!vm.are_all_components_selected());
+            assert!(!vm.is_component_selected("optional-cli"));
+            for locked_id in ["core", "core-runtime", "core-runtime-symbols"] {
+                assert!(vm.is_component_locked(locked_id));
+                assert!(vm.is_component_selected(locked_id));
+            }
+        }
     }
 }
