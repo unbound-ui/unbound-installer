@@ -164,8 +164,6 @@ impl Language {
 }
 
 /// 安装向导全页面强类型静态文案表。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-
 /// 在 Windows 桌面端直接调用 `kernel32!GetUserDefaultLocaleName` 读取用户首选 BCP-47 区域标签（如 `zh-CN`）。
 #[cfg(windows)]
 fn detect_windows_user_locale() -> Option<String> {
@@ -185,6 +183,7 @@ fn detect_windows_user_locale() -> Option<String> {
     Some(String::from_utf16_lossy(slice))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiStrings {
     /// 窗口标题后缀（如 `"Setup"`）。
     pub window_title_suffix: &'static str,
