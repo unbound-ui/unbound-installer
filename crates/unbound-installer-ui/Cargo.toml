@@ -8,6 +8,7 @@ license.workspace = true
 unbound-installer-core.workspace = true
 unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
+unbound-asset = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
 unbound-icons = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
 unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
 unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "d5f4a22e8198e1873c412bc5bc4ce8fde4e50ba1" }
