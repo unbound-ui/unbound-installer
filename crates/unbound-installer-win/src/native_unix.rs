@@ -92,10 +92,11 @@ struct LocalSystemState {
     broadcast_count: usize,
 }
 
-/// 非 Windows 平台真实文件系统适配器，支持本地端到端安装、升级与卸载流程验证。
+/// 非 Windows 平台真实文件系统适配器，支持 Linux 原生 XDG 桌面集成与隔离态端到端测试。
 pub struct NativeSystemAdapter {
     state_dir: PathBuf,
-    elevated: bool,
+    desktop_integration: bool,
+    elevated_override: Option<bool>,
     available_disk_space: u64,
     state_lock: Mutex<()>,
 }
@@ -107,19 +108,26 @@ impl Default for NativeSystemAdapter {
 }
 
 impl NativeSystemAdapter {
-    /// 使用用户默认状态目录构造本地适配器。
+    /// 使用用户默认状态目录构造本地适配器，并启用真实 Linux XDG 桌面与 PATH 软链集成。
     #[must_use]
     pub fn new() -> Self {
         let state_dir = resolve_default_state_dir();
-        Self::with_state_dir(state_dir)
+        Self {
+            state_dir,
+            desktop_integration: true,
+            elevated_override: None,
+            available_disk_space: DEFAULT_UNIX_DISK_SPACE_BYTES,
+            state_lock: Mutex::new(()),
+        }
     }
 
-    /// 使用指定的状态目录构造本地适配器（便于测试隔离）。
+    /// 使用指定的状态目录构造隔离态本地适配器（禁用宿主桌面写入，专供自动化测试使用）。
     #[must_use]
     pub fn with_state_dir(state_dir: PathBuf) -> Self {
         Self {
             state_dir,
-            elevated: false,
+            desktop_integration: false,
+            elevated_override: Some(false),
             available_disk_space: DEFAULT_UNIX_DISK_SPACE_BYTES,
             state_lock: Mutex::new(()),
         }
@@ -128,7 +136,7 @@ impl NativeSystemAdapter {
     /// 配置模拟的管理员提权状态（链式构造）。
     #[must_use]
     pub fn with_elevated(mut self, elevated: bool) -> Self {
-        self.elevated = elevated;
+        self.elevated_override = Some(elevated);
         self
     }
 
@@ -193,7 +201,7 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn is_elevated(&self) -> bool {
-        self.elevated
+        self.elevated_override.unwrap_or_else(detect_unix_root)
     }
 
     fn relaunch_elevated(&self, _args: &[String]) -> Result<()> {
@@ -341,6 +349,10 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
+        if self.desktop_integration {
+            return create_xdg_desktop_entry(req);
+        }
+
         let scope_dir = match req.scope {
             InstallScope::PerUser => "user",
             InstallScope::PerMachine => "machine",
@@ -376,6 +388,9 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        if self.desktop_integration {
+            sync_unix_bin_symlinks(dir, scope, true)?;
+        }
         let dir_buf = dir.to_path_buf();
         self.with_state_mut(|state| {
             let list = match scope {
@@ -391,6 +406,9 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        if self.desktop_integration {
+            sync_unix_bin_symlinks(dir, scope, false)?;
+        }
         self.with_state_mut(|state| {
             let list = match scope {
                 InstallScope::PerUser => &mut state.path_user,
@@ -403,6 +421,9 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn broadcast_environment_change(&self) -> Result<()> {
+        if self.desktop_integration {
+            refresh_xdg_desktop_database();
+        }
         self.with_state_mut(|state| {
             state.broadcast_count += 1;
             Ok(())
@@ -505,4 +526,227 @@ fn format_registry_key(
 ) -> String {
     let prefix = format_registry_subkey_prefix(hive, scope, subkey);
     format!("{prefix}::{value_name}")
+}
+
+/// 检测当前 Unix 进程是否以 root（effective UID = 0）运行。
+fn detect_unix_root() -> bool {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(effective) = parts.next() {
+                    return effective == "0";
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 将快捷方式名称规范化为安全的文件名片段（用于 `.desktop` 文件名）。
+fn sanitize_desktop_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            slug.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "application".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 生成标准 Freedesktop `.desktop` 文件内容。
+fn render_desktop_entry(req: &ShortcutRequest) -> String {
+    let mut exec = format!("\"{}\"", req.target.display());
+    if let Some(args) = &req.arguments
+        && !args.trim().is_empty()
+    {
+        exec.push(' ');
+        exec.push_str(args.trim());
+    }
+
+    let mut content = format!(
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={}\nExec={exec}\nPath={}\nTerminal=false\nStartupNotify=true\n",
+        req.name,
+        req.working_dir.display()
+    );
+    if let Some(desc) = &req.description
+        && !desc.trim().is_empty()
+    {
+        content.push_str(&format!("Comment={}\n", desc.trim()));
+    }
+    if let Some(icon) = &req.icon {
+        content.push_str(&format!("Icon={}\n", icon.display()));
+    }
+    content
+}
+
+/// 在真实 Linux 环境下创建 XDG `.desktop` 启动器条目。
+fn create_xdg_desktop_entry(req: &ShortcutRequest) -> Result<PathBuf> {
+    let (dir, mode) = match (req.location, req.scope) {
+        (ShortcutLocation::Desktop, InstallScope::PerUser) => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            (PathBuf::from(home).join("Desktop"), 0o755u32)
+        }
+        (ShortcutLocation::Desktop, InstallScope::PerMachine) => {
+            (PathBuf::from("/etc/skel/Desktop"), 0o755u32)
+        }
+        (
+            ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+            InstallScope::PerUser,
+        ) => {
+            let data_home = std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+                    PathBuf::from(home).join(".local").join("share")
+                });
+            (data_home.join("applications"), 0o644u32)
+        }
+        (
+            ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+            InstallScope::PerMachine,
+        ) => (PathBuf::from("/usr/share/applications"), 0o644u32),
+    };
+
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.desktop", sanitize_desktop_slug(&req.name)));
+    fs::write(&path, render_desktop_entry(req))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+
+    Ok(path)
+}
+
+/// 解析当前作用域对应的用户/系统可执行软链目录（`~/.local/bin` 或 `/usr/local/bin`）。
+fn resolve_unix_bin_dir(scope: InstallScope) -> PathBuf {
+    match scope {
+        InstallScope::PerUser => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            PathBuf::from(home).join(".local").join("bin")
+        }
+        InstallScope::PerMachine => PathBuf::from("/usr/local/bin"),
+    }
+}
+
+/// 在 `~/.local/bin` 或 `/usr/local/bin` 中为安装目录下的可执行文件同步创建或清理软链接。
+fn sync_unix_bin_symlinks(dir: &Path, scope: InstallScope, create: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let bin_dir = resolve_unix_bin_dir(scope);
+        if create {
+            if !dir.is_dir() {
+                return Ok(());
+            }
+            fs::create_dir_all(&bin_dir)?;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+                let Some(file_name) = path.file_name() else {
+                    continue;
+                };
+                if file_name == "uninstall" || file_name == "uninstall.exe" {
+                    continue;
+                }
+                let link_path = bin_dir.join(file_name);
+                if let Ok(link_meta) = fs::symlink_metadata(&link_path) {
+                    if link_meta.file_type().is_symlink() {
+                        let _ = fs::remove_file(&link_path);
+                    } else {
+                        continue;
+                    }
+                }
+                symlink(&path, &link_path)?;
+            }
+        } else if bin_dir.is_dir() {
+            for entry in fs::read_dir(&bin_dir)? {
+                let entry = entry?;
+                let link_path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&link_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&link_path)
+                    && target.starts_with(dir)
+                {
+                    let _ = fs::remove_file(&link_path);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, scope, create);
+    }
+    Ok(())
+}
+
+/// 尝试静默调用 `update-desktop-database` 刷新 Linux 桌面启动器缓存。
+fn refresh_xdg_desktop_database() {
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            PathBuf::from(home).join(".local").join("share")
+        });
+    let apps_dir = data_home.join("applications");
+    if apps_dir.is_dir() {
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_desktop_entry_contains_standard_xdg_fields() {
+        let req = ShortcutRequest {
+            name: "Dunting".to_owned(),
+            target: PathBuf::from("/home/user/.local/share/com.dunting.app/dunting"),
+            arguments: Some("%F".to_owned()),
+            working_dir: PathBuf::from("/home/user/.local/share/com.dunting.app"),
+            description: Some("Pure-Rust media workbench".to_owned()),
+            icon: Some(PathBuf::from(
+                "/home/user/.local/share/com.dunting.app/icons/dunting.png",
+            )),
+            location: ShortcutLocation::StartMenu,
+            scope: InstallScope::PerUser,
+            program_folder: None,
+        };
+        let content = render_desktop_entry(&req);
+        assert!(content.contains("[Desktop Entry]"));
+        assert!(content.contains("Name=Dunting"));
+        assert!(content.contains("Exec=\"/home/user/.local/share/com.dunting.app/dunting\" %F"));
+        assert!(content.contains("Icon=/home/user/.local/share/com.dunting.app/icons/dunting.png"));
+        assert_eq!(sanitize_desktop_slug("Dunting App!"), "dunting-app");
+    }
 }
