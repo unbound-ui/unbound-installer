@@ -542,14 +542,10 @@ impl InstallerApp {
                     let asset_id = hdr.request_png(png_bytes);
                     hdr.image(
                         keys::WELCOME_APP_ICON,
-                        ImageDesc::new(
-                            Rect::new(0.0, 0.0, 48.0, 48.0),
-                            Vec2::new(48.0, 48.0),
-                            0,
-                        )
-                        .with_asset(asset_id)
-                        .with_fit(ObjectFit::Contain)
-                        .without_placeholder(),
+                        ImageDesc::new(Rect::new(0.0, 0.0, 48.0, 48.0), Vec2::new(48.0, 48.0), 0)
+                            .with_asset(asset_id)
+                            .with_fit(ObjectFit::Contain)
+                            .without_placeholder(),
                     );
                     hdr.col_stretch(1108, 4.0, |titles| {
                         titles.text_primary(1101, welcome_title, 20.0, 600);
@@ -1291,14 +1287,10 @@ impl Application for InstallerApp {
                 let asset_id = bar.request_png(png_bytes);
                 bar.image(
                     keys::TITLE_APP_ICON,
-                    ImageDesc::new(
-                        Rect::new(0.0, 0.0, 18.0, 18.0),
-                        Vec2::new(18.0, 18.0),
-                        0,
-                    )
-                    .with_asset(asset_id)
-                    .with_fit(ObjectFit::Contain)
-                    .without_placeholder(),
+                    ImageDesc::new(Rect::new(0.0, 0.0, 18.0, 18.0), Vec2::new(18.0, 18.0), 0)
+                        .with_asset(asset_id)
+                        .with_fit(ObjectFit::Contain)
+                        .without_placeholder(),
                 );
             });
         }
