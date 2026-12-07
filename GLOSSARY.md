@@ -1,3 +1,17 @@
 # unbound-installer 术语表
 
 记录本仓库核心领域术语与不变量定义。
+
+## 核心术语
+
+- **InstallerManifest**：声明式安装包清单（TOML 格式，当前 `schema_version = 1`），唯一真源（SSOT）地描述应用元数据、安装作用域策略、可选组件及其依赖图、快捷方式、PATH 条目、文件关联、注册表项、生命周期钩子与 UI 主题配置。
+- **UPKG**：`unbound-installer` 定义的 72 字节尾缀自解压归档协议（Unbound Package）。打包器将压缩后的载荷（如 `tar.zst`）、清单元数据和完整性校验和追加到可独立运行的 `Stub` 可执行文件尾部，末尾固定写入 72B Footer 供运行时 O(1) 定位并校验。
+- **Stub**：自解压安装包的前置原生可执行壳体（通常为 Windows GUI/CLI 二进制）。启动时先探测自身尾部是否存在合法的 `UPKG` Footer；若存在则挂载内嵌载荷进入安装向导或静默安装流程，也可通过 `--package <FILE>` 显式加载外部包。
+- **PayloadSource**：载荷读取与解包抽象接缝（`Send + Sync` trait）。向安装引擎提供清单读取、完整性校验（SHA-256）以及按组件前缀流式解压的能力，使核心引擎与底层压缩格式（`UPKG`、目录载荷或测试内存载荷）彻底解耦。
+- **SystemAdapter**：操作系统副作用抽象接缝（`Send + Sync` trait）。封装环境变量、磁盘空间、UAC 权限与提权、文件系统读写、Windows 注册表、ARP（应用和功能）注册、快捷方式、PATH 修改、环境变更广播、文件关联、运行进程检测与外部命令执行；生产环境由 `unbound-installer-win` 实现，跨平台单元测试由内存替身实现。
+- **TransactionJournal**：事务日志。按时间顺序记录安装/升级/修复/修改过程中的每一项可逆副作用（新建文件、覆盖前备份、新建目录、快捷方式、注册表旧值、PATH 变更、文件关联与 ARP 注册）；当任意步骤失败或触发取消时，按严格 LIFO 逆序执行回滚并收集诊断信息。
+- **InstallReceipt**：安装收据（持久化于 `<install_dir>/.unbound-installer-receipt.json`）。记录已安装应用的版本、作用域、安装目录、组件列表、已安装文件清单、快捷方式、PATH 条目、文件关联、注册表条目及自包含卸载器路径，作为升级探测、修复、修改与精准卸载的唯一本地状态依据。
+- **InstallAction**：安装引擎支持的核心生命周期动作枚举，包括 `Install`（全新安装）、`Upgrade`（版本升级）、`Repair`（修复覆盖）、`Modify`（组件增删）与 `Uninstall`（卸载清理）。
+- **ProgressSink**：进度事件接收接缝（`Send + Sync` trait）。接收核心引擎在各安装阶段（`InstallStage`）发出的百分比、状态消息与明细事件，供 GUI 进度条、CLI 终端输出或测试断言消费。
+- **CancellationToken**：基于 `Arc<AtomicBool>` 的协作式取消令牌。可在 UI 取消按钮、信号处理或超时控制中置位，由安装引擎与 `PayloadSource` 在关键检查点轮询并触发事务回滚。
+- **WizardViewModel**：图形安装向导的展示层状态模型（归属 `unbound-installer-ui`）。将 `InstallerManifest`、`ExistingInstallState`、组件勾选树、目标路径校验与 `ProgressSink` 映射为面向 `unbound-app` Win11 Fluent UI 的可绑定视图状态，隔离业务逻辑与界面渲染。

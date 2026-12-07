@@ -1,0 +1,1000 @@
+//! `unbound-installer-core` 全面单元测试集，使用纯内存 StubSystem 与 StubPayload 验证全部事务与边界场景。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::cli::{ExitCode, RuntimeCliArgs};
+use crate::engine::{ExistingInstallState, InstallAction, InstallEngine, InstallRequest};
+use crate::error::{InstallerError, Result};
+use crate::manifest::{
+    AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, FileAssociationSpec, HookCommand,
+    HooksSpec, InstallConfig, InstallScope, InstallerManifest, PathEntrySpec, RegistryEntrySpec,
+    RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutSpec, ThemePreference,
+    ThemeSpec,
+};
+use crate::receipt::InstallReceipt;
+use crate::traits::{
+    ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
+    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource,
+    ShortcutRequest, SystemAdapter,
+};
+use crate::vars::{VarContext, expand_path, expand_template};
+
+/// 内存系统适配器状态，用于在无 Windows API 环境下完整模拟操作系统副作用。
+#[derive(Debug, Default)]
+struct StubSystemState {
+    env: HashMap<String, String>,
+    available_space: u64,
+    elevated: bool,
+    relaunch_calls: Vec<Vec<String>>,
+    files: HashMap<PathBuf, Vec<u8>>,
+    dirs: HashSet<PathBuf>,
+    current_exe: PathBuf,
+    registry: HashMap<(RegistryHive, String, String), RegistryValue>,
+    arp_entries: HashMap<(InstallScope, String), ArpEntry>,
+    shortcuts: HashMap<PathBuf, ShortcutRequest>,
+    path_entries: HashMap<InstallScope, Vec<PathBuf>>,
+    file_associations: HashMap<(InstallScope, String), FileAssociationRequest>,
+    running_processes: HashSet<String>,
+    executed_commands: Vec<(String, Vec<String>)>,
+    broadcast_count: usize,
+    fail_on_registry_value: Option<String>,
+    fail_on_hook_program: Option<String>,
+}
+
+/// 线程安全的内存 SystemAdapter 替身实现。
+struct StubSystem {
+    state: Mutex<StubSystemState>,
+}
+
+impl StubSystem {
+    /// 创建一个带有默认 Windows 风格环境变量与充足磁盘空间的内存系统替身。
+    fn new() -> Self {
+        let mut env = HashMap::new();
+        env.insert(
+            "LOCALAPPDATA".to_owned(),
+            "/virtual/users/alice/AppData/Local".to_owned(),
+        );
+        env.insert(
+            "PROGRAMFILES".to_owned(),
+            "/virtual/ProgramFiles".to_owned(),
+        );
+        env.insert("USERPROFILE".to_owned(), "/virtual/users/alice".to_owned());
+        env.insert("TEMP".to_owned(), "/virtual/temp".to_owned());
+
+        let current_exe = PathBuf::from("/virtual/setup/demo-setup.exe");
+        let mut files = HashMap::new();
+        files.insert(current_exe.clone(), b"stub-installer-binary".to_vec());
+
+        let mut dirs = HashSet::new();
+        dirs.insert(PathBuf::from("/virtual/setup"));
+
+        Self {
+            state: Mutex::new(StubSystemState {
+                env,
+                available_space: 1024 * 1024 * 1024,
+                elevated: false,
+                files,
+                dirs,
+                current_exe,
+                ..StubSystemState::default()
+            }),
+        }
+    }
+
+    /// 辅助方法：修改内部状态。
+    fn with_state<R>(&self, f: impl FnOnce(&mut StubSystemState) -> R) -> R {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+}
+
+impl SystemAdapter for StubSystem {
+    fn env_var(&self, name: &str) -> Option<String> {
+        self.with_state(|s| s.env.get(name).cloned())
+    }
+
+    fn available_disk_space(&self, _path: &Path) -> Result<u64> {
+        Ok(self.with_state(|s| s.available_space))
+    }
+
+    fn is_elevated(&self) -> bool {
+        self.with_state(|s| s.elevated)
+    }
+
+    fn relaunch_elevated(&self, args: &[String]) -> Result<()> {
+        self.with_state(|s| s.relaunch_calls.push(args.to_vec()));
+        Ok(())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        self.with_state(|s| {
+            let mut current = PathBuf::new();
+            for comp in path.components() {
+                current.push(comp);
+                s.dirs.insert(current.clone());
+            }
+        });
+        Ok(())
+    }
+
+    fn remove_dir(&self, path: &Path) -> Result<()> {
+        self.with_state(|s| {
+            let has_child_file = s.files.keys().any(|f| f.starts_with(path) && f != path);
+            let has_child_dir = s.dirs.iter().any(|d| d.starts_with(path) && d != path);
+            if has_child_file || has_child_dir {
+                return Err(InstallerError::System {
+                    operation: "remove_dir".to_owned(),
+                    detail: format!("directory '{}' is not empty", path.display()),
+                });
+            }
+            s.dirs.remove(path);
+            Ok(())
+        })
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        self.with_state(|s| {
+            s.files.retain(|f, _| !f.starts_with(path));
+            s.dirs.retain(|d| !d.starts_with(path));
+        });
+        Ok(())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        self.with_state(|s| s.files.contains_key(path) || s.dirs.contains(path))
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.with_state(|s| s.dirs.contains(path))
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        self.with_state(|s| {
+            s.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| InstallerError::System {
+                    operation: "read_file".to_owned(),
+                    detail: format!("file '{}' not found", path.display()),
+                })
+        })
+    }
+
+    fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            self.create_dir_all(parent)?;
+        }
+        self.with_state(|s| {
+            s.files.insert(path.to_path_buf(), content.to_vec());
+        });
+        Ok(())
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let data = self.read_file(from)?;
+        self.write_file(to, &data)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        self.with_state(|s| {
+            s.files.remove(path);
+        });
+        Ok(())
+    }
+
+    fn current_executable(&self) -> Result<PathBuf> {
+        Ok(self.with_state(|s| s.current_exe.clone()))
+    }
+
+    fn read_registry(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<Option<RegistryValue>> {
+        let resolved = hive.resolve(scope);
+        Ok(self.with_state(|s| {
+            s.registry
+                .get(&(resolved, subkey.to_owned(), value_name.to_owned()))
+                .cloned()
+        }))
+    }
+
+    fn write_registry(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+        value: &RegistryValue,
+    ) -> Result<()> {
+        let resolved = hive.resolve(scope);
+        self.with_state(|s| {
+            if s.fail_on_registry_value.as_deref() == Some(value_name) {
+                return Err(InstallerError::System {
+                    operation: "write_registry".to_owned(),
+                    detail: format!("injected registry failure on '{value_name}'"),
+                });
+            }
+            s.registry.insert(
+                (resolved, subkey.to_owned(), value_name.to_owned()),
+                value.clone(),
+            );
+            Ok(())
+        })
+    }
+
+    fn delete_registry_value(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<()> {
+        let resolved = hive.resolve(scope);
+        self.with_state(|s| {
+            s.registry
+                .remove(&(resolved, subkey.to_owned(), value_name.to_owned()));
+        });
+        Ok(())
+    }
+
+    fn delete_registry_key(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<()> {
+        let resolved = hive.resolve(scope);
+        self.with_state(|s| {
+            s.registry
+                .retain(|(h, k, _), _| !(*h == resolved && k == subkey));
+        });
+        Ok(())
+    }
+
+    fn register_arp(&self, entry: &ArpEntry) -> Result<()> {
+        self.with_state(|s| {
+            s.arp_entries
+                .insert((entry.scope, entry.app_id.clone()), entry.clone());
+        });
+        Ok(())
+    }
+
+    fn unregister_arp(&self, app_id: &str, scope: InstallScope) -> Result<()> {
+        self.with_state(|s| {
+            s.arp_entries.remove(&(scope, app_id.to_owned()));
+        });
+        Ok(())
+    }
+
+    fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
+        let dir = match req.location {
+            ShortcutLocation::Desktop => PathBuf::from("/virtual/Desktop"),
+            ShortcutLocation::StartMenu => PathBuf::from("/virtual/StartMenu"),
+            ShortcutLocation::StartMenuProgramFolder => PathBuf::from("/virtual/StartMenu")
+                .join(req.program_folder.as_deref().unwrap_or("App")),
+        };
+        let path = dir.join(format!("{}.lnk", req.name));
+        self.write_file(&path, b"shortcut")?;
+        self.with_state(|s| {
+            s.shortcuts.insert(path.clone(), req.clone());
+        });
+        Ok(path)
+    }
+
+    fn remove_shortcut(&self, path: &Path) -> Result<()> {
+        self.remove_file(path)?;
+        self.with_state(|s| {
+            s.shortcuts.remove(path);
+        });
+        Ok(())
+    }
+
+    fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        Ok(self.with_state(|s| {
+            let list = s.path_entries.entry(scope).or_default();
+            if list.iter().any(|p| p == dir) {
+                false
+            } else {
+                list.push(dir.to_path_buf());
+                true
+            }
+        }))
+    }
+
+    fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        Ok(self.with_state(|s| {
+            let list = s.path_entries.entry(scope).or_default();
+            let before = list.len();
+            list.retain(|p| p != dir);
+            list.len() != before
+        }))
+    }
+
+    fn broadcast_environment_change(&self) -> Result<()> {
+        self.with_state(|s| s.broadcast_count += 1);
+        Ok(())
+    }
+
+    fn register_file_association(&self, req: &FileAssociationRequest) -> Result<()> {
+        self.with_state(|s| {
+            s.file_associations
+                .insert((req.scope, req.extension.clone()), req.clone());
+        });
+        Ok(())
+    }
+
+    fn unregister_file_association(
+        &self,
+        extension: &str,
+        _prog_id: &str,
+        scope: InstallScope,
+    ) -> Result<()> {
+        self.with_state(|s| {
+            s.file_associations.remove(&(scope, extension.to_owned()));
+        });
+        Ok(())
+    }
+
+    fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        Ok(self.with_state(|s| {
+            names
+                .iter()
+                .filter(|name| s.running_processes.contains(*name))
+                .cloned()
+                .collect()
+        }))
+    }
+
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+        _working_dir: Option<&Path>,
+    ) -> Result<CommandOutput> {
+        self.with_state(|s| {
+            s.executed_commands
+                .push((program.to_owned(), args.to_vec()));
+            if s.fail_on_hook_program.as_deref() == Some(program) {
+                return Ok(CommandOutput {
+                    exit_code: Some(42),
+                    stdout: String::new(),
+                    stderr: "injected hook error".to_owned(),
+                });
+            }
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: "ok".to_owned(),
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+/// 内存载荷源替身，按组件前缀将预置虚拟文件写入 StubSystem。
+struct StubPayload<'a> {
+    sys: &'a StubSystem,
+    manifest: InstallerManifest,
+    files_by_component: HashMap<String, Vec<(String, Vec<u8>)>>,
+    fail_integrity: bool,
+    cancel_after_component: Option<(String, CancellationToken)>,
+}
+
+impl<'a> StubPayload<'a> {
+    /// 创建一个默认包含 core、cli 与 docs 三个组件载荷的测试载荷源。
+    fn new(sys: &'a StubSystem, manifest: InstallerManifest, version_tag: &str) -> Self {
+        let mut files_by_component = HashMap::new();
+        files_by_component.insert(
+            "core".to_owned(),
+            vec![
+                (
+                    "bin/demo.exe".to_owned(),
+                    format!("demo-binary-{version_tag}").into_bytes(),
+                ),
+                (
+                    "README.txt".to_owned(),
+                    format!("readme-{version_tag}").into_bytes(),
+                ),
+            ],
+        );
+        files_by_component.insert(
+            "cli".to_owned(),
+            vec![(
+                "bin/demo-cli.exe".to_owned(),
+                format!("demo-cli-{version_tag}").into_bytes(),
+            )],
+        );
+        files_by_component.insert(
+            "docs".to_owned(),
+            vec![(
+                "docs/manual.txt".to_owned(),
+                format!("manual-{version_tag}").into_bytes(),
+            )],
+        );
+
+        Self {
+            sys,
+            manifest,
+            files_by_component,
+            fail_integrity: false,
+            cancel_after_component: None,
+        }
+    }
+}
+
+impl PayloadSource for StubPayload<'_> {
+    fn manifest(&self) -> Result<InstallerManifest> {
+        Ok(self.manifest.clone())
+    }
+
+    fn verify_integrity(&self) -> Result<()> {
+        if self.fail_integrity {
+            return Err(InstallerError::IntegrityError(
+                "sha256 digest mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn extract_component(
+        &self,
+        component_id: &str,
+        _payload_prefix: &str,
+        dest_dir: &Path,
+        cancel: &CancellationToken,
+        on_file: &mut FileExtractCallback<'_>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut extracted = Vec::new();
+        if let Some(entries) = self.files_by_component.get(component_id) {
+            for (rel_path, content) in entries {
+                cancel.check()?;
+                let full_path = dest_dir.join(rel_path);
+                self.sys.write_file(&full_path, content)?;
+                on_file(&full_path, content.len() as u64)?;
+                extracted.push(full_path);
+            }
+        }
+        if let Some((trigger_comp, token)) = &self.cancel_after_component
+            && trigger_comp == component_id
+        {
+            token.cancel();
+        }
+        Ok(extracted)
+    }
+}
+
+/// 构造一份功能齐全的测试清单。
+fn sample_manifest(version: &str) -> InstallerManifest {
+    InstallerManifest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app: AppMetadata {
+            id: "io.unbound.demo".to_owned(),
+            name: "Demo App".to_owned(),
+            version: version.to_owned(),
+            publisher: "Unbound Labs".to_owned(),
+            description: Some("Demo desktop application".to_owned()),
+            homepage: Some("https://example.com/demo".to_owned()),
+            support_url: Some("https://example.com/support".to_owned()),
+            license_file: None,
+            license_text: Some("MIT License".to_owned()),
+            executable: "bin/demo.exe".to_owned(),
+            icon: Some("bin/demo.exe".to_owned()),
+        },
+        install: InstallConfig {
+            scope: ScopePolicy::UserChoice,
+            default_scope: InstallScope::PerUser,
+            default_dir_user: "%LOCALAPPDATA%/Programs/{app_id}".to_owned(),
+            default_dir_machine: "%PROGRAMFILES%/{app_name}".to_owned(),
+            allow_dir_change: true,
+            allow_scope_change: true,
+            min_disk_space_bytes: 1024,
+            register_uninstaller: true,
+            running_processes: vec!["demo.exe".to_owned()],
+        },
+        components: vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core Runtime".to_owned(),
+                description: Some("Required application binaries".to_owned()),
+                required: true,
+                default_selected: true,
+                size_bytes: 2048,
+                depends_on: Vec::new(),
+                payload_prefix: "core/".to_owned(),
+            },
+            ComponentSpec {
+                id: "cli".to_owned(),
+                name: "Command Line Tool".to_owned(),
+                description: Some("Optional CLI binary".to_owned()),
+                required: false,
+                default_selected: true,
+                size_bytes: 1024,
+                depends_on: vec!["core".to_owned()],
+                payload_prefix: "cli/".to_owned(),
+            },
+            ComponentSpec {
+                id: "docs".to_owned(),
+                name: "Offline Documentation".to_owned(),
+                description: Some("Manual files".to_owned()),
+                required: false,
+                default_selected: false,
+                size_bytes: 512,
+                depends_on: vec!["cli".to_owned()],
+                payload_prefix: "docs/".to_owned(),
+            },
+        ],
+        shortcuts: vec![ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: Some("--from {app_id}".to_owned()),
+            description: Some("Launch Demo App".to_owned()),
+            icon: Some("bin/demo.exe".to_owned()),
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+        }],
+        path_entries: vec![PathEntrySpec {
+            relative_dir: "bin".to_owned(),
+            component: Some("cli".to_owned()),
+        }],
+        file_associations: vec![FileAssociationSpec {
+            extension: ".demo".to_owned(),
+            prog_id: "Unbound.DemoFile".to_owned(),
+            description: Some("Demo Document".to_owned()),
+            command_args: Some("\"%1\"".to_owned()),
+            icon: Some("bin/demo.exe".to_owned()),
+            component: Some("core".to_owned()),
+        }],
+        registry_entries: vec![RegistryEntrySpec {
+            hive: RegistryHive::AutoScope,
+            subkey: r"Software\Unbound\Demo".to_owned(),
+            value_name: "InstallDir".to_owned(),
+            value: RegistryValue::String("{install_dir}".to_owned()),
+            component: Some("core".to_owned()),
+        }],
+        hooks: HooksSpec {
+            pre_install: vec![HookCommand {
+                program: "pre-check".to_owned(),
+                args: vec!["--version".to_owned(), "{app_version}".to_owned()],
+                working_dir: None,
+                ignore_failure: false,
+            }],
+            post_install: vec![HookCommand {
+                program: "post-setup".to_owned(),
+                args: vec!["--dir".to_owned(), "{install_dir}".to_owned()],
+                working_dir: Some("{install_dir}".to_owned()),
+                ignore_failure: false,
+            }],
+            pre_uninstall: vec![HookCommand {
+                program: "pre-uninst".to_owned(),
+                args: Vec::new(),
+                working_dir: None,
+                ignore_failure: false,
+            }],
+            post_uninstall: vec![HookCommand {
+                program: "post-uninst".to_owned(),
+                args: Vec::new(),
+                working_dir: None,
+                ignore_failure: true,
+            }],
+        },
+        theme: ThemeSpec {
+            mode: ThemePreference::System,
+            accent_color: Some("#0078D4".to_owned()),
+            welcome_title: Some("Welcome to Demo App".to_owned()),
+            welcome_subtitle: None,
+            use_mica: true,
+        },
+    }
+}
+
+#[test]
+fn manifest_toml_roundtrip_and_validation_succeeds() {
+    let manifest = sample_manifest("1.0.0");
+    let toml_str = manifest.to_toml_string().expect("serialize manifest");
+    let reparsed = InstallerManifest::from_toml_str(&toml_str).expect("parse manifest");
+    assert_eq!(manifest, reparsed);
+}
+
+#[test]
+fn manifest_rejects_cyclic_component_dependencies() {
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.components[0].depends_on.push("docs".to_owned());
+    let err = manifest
+        .validate()
+        .expect_err("expected cyclic dependency error");
+    assert!(err.to_string().contains("cyclic component dependency"));
+}
+
+#[test]
+fn manifest_rejects_invalid_version_accent_color_and_extension() {
+    let mut bad_ver = sample_manifest("not-a-semver");
+    assert!(bad_ver.validate().is_err());
+
+    bad_ver.app.version = "1.0.0".to_owned();
+    bad_ver.theme.accent_color = Some("0078D4".to_owned());
+    assert!(bad_ver.validate().is_err());
+
+    bad_ver.theme.accent_color = Some("#0078D4".to_owned());
+    bad_ver.file_associations[0].extension = "demo".to_owned();
+    assert!(bad_ver.validate().is_err());
+}
+
+#[test]
+fn template_variable_expansion_uses_adapter_env() {
+    let sys = StubSystem::new();
+    let manifest = sample_manifest("2.3.4");
+    let ctx = VarContext::from_manifest(&manifest, Some(PathBuf::from("/opt/demo")));
+
+    let expanded = expand_path("%LOCALAPPDATA%/Programs/{app_id}/{app_version}", &ctx, &sys);
+    assert_eq!(
+        expanded,
+        PathBuf::from("/virtual/users/alice/AppData/Local/Programs/io.unbound.demo/2.3.4")
+    );
+
+    let unknown = expand_template("%UNKNOWN_VAR%/{install_dir}/{app_name}", &ctx, &sys);
+    assert_eq!(unknown, "%UNKNOWN_VAR%//opt/demo/Demo App");
+}
+
+#[test]
+fn resolve_components_includes_required_and_transitive_dependencies() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = sample_manifest("1.0.0");
+
+    // 仅请求 docs，应自动补齐传递依赖 cli 与 core。
+    let resolved = engine
+        .resolve_components(&manifest, &["docs".to_owned()])
+        .expect("resolve components");
+    assert_eq!(resolved, vec!["core", "cli", "docs"]);
+}
+
+#[test]
+fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let stages = Mutex::new(Vec::<InstallStage>::new());
+    let sink = FnProgressSink::new(|evt: InstallProgress| {
+        if let Ok(mut guard) = stages.lock() {
+            guard.push(evt.stage);
+        }
+    });
+
+    // 1. Install v1.0.0（默认组件 core + cli）。
+    let m1 = sample_manifest("1.0.0");
+    let p1 = StubPayload::new(&sys, m1.clone(), "v1");
+    let req1 = InstallRequest::for_manifest(m1.clone(), InstallAction::Install);
+    let out1 = engine
+        .execute(req1, Some(&p1), &sink, &cancel)
+        .expect("install v1.0.0");
+
+    assert_eq!(out1.installed_components, vec!["core", "cli"]);
+    assert!(sys.path_exists(&out1.install_dir.join("bin/demo.exe")));
+    assert!(sys.path_exists(&out1.install_dir.join("bin/demo-cli.exe")));
+    assert!(sys.path_exists(&out1.install_dir.join("uninstall.exe")));
+    assert_eq!(sys.with_state(|s| s.broadcast_count), 1);
+    assert_eq!(sys.with_state(|s| s.arp_entries.len()), 1);
+    assert!(
+        stages
+            .lock()
+            .expect("lock stages")
+            .contains(&InstallStage::Completed)
+    );
+
+    // 探测已有安装应为 SameVersion。
+    let state_same = engine
+        .detect_existing_install(&m1, InstallScope::PerUser, None)
+        .expect("detect same");
+    assert!(matches!(
+        state_same,
+        ExistingInstallState::SameVersion { .. }
+    ));
+
+    // 重复安装同版本在非 force 模式下应被拦截。
+    let dup_err = engine
+        .execute(
+            InstallRequest::for_manifest(m1.clone(), InstallAction::Install),
+            Some(&p1),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected already installed error");
+    assert_eq!(dup_err.exit_code(), ExitCode::AlreadyInstalled);
+
+    // 2. Upgrade 至 v2.0.0。
+    let m2 = sample_manifest("2.0.0");
+    let state_up = engine
+        .detect_existing_install(&m2, InstallScope::PerUser, None)
+        .expect("detect upgrade");
+    assert!(matches!(
+        state_up,
+        ExistingInstallState::UpgradeAvailable { .. }
+    ));
+
+    let p2 = StubPayload::new(&sys, m2.clone(), "v2");
+    let out2 = engine
+        .execute(
+            InstallRequest::for_manifest(m2.clone(), InstallAction::Upgrade),
+            Some(&p2),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("upgrade to v2.0.0");
+    assert_eq!(
+        sys.read_file(&out2.install_dir.join("bin/demo.exe"))
+            .expect("read v2 binary"),
+        b"demo-binary-v2"
+    );
+
+    // 3. Repair v2.0.0（损坏文件后修复）。
+    sys.write_file(&out2.install_dir.join("README.txt"), b"corrupted")
+        .expect("corrupt file");
+    let _out_repair = engine
+        .execute(
+            InstallRequest::for_manifest(m2.clone(), InstallAction::Repair),
+            Some(&p2),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("repair v2.0.0");
+    assert_eq!(
+        sys.read_file(&out2.install_dir.join("README.txt"))
+            .expect("read repaired"),
+        b"readme-v2"
+    );
+
+    // 4. Modify：仅保留 core，移除 cli。
+    let mut modify_req = InstallRequest::for_manifest(m2.clone(), InstallAction::Modify);
+    modify_req.selected_components = vec!["core".to_owned()];
+    let out_mod = engine
+        .execute(modify_req, Some(&p2), &NoopProgressSink, &cancel)
+        .expect("modify components");
+    assert_eq!(out_mod.installed_components, vec!["core"]);
+    assert!(!sys.path_exists(&out_mod.install_dir.join("bin/demo-cli.exe")));
+    assert!(sys.path_exists(&out_mod.install_dir.join("bin/demo.exe")));
+
+    // 5. Uninstall：彻底清理。
+    let out_uninst = engine
+        .execute(
+            InstallRequest::for_manifest(m2, InstallAction::Uninstall),
+            None,
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("uninstall");
+    assert!(!sys.path_exists(&out_uninst.install_dir.join("bin/demo.exe")));
+    assert!(!sys.path_exists(&InstallReceipt::receipt_path(&out_uninst.install_dir)));
+    assert_eq!(sys.with_state(|s| s.arp_entries.len()), 0);
+    assert_eq!(sys.with_state(|s| s.shortcuts.len()), 0);
+    assert_eq!(sys.with_state(|s| s.file_associations.len()), 0);
+}
+
+#[test]
+fn failed_install_rolls_back_all_side_effects_in_lifo_order() {
+    let sys = StubSystem::new();
+    // 预设一个已有注册表值，验证回滚会恢复旧值而非直接删除。
+    sys.write_registry(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        r"Software\Unbound\Demo",
+        "InstallDir",
+        &RegistryValue::String("/previous/dir".to_owned()),
+    )
+    .expect("seed old registry value");
+
+    // 在 post_install 钩子阶段注入失败，强制触发完整回滚。
+    sys.with_state(|s| s.fail_on_hook_program = Some("post-setup".to_owned()));
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let cancel = CancellationToken::new();
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected post_install hook failure");
+    assert!(matches!(err, InstallerError::HookFailed { .. }));
+
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+    assert!(!sys.path_exists(&InstallReceipt::receipt_path(&install_dir)));
+    assert_eq!(sys.with_state(|s| s.shortcuts.len()), 0);
+    assert_eq!(sys.with_state(|s| s.arp_entries.len()), 0);
+    assert_eq!(sys.with_state(|s| s.file_associations.len()), 0);
+    assert!(
+        sys.with_state(|s| {
+            s.path_entries
+                .get(&InstallScope::PerUser)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        sys.read_registry(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "InstallDir",
+        )
+        .expect("read restored registry"),
+        Some(RegistryValue::String("/previous/dir".to_owned()))
+    );
+}
+
+#[test]
+fn failed_upgrade_restores_previous_version_files_and_receipt() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let m1 = sample_manifest("1.0.0");
+    let p1 = StubPayload::new(&sys, m1.clone(), "v1");
+    let out1 = engine
+        .execute(
+            InstallRequest::for_manifest(m1, InstallAction::Install),
+            Some(&p1),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("install v1");
+
+    // 升级到 v2 时在注册表写入阶段失败，验证 v1 文件与收据完整恢复。
+    sys.with_state(|s| s.fail_on_registry_value = Some("InstallDir".to_owned()));
+    let m2 = sample_manifest("2.0.0");
+    let p2 = StubPayload::new(&sys, m2.clone(), "v2");
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(m2, InstallAction::Upgrade),
+            Some(&p2),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected upgrade rollback");
+    assert!(matches!(err, InstallerError::System { .. }));
+
+    assert_eq!(
+        sys.read_file(&out1.install_dir.join("bin/demo.exe"))
+            .expect("restored v1 binary"),
+        b"demo-binary-v1"
+    );
+    let restored_receipt = InstallReceipt::load_from_adapter(&sys, &out1.install_dir)
+        .expect("load restored receipt")
+        .expect("receipt exists");
+    assert_eq!(restored_receipt.version, "1.0.0");
+}
+
+#[test]
+fn cancellation_during_extraction_triggers_rollback() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+    let manifest = sample_manifest("1.0.0");
+    let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    payload.cancel_after_component = Some(("core".to_owned(), cancel.clone()));
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected cancelled error");
+    assert!(matches!(err, InstallerError::Cancelled));
+    assert_eq!(err.exit_code(), ExitCode::Cancelled);
+
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+}
+
+#[test]
+fn preflight_blocks_running_process_low_disk_and_missing_elevation() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+
+    // 1. 运行中进程冲突拦截。
+    sys.with_state(|s| s.running_processes.insert("demo.exe".to_owned()));
+    let proc_err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected process running error");
+    assert_eq!(proc_err.exit_code(), ExitCode::ProcessRunning);
+    sys.with_state(|s| s.running_processes.clear());
+
+    // 2. 磁盘空间不足拦截。
+    sys.with_state(|s| s.available_space = 128);
+    let disk_err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect_err("expected insufficient disk space error");
+    assert_eq!(disk_err.exit_code(), ExitCode::InsufficientDiskSpace);
+    sys.with_state(|s| s.available_space = 1024 * 1024 * 1024);
+
+    // 3. PerMachine 缺少管理员权限时触发提权重启并返回 ElevationRequired。
+    let mut elev_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    elev_req.scope = InstallScope::PerMachine;
+    elev_req.allow_elevation = true;
+    elev_req.elevation_args = vec!["--silent".to_owned()];
+    let elev_err = engine
+        .execute(elev_req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect_err("expected elevation required");
+    assert_eq!(elev_err.exit_code(), ExitCode::ElevationRequired);
+    assert_eq!(
+        sys.with_state(|s| s.relaunch_calls.clone()),
+        vec![vec!["--silent".to_owned()]]
+    );
+
+    // 4. Dry-run 模式不写入任何文件。
+    let mut dry_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    dry_req.dry_run = true;
+    let dry_out = engine
+        .execute(dry_req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("dry run succeeds");
+    assert!(dry_out.dry_run);
+    assert!(!sys.path_exists(&dry_out.install_dir.join("bin/demo.exe")));
+}
+
+#[test]
+fn runtime_cli_args_parses_flags_and_rejects_conflicts() {
+    let args = RuntimeCliArgs::parse_args([
+        "-S",
+        "--dir",
+        "/opt/myapp",
+        "--scope=machine",
+        "--components=core,cli",
+        "--upgrade",
+        "--no-shortcuts",
+        "--no-path",
+        "--dry-run",
+        "--force",
+        "--log",
+        "/tmp/install.log",
+        "--package=/tmp/app.upkg",
+    ])
+    .expect("parse cli args");
+
+    assert!(args.silent);
+    assert_eq!(args.dir, Some(PathBuf::from("/opt/myapp")));
+    assert_eq!(args.scope, Some(InstallScope::PerMachine));
+    assert_eq!(
+        args.components,
+        Some(vec!["core".to_owned(), "cli".to_owned()])
+    );
+    assert_eq!(args.action, Some(InstallAction::Upgrade));
+    assert!(args.no_shortcuts);
+    assert!(args.no_path);
+    assert!(args.dry_run);
+    assert!(args.force);
+    assert_eq!(args.log, Some(PathBuf::from("/tmp/install.log")));
+    assert_eq!(args.package, Some(PathBuf::from("/tmp/app.upkg")));
+
+    // 冲突动作参数应报错并映射到 InvalidArguments 退出码。
+    let err = RuntimeCliArgs::parse_args(["--uninstall", "--repair"])
+        .expect_err("expected conflicting actions error");
+    assert_eq!(err.exit_code(), ExitCode::InvalidArguments);
+}
