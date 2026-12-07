@@ -1,0 +1,969 @@
+//! 全平台可编程内存态系统适配器（`MockSystemAdapter`）与故障注入支持。
+//!
+//! 专为跨平台单元测试与事务引擎 LIFO 回滚验证设计，不产生任何真实操作系统副作用。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use unbound_installer_core::{
+    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
+    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
+};
+
+/// 默认模拟可用磁盘空间（10 GiB）。
+const DEFAULT_DISK_SPACE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// 默认模拟当前安装程序可执行文件路径。
+const DEFAULT_CURRENT_EXE: &str = "C:/Temp/unbound-setup.exe";
+
+/// 外部钩子命令处理回调类型别名。
+pub type CommandHandler =
+    Arc<dyn Fn(&str, &[String], Option<&Path>) -> Result<CommandOutput> + Send + Sync>;
+
+/// 单次已执行外部命令的审计记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedCommand {
+    /// 被执行的程序路径或名称。
+    pub program: String,
+    /// 传入的命令行参数列表。
+    pub args: Vec<String>,
+    /// 执行时的工作目录。
+    pub working_dir: Option<PathBuf>,
+}
+
+/// 内存注册表复合键（已将 `AutoScope` 解析为具体根键）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RegistryKey {
+    hive: u8,
+    subkey: String,
+    value_name: String,
+}
+
+impl RegistryKey {
+    /// 按根键、作用域、子键与值名构造规范化内存注册表键。
+    fn new(hive: RegistryHive, scope: InstallScope, subkey: &str, value_name: &str) -> Self {
+        let resolved = hive.resolve(scope);
+        let hive_id = match resolved {
+            RegistryHive::CurrentUser => 0,
+            RegistryHive::LocalMachine => 1,
+            RegistryHive::AutoScope => 0,
+        };
+        Self {
+            hive: hive_id,
+            subkey: normalize_registry_subkey(subkey),
+            value_name: value_name.to_owned(),
+        }
+    }
+}
+
+/// 可编程故障注入配置，用于精准触发各阶段失败以验证 `InstallEngine` 的 LIFO 回滚。
+///
+/// 每次命中的注入点在返回错误后会自动消费（disarm），避免阻断随后的事务回滚清理流程。
+#[derive(Debug, Clone, Default)]
+pub struct FaultInjection {
+    /// 当写入文件的路径包含指定子串时触发失败。
+    pub fail_on_write_path: Option<String>,
+    /// 在第 N 次文件写入（从 1 开始计数）时触发失败。
+    pub fail_on_nth_write: Option<usize>,
+    /// 创建快捷方式时触发失败；`Some(None)` 匹配任意快捷方式，`Some(Some(name))` 仅匹配指定名称。
+    pub fail_on_shortcut: Option<Option<String>>,
+    /// 添加 PATH 条目时触发失败。
+    pub fail_on_path_add: bool,
+    /// 注册文件关联时触发失败。
+    pub fail_on_file_association: bool,
+    /// 注册 ARP 卸载入口时触发失败。
+    pub fail_on_arp: bool,
+    /// 写入注册表时触发失败；`Some(None)` 匹配任意子键，`Some(Some(substr))` 仅匹配包含该子串的子键。
+    pub fail_on_registry: Option<Option<String>>,
+    /// 调用提权重启时触发失败。
+    pub fail_on_relaunch: bool,
+    /// 广播环境变量变更时触发失败。
+    pub fail_on_broadcast: bool,
+    /// 按操作名称（如 `"write_file"`、`"register_arp"`）触发失败并附自定义错误信息。
+    pub fail_on_operation: HashMap<String, String>,
+}
+
+/// `MockSystemAdapter` 内部互斥保护状态。
+struct MockState {
+    env_vars: HashMap<String, String>,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    dirs: BTreeSet<PathBuf>,
+    available_disk_space: u64,
+    is_elevated: bool,
+    current_executable: PathBuf,
+    registry: BTreeMap<RegistryKey, RegistryValue>,
+    arp_entries: BTreeMap<(u8, String), ArpEntry>,
+    shortcuts: BTreeMap<PathBuf, ShortcutRequest>,
+    path_entries: HashMap<InstallScope, Vec<PathBuf>>,
+    file_associations: BTreeMap<(u8, String), FileAssociationRequest>,
+    broadcast_count: usize,
+    running_processes: Vec<String>,
+    command_results: HashMap<String, CommandOutput>,
+    command_handler: Option<CommandHandler>,
+    executed_commands: Vec<ExecutedCommand>,
+    relaunch_calls: Vec<Vec<String>>,
+    faults: FaultInjection,
+    write_counter: usize,
+}
+
+impl MockState {
+    /// 构建带 Windows 常用默认环境变量与初始状态的内存环境。
+    fn new() -> Self {
+        let mut env_vars = HashMap::new();
+        env_vars.insert(
+            "LOCALAPPDATA".to_owned(),
+            "C:/Users/TestUser/AppData/Local".to_owned(),
+        );
+        env_vars.insert(
+            "APPDATA".to_owned(),
+            "C:/Users/TestUser/AppData/Roaming".to_owned(),
+        );
+        env_vars.insert("PROGRAMFILES".to_owned(), "C:/Program Files".to_owned());
+        env_vars.insert(
+            "PROGRAMFILES(X86)".to_owned(),
+            "C:/Program Files (x86)".to_owned(),
+        );
+        env_vars.insert("USERPROFILE".to_owned(), "C:/Users/TestUser".to_owned());
+        env_vars.insert("PUBLIC".to_owned(), "C:/Users/Public".to_owned());
+        env_vars.insert("PROGRAMDATA".to_owned(), "C:/ProgramData".to_owned());
+        env_vars.insert("TEMP".to_owned(), "C:/Temp".to_owned());
+        env_vars.insert("TMP".to_owned(), "C:/Temp".to_owned());
+
+        let current_exe = normalize_path(Path::new(DEFAULT_CURRENT_EXE));
+        let mut files = BTreeMap::new();
+        let mut dirs = BTreeSet::new();
+        for ancestor in collect_ancestor_dirs(&current_exe) {
+            dirs.insert(ancestor);
+        }
+        files.insert(current_exe.clone(), b"UNBOUND_SETUP_STUB".to_vec());
+
+        let mut path_entries = HashMap::new();
+        path_entries.insert(InstallScope::PerUser, Vec::new());
+        path_entries.insert(InstallScope::PerMachine, Vec::new());
+
+        Self {
+            env_vars,
+            files,
+            dirs,
+            available_disk_space: DEFAULT_DISK_SPACE_BYTES,
+            is_elevated: false,
+            current_executable: current_exe,
+            registry: BTreeMap::new(),
+            arp_entries: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
+            path_entries,
+            file_associations: BTreeMap::new(),
+            broadcast_count: 0,
+            running_processes: Vec::new(),
+            command_results: HashMap::new(),
+            command_handler: None,
+            executed_commands: Vec::new(),
+            relaunch_calls: Vec::new(),
+            faults: FaultInjection::default(),
+            write_counter: 0,
+        }
+    }
+
+    /// 检查并消费通用操作名故障注入点。
+    fn check_operation_fault(&mut self, operation: &str) -> Result<()> {
+        if let Some(detail) = self.faults.fail_on_operation.remove(operation) {
+            return Err(InstallerError::System {
+                operation: operation.to_owned(),
+                detail,
+            });
+        }
+        Ok(())
+    }
+
+    /// 确保目标路径的所有祖先目录均已在内存目录集合中登记。
+    fn ensure_parent_dirs(&mut self, norm_path: &Path) {
+        for ancestor in collect_ancestor_dirs(norm_path) {
+            self.dirs.insert(ancestor);
+        }
+    }
+}
+
+/// 线程安全的全平台内存模拟系统适配器，完整实现 [`SystemAdapter`]。
+pub struct MockSystemAdapter {
+    state: Mutex<MockState>,
+}
+
+impl Default for MockSystemAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockSystemAdapter {
+    /// 创建一个预置常用 Windows 环境变量的内存态系统适配器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(MockState::new()),
+        }
+    }
+
+    /// 获取内部互斥锁（容忍毒锁以保证测试断言不二次 panic）。
+    fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 设置或覆盖内存环境变量。
+    pub fn set_env_var(&self, name: impl Into<String>, value: impl Into<String>) {
+        self.lock().env_vars.insert(name.into(), value.into());
+    }
+
+    /// 配置模拟的磁盘可用空间（字节）。
+    pub fn set_available_disk_space(&self, bytes: u64) {
+        self.lock().available_disk_space = bytes;
+    }
+
+    /// 配置模拟的管理员提权状态。
+    pub fn set_elevated(&self, elevated: bool) {
+        self.lock().is_elevated = elevated;
+    }
+
+    /// 配置当前模拟运行中的进程名列表。
+    pub fn set_running_processes(&self, names: Vec<String>) {
+        self.lock().running_processes = names;
+    }
+
+    /// 配置当前安装程序可执行文件路径并写入内存占位文件。
+    pub fn set_current_executable(&self, path: impl AsRef<Path>, content: Vec<u8>) {
+        let mut state = self.lock();
+        let norm = normalize_path(path.as_ref());
+        state.ensure_parent_dirs(&norm);
+        state.files.insert(norm.clone(), content);
+        state.current_executable = norm;
+    }
+
+    /// 预置内存文件（不计入故障注入的写入计数器）。
+    pub fn seed_file(&self, path: impl AsRef<Path>, content: impl Into<Vec<u8>>) {
+        let mut state = self.lock();
+        let norm = normalize_path(path.as_ref());
+        state.ensure_parent_dirs(&norm);
+        state.files.insert(norm, content.into());
+    }
+
+    /// 预置指定外部命令的返回结果。
+    pub fn set_command_output(&self, program: impl Into<String>, output: CommandOutput) {
+        self.lock().command_results.insert(program.into(), output);
+    }
+
+    /// 注册自定义外部命令执行回调。
+    pub fn set_command_handler(&self, handler: CommandHandler) {
+        self.lock().command_handler = Some(handler);
+    }
+
+    /// 整体替换当前的故障注入配置。
+    pub fn set_fault_injection(&self, faults: FaultInjection) {
+        self.lock().faults = faults;
+    }
+
+    /// 清除所有待触发的故障注入点并重置写入计数器。
+    pub fn clear_faults(&self) {
+        let mut state = self.lock();
+        state.faults = FaultInjection::default();
+        state.write_counter = 0;
+    }
+
+    /// 便捷配置：在写入包含指定子串的路径时注入失败。
+    pub fn inject_fail_on_write_path(&self, pattern: impl Into<String>) {
+        self.lock().faults.fail_on_write_path = Some(pattern.into());
+    }
+
+    /// 便捷配置：在第 N 次写入文件时注入失败（从 1 开始计数）。
+    pub fn inject_fail_on_nth_write(&self, nth: usize) {
+        self.lock().faults.fail_on_nth_write = Some(nth);
+    }
+
+    /// 便捷配置：创建快捷方式时注入失败（`None` 表示任意快捷方式）。
+    pub fn inject_fail_on_shortcut(&self, shortcut_name: Option<String>) {
+        self.lock().faults.fail_on_shortcut = Some(shortcut_name);
+    }
+
+    /// 便捷配置：添加 PATH 条目时注入失败。
+    pub fn inject_fail_on_path_add(&self) {
+        self.lock().faults.fail_on_path_add = true;
+    }
+
+    /// 便捷配置：注册文件关联时注入失败。
+    pub fn inject_fail_on_file_association(&self) {
+        self.lock().faults.fail_on_file_association = true;
+    }
+
+    /// 便捷配置：注册 ARP 卸载项时注入失败。
+    pub fn inject_fail_on_arp(&self) {
+        self.lock().faults.fail_on_arp = true;
+    }
+
+    /// 便捷配置：写入注册表时注入失败（`None` 表示任意子键）。
+    pub fn inject_fail_on_registry(&self, subkey_pattern: Option<String>) {
+        self.lock().faults.fail_on_registry = Some(subkey_pattern);
+    }
+
+    /// 便捷配置：按操作名注入自定义失败。
+    pub fn inject_fail_on_operation(
+        &self,
+        operation: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        self.lock()
+            .faults
+            .fail_on_operation
+            .insert(operation.into(), detail.into());
+    }
+
+    /// 返回当前内存文件系统的全部文件快照（键为规范化路径）。
+    #[must_use]
+    pub fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.lock().files.clone()
+    }
+
+    /// 返回当前内存文件系统的全部目录快照。
+    #[must_use]
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        self.lock().dirs.iter().cloned().collect()
+    }
+
+    /// 返回当前已注册的全部 ARP 卸载条目列表。
+    #[must_use]
+    pub fn arp_entries(&self) -> Vec<ArpEntry> {
+        self.lock().arp_entries.values().cloned().collect()
+    }
+
+    /// 按作用域与 `app_id` 查询单个 ARP 条目。
+    #[must_use]
+    pub fn arp_entry(&self, scope: InstallScope, app_id: &str) -> Option<ArpEntry> {
+        self.lock()
+            .arp_entries
+            .get(&(scope_id(scope), app_id.to_owned()))
+            .cloned()
+    }
+
+    /// 返回当前已创建的全部快捷方式记录（键为快捷方式文件路径）。
+    #[must_use]
+    pub fn shortcuts(&self) -> BTreeMap<PathBuf, ShortcutRequest> {
+        self.lock().shortcuts.clone()
+    }
+
+    /// 返回指定作用域下的 PATH 条目列表。
+    #[must_use]
+    pub fn path_entries(&self, scope: InstallScope) -> Vec<PathBuf> {
+        self.lock()
+            .path_entries
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 返回当前已注册的全部文件扩展名关联列表。
+    #[must_use]
+    pub fn file_associations(&self) -> Vec<FileAssociationRequest> {
+        self.lock().file_associations.values().cloned().collect()
+    }
+
+    /// 读取当前内存注册表中指定位置的键值快照。
+    #[must_use]
+    pub fn registry_value(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+    ) -> Option<RegistryValue> {
+        let key = RegistryKey::new(hive, scope, subkey, value_name);
+        self.lock().registry.get(&key).cloned()
+    }
+
+    /// 返回当前内存注册表中的总条目数。
+    #[must_use]
+    pub fn registry_len(&self) -> usize {
+        self.lock().registry.len()
+    }
+
+    /// 返回环境变量变更广播的累计调用次数。
+    #[must_use]
+    pub fn broadcast_count(&self) -> usize {
+        self.lock().broadcast_count
+    }
+
+    /// 返回按调用顺序记录的全部外部钩子命令列表。
+    #[must_use]
+    pub fn executed_commands(&self) -> Vec<ExecutedCommand> {
+        self.lock().executed_commands.clone()
+    }
+
+    /// 返回按调用顺序记录的全部提权重启参数列表。
+    #[must_use]
+    pub fn relaunch_calls(&self) -> Vec<Vec<String>> {
+        self.lock().relaunch_calls.clone()
+    }
+}
+
+impl SystemAdapter for MockSystemAdapter {
+    fn env_var(&self, name: &str) -> Option<String> {
+        let state = self.lock();
+        if let Some(val) = state.env_vars.get(name) {
+            return Some(val.clone());
+        }
+        // Windows 环境变量名大小写不敏感，做回退匹配。
+        state
+            .env_vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn available_disk_space(&self, _path: &Path) -> Result<u64> {
+        let mut state = self.lock();
+        state.check_operation_fault("available_disk_space")?;
+        Ok(state.available_disk_space)
+    }
+
+    fn is_elevated(&self) -> bool {
+        self.lock().is_elevated
+    }
+
+    fn relaunch_elevated(&self, args: &[String]) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("relaunch_elevated")?;
+        if state.faults.fail_on_relaunch {
+            state.faults.fail_on_relaunch = false;
+            return Err(InstallerError::System {
+                operation: "relaunch_elevated".to_owned(),
+                detail: "injected relaunch_elevated failure".to_owned(),
+            });
+        }
+        state.relaunch_calls.push(args.to_vec());
+        Ok(())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("create_dir_all")?;
+        let norm = normalize_path(path);
+        for ancestor in collect_ancestor_dirs(&norm) {
+            state.dirs.insert(ancestor);
+        }
+        state.dirs.insert(norm);
+        Ok(())
+    }
+
+    fn remove_dir(&self, path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("remove_dir")?;
+        let norm = normalize_path(path);
+        if !state.dirs.contains(&norm) {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("directory not found: {}", norm.display()),
+            )));
+        }
+        let has_children = state
+            .files
+            .keys()
+            .any(|p| p != &norm && path_is_strict_descendant(p, &norm))
+            || state
+                .dirs
+                .iter()
+                .any(|d| d != &norm && path_is_strict_descendant(d, &norm));
+        if has_children {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                format!("directory is not empty: {}", norm.display()),
+            )));
+        }
+        state.dirs.remove(&norm);
+        Ok(())
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("remove_dir_all")?;
+        let norm = normalize_path(path);
+        state
+            .files
+            .retain(|p, _| p != &norm && !path_is_strict_descendant(p, &norm));
+        state
+            .dirs
+            .retain(|d| d != &norm && !path_is_strict_descendant(d, &norm));
+        Ok(())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        let state = self.lock();
+        let norm = normalize_path(path);
+        state.files.contains_key(&norm) || state.dirs.contains(&norm)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        let state = self.lock();
+        let norm = normalize_path(path);
+        state.dirs.contains(&norm)
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        let mut state = self.lock();
+        state.check_operation_fault("read_file")?;
+        let norm = normalize_path(path);
+        state.files.get(&norm).cloned().ok_or_else(|| {
+            InstallerError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("file not found: {}", norm.display()),
+            ))
+        })
+    }
+
+    fn write_file(&self, path: &Path, content: &[u8]) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("write_file")?;
+        let norm = normalize_path(path);
+        state.write_counter += 1;
+
+        if let Some(nth) = state.faults.fail_on_nth_write
+            && state.write_counter == nth
+        {
+            state.faults.fail_on_nth_write = None;
+            return Err(InstallerError::System {
+                operation: "write_file".to_owned(),
+                detail: format!("injected failure on write #{nth} for {}", norm.display()),
+            });
+        }
+
+        if let Some(pattern) = state.faults.fail_on_write_path.clone() {
+            let norm_str = norm.to_string_lossy();
+            let norm_pattern = pattern.replace('\\', "/");
+            if norm_str.contains(&norm_pattern) {
+                state.faults.fail_on_write_path = None;
+                return Err(InstallerError::System {
+                    operation: "write_file".to_owned(),
+                    detail: format!("injected write failure matching '{pattern}'"),
+                });
+            }
+        }
+
+        state.ensure_parent_dirs(&norm);
+        state.files.insert(norm, content.to_vec());
+        Ok(())
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("copy_file")?;
+        let norm_from = normalize_path(from);
+        let norm_to = normalize_path(to);
+        let bytes = state.files.get(&norm_from).cloned().ok_or_else(|| {
+            InstallerError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source file not found: {}", norm_from.display()),
+            ))
+        })?;
+        state.ensure_parent_dirs(&norm_to);
+        state.files.insert(norm_to, bytes);
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("remove_file")?;
+        let norm = normalize_path(path);
+        if state.files.remove(&norm).is_none() {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("file not found: {}", norm.display()),
+            )));
+        }
+        Ok(())
+    }
+
+    fn current_executable(&self) -> Result<PathBuf> {
+        let mut state = self.lock();
+        state.check_operation_fault("current_executable")?;
+        Ok(state.current_executable.clone())
+    }
+
+    fn read_registry(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<Option<RegistryValue>> {
+        let mut state = self.lock();
+        state.check_operation_fault("read_registry")?;
+        let key = RegistryKey::new(hive, scope, subkey, value_name);
+        Ok(state.registry.get(&key).cloned())
+    }
+
+    fn write_registry(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+        value: &RegistryValue,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("write_registry")?;
+
+        if let Some(filter) = state.faults.fail_on_registry.clone() {
+            let matched = match filter {
+                None => true,
+                Some(ref pat) => {
+                    normalize_registry_subkey(subkey).contains(&normalize_registry_subkey(pat))
+                }
+            };
+            if matched {
+                state.faults.fail_on_registry = None;
+                return Err(InstallerError::System {
+                    operation: "write_registry".to_owned(),
+                    detail: format!("injected registry failure on '{subkey}\\{value_name}'"),
+                });
+            }
+        }
+
+        let key = RegistryKey::new(hive, scope, subkey, value_name);
+        state.registry.insert(key, value.clone());
+        Ok(())
+    }
+
+    fn delete_registry_value(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("delete_registry_value")?;
+        let key = RegistryKey::new(hive, scope, subkey, value_name);
+        state.registry.remove(&key);
+        Ok(())
+    }
+
+    fn delete_registry_key(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("delete_registry_key")?;
+        let resolved = hive.resolve(scope);
+        let hive_id = match resolved {
+            RegistryHive::CurrentUser | RegistryHive::AutoScope => 0,
+            RegistryHive::LocalMachine => 1,
+        };
+        let norm_subkey = normalize_registry_subkey(subkey);
+        let prefix = format!("{norm_subkey}\\");
+        state.registry.retain(|k, _| {
+            !(k.hive == hive_id && (k.subkey == norm_subkey || k.subkey.starts_with(&prefix)))
+        });
+        Ok(())
+    }
+
+    fn register_arp(&self, entry: &ArpEntry) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("register_arp")?;
+        if state.faults.fail_on_arp {
+            state.faults.fail_on_arp = false;
+            return Err(InstallerError::System {
+                operation: "register_arp".to_owned(),
+                detail: format!("injected ARP failure for '{}'", entry.app_id),
+            });
+        }
+        state
+            .arp_entries
+            .insert((scope_id(entry.scope), entry.app_id.clone()), entry.clone());
+        Ok(())
+    }
+
+    fn unregister_arp(&self, app_id: &str, scope: InstallScope) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("unregister_arp")?;
+        state
+            .arp_entries
+            .remove(&(scope_id(scope), app_id.to_owned()));
+        Ok(())
+    }
+
+    fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
+        let mut state = self.lock();
+        state.check_operation_fault("create_shortcut")?;
+
+        if let Some(filter) = state.faults.fail_on_shortcut.clone() {
+            let matched = match filter {
+                None => true,
+                Some(ref name) => name == &req.name,
+            };
+            if matched {
+                state.faults.fail_on_shortcut = None;
+                return Err(InstallerError::System {
+                    operation: "create_shortcut".to_owned(),
+                    detail: format!("injected shortcut failure for '{}'", req.name),
+                });
+            }
+        }
+
+        let base_dir = resolve_mock_shortcut_dir(&state.env_vars, req);
+        let shortcut_path = normalize_path(&base_dir.join(format!("{}.lnk", req.name)));
+        state.ensure_parent_dirs(&shortcut_path);
+        state
+            .files
+            .insert(shortcut_path.clone(), b"LNK_MOCK".to_vec());
+        state.shortcuts.insert(shortcut_path.clone(), req.clone());
+        Ok(shortcut_path)
+    }
+
+    fn remove_shortcut(&self, path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("remove_shortcut")?;
+        let norm = normalize_path(path);
+        state.shortcuts.remove(&norm);
+        state.files.remove(&norm);
+        Ok(())
+    }
+
+    fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("add_to_path")?;
+        if state.faults.fail_on_path_add {
+            state.faults.fail_on_path_add = false;
+            return Err(InstallerError::System {
+                operation: "add_to_path".to_owned(),
+                detail: format!("injected PATH add failure for '{}'", dir.display()),
+            });
+        }
+        let norm = normalize_path(dir);
+        let entries = state.path_entries.entry(scope).or_default();
+        if entries.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&norm.to_string_lossy())
+        }) {
+            return Ok(false);
+        }
+        entries.push(norm);
+        Ok(true)
+    }
+
+    fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("remove_from_path")?;
+        let norm = normalize_path(dir);
+        let entries = state.path_entries.entry(scope).or_default();
+        let before = entries.len();
+        entries.retain(|existing| {
+            !existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&norm.to_string_lossy())
+        });
+        Ok(entries.len() < before)
+    }
+
+    fn broadcast_environment_change(&self) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("broadcast_environment_change")?;
+        if state.faults.fail_on_broadcast {
+            state.faults.fail_on_broadcast = false;
+            return Err(InstallerError::System {
+                operation: "broadcast_environment_change".to_owned(),
+                detail: "injected broadcast failure".to_owned(),
+            });
+        }
+        state.broadcast_count += 1;
+        Ok(())
+    }
+
+    fn register_file_association(&self, req: &FileAssociationRequest) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("register_file_association")?;
+        if state.faults.fail_on_file_association {
+            state.faults.fail_on_file_association = false;
+            return Err(InstallerError::System {
+                operation: "register_file_association".to_owned(),
+                detail: format!("injected file association failure for '{}'", req.extension),
+            });
+        }
+        state.file_associations.insert(
+            (scope_id(req.scope), req.extension.to_ascii_lowercase()),
+            req.clone(),
+        );
+        Ok(())
+    }
+
+    fn unregister_file_association(
+        &self,
+        extension: &str,
+        prog_id: &str,
+        scope: InstallScope,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("unregister_file_association")?;
+        let key = (scope_id(scope), extension.to_ascii_lowercase());
+        if let Some(existing) = state.file_associations.get(&key)
+            && existing.prog_id == prog_id
+        {
+            state.file_associations.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut state = self.lock();
+        state.check_operation_fault("find_running_processes")?;
+        let mut matched = Vec::new();
+        for target in names {
+            if state
+                .running_processes
+                .iter()
+                .any(|running| running.eq_ignore_ascii_case(target))
+                && !matched
+                    .iter()
+                    .any(|item: &String| item.eq_ignore_ascii_case(target))
+            {
+                matched.push(target.clone());
+            }
+        }
+        Ok(matched)
+    }
+
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+        working_dir: Option<&Path>,
+    ) -> Result<CommandOutput> {
+        let handler = {
+            let mut state = self.lock();
+            state.check_operation_fault("run_command")?;
+            state.executed_commands.push(ExecutedCommand {
+                program: program.to_owned(),
+                args: args.to_vec(),
+                working_dir: working_dir.map(normalize_path),
+            });
+            state.command_handler.clone()
+        };
+
+        if let Some(cb) = handler {
+            return cb(program, args, working_dir);
+        }
+
+        let state = self.lock();
+        if let Some(preset) = state.command_results.get(program) {
+            return Ok(preset.clone());
+        }
+
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// 将路径统一规范化为正斜杠分隔形式，消除跨平台测试中 Windows/Unix 分隔符混用差异。
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let is_unix_root = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return if is_unix_root {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+    }
+    let joined = parts.join("/");
+    if is_unix_root {
+        PathBuf::from(format!("/{joined}"))
+    } else {
+        PathBuf::from(joined)
+    }
+}
+
+/// 规范化注册表子键路径（统一使用反斜杠并去除首尾多余反斜杠）。
+fn normalize_registry_subkey(subkey: &str) -> String {
+    subkey.replace('/', "\\").trim_matches('\\').to_owned()
+}
+
+/// 收集指定规范化路径的全部祖先目录（不含自身）。
+fn collect_ancestor_dirs(norm_path: &Path) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    let mut cursor = norm_path.parent();
+    while let Some(parent) = cursor {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        ancestors.push(parent.to_path_buf());
+        cursor = parent.parent();
+    }
+    ancestors
+}
+
+/// 判断规范化路径 `candidate` 是否为 `dir` 的严格后代路径。
+fn path_is_strict_descendant(candidate: &Path, dir: &Path) -> bool {
+    candidate.starts_with(dir) && candidate != dir
+}
+
+/// 根据快捷方式位置与安装作用域计算内存模拟的快捷方式存放目录。
+fn resolve_mock_shortcut_dir(env_vars: &HashMap<String, String>, req: &ShortcutRequest) -> PathBuf {
+    let user_profile = env_vars
+        .get("USERPROFILE")
+        .map_or("C:/Users/TestUser", String::as_str);
+    let appdata = env_vars
+        .get("APPDATA")
+        .map_or("C:/Users/TestUser/AppData/Roaming", String::as_str);
+    let public_dir = env_vars
+        .get("PUBLIC")
+        .map_or("C:/Users/Public", String::as_str);
+    let program_data = env_vars
+        .get("PROGRAMDATA")
+        .map_or("C:/ProgramData", String::as_str);
+
+    match (req.location, req.scope) {
+        (ShortcutLocation::Desktop, InstallScope::PerUser) => {
+            PathBuf::from(format!("{user_profile}/Desktop"))
+        }
+        (ShortcutLocation::Desktop, InstallScope::PerMachine) => {
+            PathBuf::from(format!("{public_dir}/Desktop"))
+        }
+        (ShortcutLocation::StartMenu, InstallScope::PerUser) => {
+            PathBuf::from(format!("{appdata}/Microsoft/Windows/Start Menu/Programs"))
+        }
+        (ShortcutLocation::StartMenu, InstallScope::PerMachine) => PathBuf::from(format!(
+            "{program_data}/Microsoft/Windows/Start Menu/Programs"
+        )),
+        (ShortcutLocation::StartMenuProgramFolder, InstallScope::PerUser) => {
+            let folder = req.program_folder.as_deref().unwrap_or("Applications");
+            PathBuf::from(format!(
+                "{appdata}/Microsoft/Windows/Start Menu/Programs/{folder}"
+            ))
+        }
+        (ShortcutLocation::StartMenuProgramFolder, InstallScope::PerMachine) => {
+            let folder = req.program_folder.as_deref().unwrap_or("Applications");
+            PathBuf::from(format!(
+                "{program_data}/Microsoft/Windows/Start Menu/Programs/{folder}"
+            ))
+        }
+    }
+}
+
+/// 将安装作用域映射为有序数值键，供 BTreeMap 稳定排序存储。
+fn scope_id(scope: InstallScope) -> u8 {
+    match scope {
+        InstallScope::PerUser => 0,
+        InstallScope::PerMachine => 1,
+    }
+}
