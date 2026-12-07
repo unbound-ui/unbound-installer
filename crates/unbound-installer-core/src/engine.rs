@@ -1431,7 +1431,7 @@ impl<'a> InstallEngine<'a> {
                     if is_self_exe {
                         deferred_self_uninstaller = Some(uninstaller.clone());
                         warnings.push(format!(
-                            "scheduled deferred self-removal of running uninstaller '{}': {err}",
+                            "deferred removal of running uninstaller '{}': {err}",
                             uninstaller.display()
                         ));
                     } else {
