@@ -926,6 +926,7 @@ mod tests {
 
     #[test]
     fn runtime_builder_invokes_custom_gui_runner_with_detected_arp_path() {
+        use super::*;
         use unbound_installer_pack::UpkgPacker;
 
         let temp = tempfile::tempdir().expect("create tempdir");
