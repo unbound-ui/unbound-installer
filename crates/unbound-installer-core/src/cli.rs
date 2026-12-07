@@ -66,6 +66,8 @@ pub struct RuntimeCliArgs {
     pub dry_run: bool,
     /// 强制执行（忽略进程冲突或同版本限制）。
     pub force: bool,
+    /// 检测到目标应用正在运行时自动关闭相关进程后再继续。
+    pub close_running: bool,
     /// 日志输出文件路径。
     pub log: Option<PathBuf>,
     /// 外部 UPKG 包路径（覆盖内嵌载荷）。
@@ -94,6 +96,7 @@ impl RuntimeCliArgs {
                 "--no-path" => parsed.no_path = true,
                 "--dry-run" => parsed.dry_run = true,
                 "--force" => parsed.force = true,
+                "--close-running" => parsed.close_running = true,
                 "--help" | "-h" => parsed.help = true,
                 "--version" | "-V" => parsed.version = true,
                 "--uninstall" => set_action(&mut parsed.action, InstallAction::Uninstall)?,
@@ -176,6 +179,7 @@ impl RuntimeCliArgs {
                    --no-path                Skip modifying PATH\n\
                    --dry-run                Validate and simulate without modifying system\n\
                    --force                  Force operation even if warnings/conflicts exist\n\
+                  --close-running          Automatically close running target processes\n\
                    --log <FILE>             Write execution log to file\n\
                    --package <FILE>         Use external UPKG package file\n\
                -h, --help                   Show this help message\n\

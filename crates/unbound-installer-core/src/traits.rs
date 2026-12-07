@@ -204,6 +204,18 @@ pub trait SystemAdapter: Send + Sync {
     /// 检查给定进程名列表中当前正在运行的进程并返回命中列表。
     fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>>;
 
+    /// 尝试终止给定进程名列表中正在运行的目标进程（排除当前安装器自身），返回已终止进程名列表。
+    fn terminate_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        let _ = names;
+        Ok(Vec::new())
+    }
+
+    /// 当自包含卸载器因自身正在运行而无法当场删除时，安排进程退出后的延迟自删与空根目录清理。
+    fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        let _ = (exe_path, install_dir);
+        Ok(())
+    }
+
     /// 执行外部钩子命令并返回退出码与输出。
     fn run_command(
         &self,
@@ -215,6 +227,14 @@ pub trait SystemAdapter: Send + Sync {
     /// 递归计算指定目录或单个文件的实际磁盘占用字节数；路径不存在时返回 `0`。
     fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
         compute_fs_size_bytes(path)
+    }
+
+    /// 递归计算指定目录或单个文件的实际磁盘占用字节数，跳过 `exclude` 中的子树（防止嵌套数据/缓存目录重复计费）。
+    fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+        if exclude.is_empty() {
+            return self.dir_size_bytes(path);
+        }
+        compute_fs_size_bytes_excluding(path, exclude)
     }
 
     /// 查询操作系统应用注册表（如 Windows ARP）中记录的既有安装根目录。
@@ -236,6 +256,85 @@ pub trait SystemAdapter: Send + Sync {
             _ => Ok(None),
         }
     }
+}
+
+/// 判断候选路径是否位于任意排除子树之下（Windows 下忽略 ASCII 大小写与分隔符差异）。
+#[must_use]
+pub fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_end_matches('/');
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let c = norm(candidate);
+    let r = norm(root);
+    if r.is_empty() {
+        return false;
+    }
+    c == r || c.starts_with(&format!("{r}/"))
+}
+
+/// 默认基于本地文件系统的递归磁盘体积统计实现（支持跳过指定排除子树，路径不存在时返回 0）。
+fn compute_fs_size_bytes_excluding(path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+    if exclude.iter().any(|ex| path_is_within(path, ex)) {
+        return Ok(0);
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Ok(0);
+    }
+    if file_type.is_file() {
+        return Ok(meta.len());
+    }
+    if !file_type.is_dir() {
+        return Ok(0);
+    }
+
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if exclude.iter().any(|ex| path_is_within(&dir, ex)) {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let entry_path = entry.path();
+            if exclude.iter().any(|ex| path_is_within(&entry_path, ex)) {
+                continue;
+            }
+            let entry_meta = match std::fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let ft = entry_meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry_path);
+            } else if ft.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// 默认基于本地文件系统的递归磁盘体积统计实现（跳过符号链接，路径不存在时返回 0）。

@@ -38,6 +38,7 @@ struct StubSystemState {
     path_entries: HashMap<InstallScope, Vec<PathBuf>>,
     file_associations: HashMap<(InstallScope, String), FileAssociationRequest>,
     running_processes: HashSet<String>,
+    self_delete_scheduled: Option<(PathBuf, PathBuf)>,
     executed_commands: Vec<(String, Vec<String>)>,
     broadcast_count: usize,
     fail_on_registry_value: Option<String>,
@@ -380,9 +381,50 @@ impl SystemAdapter for StubSystem {
         Ok(self.with_state(|s| {
             names
                 .iter()
-                .filter(|name| s.running_processes.contains(*name))
+                .filter(|name| {
+                    s.running_processes
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(name))
+                })
                 .cloned()
                 .collect()
+        }))
+    }
+
+    fn terminate_processes(&self, names: &[String]) -> Result<Vec<String>> {
+        Ok(self.with_state(|s| {
+            let mut removed = Vec::new();
+            s.running_processes.retain(|proc_name| {
+                if names.iter().any(|t| proc_name.eq_ignore_ascii_case(t)) {
+                    removed.push(proc_name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        }))
+    }
+
+    fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        self.with_state(|s| {
+            s.self_delete_scheduled = Some((exe_path.to_path_buf(), install_dir.to_path_buf()));
+        });
+        Ok(())
+    }
+
+    fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+        Ok(self.with_state(|s| {
+            s.files
+                .iter()
+                .filter(|(p, _)| {
+                    crate::traits::path_is_within(p, path)
+                        && !exclude
+                            .iter()
+                            .any(|ex| crate::traits::path_is_within(p, ex))
+                })
+                .map(|(_, bytes)| bytes.len() as u64)
+                .fold(0u64, u64::saturating_add)
         }))
     }
 
@@ -553,6 +595,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 2048,
                 depends_on: Vec::new(),
                 payload_prefix: "core/".to_owned(),
+                parent: None,
             },
             ComponentSpec {
                 id: "cli".to_owned(),
@@ -563,6 +606,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 1024,
                 depends_on: vec!["core".to_owned()],
                 payload_prefix: "cli/".to_owned(),
+                parent: None,
             },
             ComponentSpec {
                 id: "docs".to_owned(),
@@ -573,6 +617,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
                 size_bytes: 512,
                 depends_on: vec!["cli".to_owned()],
                 payload_prefix: "docs/".to_owned(),
+                parent: None,
             },
         ],
         shortcuts: vec![ShortcutSpec {
@@ -1375,4 +1420,79 @@ fn custom_steps_execute_in_phase_order_and_rollback_lifo_on_failure() {
             "rollback:step-1",
         ]
     );
+}
+
+#[test]
+fn detects_and_closes_running_app_executable_automatically() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.install.running_processes.clear();
+    sys.with_state(|s| {
+        s.running_processes.insert("demo.exe".to_owned());
+    });
+
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let cancel = CancellationToken::new();
+    let engine = InstallEngine::new(&sys);
+
+    let req_block = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    let err = engine
+        .execute(req_block, Some(&payload), &NoopProgressSink, &cancel)
+        .expect_err("running executable must block install");
+    assert!(
+        matches!(err, InstallerError::ProcessRunning(ref list) if list == &vec!["demo.exe".to_owned()])
+    );
+
+    let mut req_close = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req_close.close_running_processes = true;
+    engine
+        .execute(req_close, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install succeeds after terminating running app");
+    assert!(sys.with_state(|s| s.running_processes.is_empty()));
+}
+
+#[test]
+fn nested_data_and_cache_dirs_are_disjoint_and_uninstall_cleans_ancestors() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.install.data_dirs = vec!["{install_dir}/data".to_owned()];
+    manifest.install.cache_dirs = vec!["{install_dir}/data/cache".to_owned()];
+
+    let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    payload.files_by_component.insert(
+        "core".to_owned(),
+        vec![
+            ("demo.exe".to_owned(), vec![0x11u8; 4096]),
+            ("runtime/ffmpeg/avcodec.dll".to_owned(), vec![0x22u8; 8192]),
+        ],
+    );
+
+    let cancel = CancellationToken::new();
+    let engine = InstallEngine::new(&sys);
+    let req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    let outcome = engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install succeeds");
+
+    let data_dir = outcome.install_dir.join("data");
+    let cache_dir = data_dir.join("cache");
+    sys.write_file(&data_dir.join("user.db"), &vec![0xAAu8; 3000])
+        .expect("seed user data");
+    sys.write_file(&cache_dir.join("thumb.bin"), &vec![0xBBu8; 5000])
+        .expect("seed cache");
+
+    let breakdown = engine
+        .calculate_uninstall_sizes(&outcome.install_dir)
+        .expect("calculate disjoint sizes");
+    assert_eq!(breakdown.cache_bytes, 5000);
+    assert_eq!(breakdown.data_bytes, 3000);
+    assert!(breakdown.app_bytes >= 12288 && breakdown.app_bytes < 12288 + 3000);
+
+    let uninst = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    engine
+        .execute(uninst, None, &NoopProgressSink, &cancel)
+        .expect("uninstall succeeds");
+    assert!(!sys.is_dir(&outcome.install_dir.join("runtime")));
+    assert!(!sys.path_exists(&cache_dir));
+    assert!(sys.path_exists(&data_dir.join("user.db")));
 }
