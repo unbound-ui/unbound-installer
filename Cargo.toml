@@ -40,11 +40,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["gui"]
+gui = ["dep:unbound-installer-ui"]
+
 [dependencies]
 unbound-installer-core.workspace = true
 unbound-installer-pack.workspace = true
 unbound-installer-win.workspace = true
-unbound-installer-ui.workspace = true
+unbound-installer-ui = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

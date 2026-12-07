@@ -6,6 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::extension::CustomPageSpec;
+
 use unbound_installer_core::{
     ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
     InstallRequest, InstallScope, InstallStage, InstallerManifest, ScopePolicy,
@@ -102,6 +104,10 @@ pub struct WizardViewModel {
     uninstall_breakdown: Option<UninstallSizeBreakdown>,
     /// 树形组件列表是否处于展开状态。
     components_tree_expanded: bool,
+    /// 通过 `WizardExtension` 注册的自定义向导页列表。
+    custom_pages: Vec<CustomPageSpec>,
+    /// 当前正在展示的自定义页面 ID；为 `None` 时展示内置 [`WizardPage`]。
+    active_custom_page: Option<String>,
 }
 
 impl WizardViewModel {
@@ -175,6 +181,8 @@ impl WizardViewModel {
             remove_data: false,
             uninstall_breakdown: None,
             components_tree_expanded: true,
+            custom_pages: Vec::new(),
+            active_custom_page: None,
         };
         vm.enforce_component_invariants();
         vm
@@ -460,9 +468,39 @@ impl WizardViewModel {
         components_total.max(self.manifest.install.min_disk_space_bytes)
     }
 
+    /// 注册通过 `WizardExtension` 提供的自定义向导步骤页。
+    pub fn set_custom_pages(&mut self, pages: Vec<CustomPageSpec>) {
+        self.custom_pages = pages;
+        self.active_custom_page = None;
+    }
+
+    /// 返回当前正在展示的自定义页面 ID（若处于内置页则返回 `None`）。
+    #[must_use]
+    pub fn active_custom_page(&self) -> Option<&str> {
+        self.active_custom_page.as_deref()
+    }
+
+    /// 返回当前正在展示的自定义页面声明元数据（若有）。
+    #[must_use]
+    pub fn active_custom_page_spec(&self) -> Option<&CustomPageSpec> {
+        let id = self.active_custom_page.as_deref()?;
+        self.custom_pages.iter().find(|p| p.id == id)
+    }
+
+    /// 查找指定内置页之后的自定义页列表。
+    fn custom_pages_after(&self, anchor: WizardPage) -> Vec<&CustomPageSpec> {
+        self.custom_pages
+            .iter()
+            .filter(|p| p.insert_after == anchor)
+            .collect()
+    }
+
     /// 判断当前页面是否允许点击“下一步 / 安装”。
     #[must_use]
     pub fn can_go_next(&self) -> bool {
+        if self.active_custom_page.is_some() {
+            return true;
+        }
         match self.page {
             WizardPage::Welcome => true,
             WizardPage::Maintenance => self.available_maintenance_actions().contains(&self.action),
@@ -478,6 +516,9 @@ impl WizardViewModel {
     /// 判断当前页面是否允许点击“上一步”。
     #[must_use]
     pub const fn can_go_back(&self) -> bool {
+        if self.active_custom_page.is_some() {
+            return true;
+        }
         matches!(
             self.page,
             WizardPage::Maintenance
@@ -492,6 +533,26 @@ impl WizardViewModel {
         if !self.can_go_next() {
             return false;
         }
+
+        // 若当前锚点页后挂载了自定义页，优先依次流转这些自定义页。
+        let after_current: Vec<String> = self
+            .custom_pages_after(self.page)
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        if let Some(cur_custom) = self.active_custom_page.as_deref() {
+            if let Some(pos) = after_current.iter().position(|id| id == cur_custom)
+                && let Some(next_custom) = after_current.get(pos + 1)
+            {
+                self.active_custom_page = Some(next_custom.clone());
+                return true;
+            }
+            self.active_custom_page = None;
+        } else if let Some(first_custom) = after_current.first() {
+            self.active_custom_page = Some(first_custom.clone());
+            return true;
+        }
+
         let next = match self.page {
             WizardPage::Welcome => {
                 if self.requires_maintenance() {
@@ -531,7 +592,25 @@ impl WizardViewModel {
         if !self.can_go_back() {
             return false;
         }
-        self.page = match self.page {
+
+        // 若当前处于自定义页，先退回前一个同锚点自定义页，否则退回锚点内置页。
+        if let Some(cur_custom) = self.active_custom_page.as_deref() {
+            let after_current: Vec<String> = self
+                .custom_pages_after(self.page)
+                .into_iter()
+                .map(|p| p.id.clone())
+                .collect();
+            if let Some(pos) = after_current.iter().position(|id| id == cur_custom)
+                && pos > 0
+            {
+                self.active_custom_page = Some(after_current[pos - 1].clone());
+            } else {
+                self.active_custom_page = None;
+            }
+            return true;
+        }
+
+        let prev_builtin = match self.page {
             WizardPage::Maintenance => WizardPage::Welcome,
             WizardPage::License => {
                 if self.requires_maintenance() {
@@ -563,6 +642,15 @@ impl WizardViewModel {
             | WizardPage::Complete
             | WizardPage::Error => return false,
         };
+
+        self.page = prev_builtin;
+        if let Some(last_custom) = self
+            .custom_pages_after(prev_builtin)
+            .last()
+            .map(|p| p.id.clone())
+        {
+            self.active_custom_page = Some(last_custom);
+        }
         true
     }
 

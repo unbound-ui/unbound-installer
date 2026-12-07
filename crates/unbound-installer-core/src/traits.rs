@@ -216,6 +216,26 @@ pub trait SystemAdapter: Send + Sync {
     fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
         compute_fs_size_bytes(path)
     }
+
+    /// 查询操作系统应用注册表（如 Windows ARP）中记录的既有安装根目录。
+    fn find_installed_location(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+    ) -> Result<Option<PathBuf>> {
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
+        match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
+            Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(trimmed)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// 默认基于本地文件系统的递归磁盘体积统计实现（跳过符号链接，路径不存在时返回 0）。

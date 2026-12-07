@@ -6,7 +6,11 @@
 
 - **InstallerManifest**：声明式安装包清单（TOML 格式，当前 `schema_version = 1`），唯一真源（SSOT）地描述应用元数据、安装作用域策略、可选组件及其依赖图、快捷方式、PATH 条目、文件关联、注册表项、生命周期钩子与 UI 主题配置。
 - **UPKG**：`unbound-installer` 定义的 72 字节尾缀自解压归档协议（Unbound Package）。打包器将压缩后的载荷（如 `tar.zst`）、清单元数据和完整性校验和追加到可独立运行的 `Stub` 可执行文件尾部，末尾固定写入 72B Footer 供运行时 O(1) 定位并校验。
-- **Stub**：自解压安装包的前置原生可执行壳体（通常为 Windows GUI/CLI 二进制）。启动时先探测自身尾部是否存在合法的 `UPKG` Footer；若存在则挂载内嵌载荷进入安装向导或静默安装流程，也可通过 `--package <FILE>` 显式加载外部包。
+- **Stub**：自解压安装包的前置原生可执行壳体（Windows/Linux GUI+CLI 双模式二进制）。启动时先探测自身尾部是否存在合法的 `UPKG` Footer；若存在则挂载内嵌载荷进入安装向导或静默安装流程，也可通过 `--package <FILE>` 显式加载外部包。按构建来源区分为 **Default Stub** 与 **Custom Stub**。
+- **Default Stub**：本仓库开箱即用的内置默认安装壳体，面向无需编写 Rust 代码的常规项目，通过声明式 `InstallerManifest`（TOML）与 `unbound-installer-cli pack` 直接生成单文件安装包。
+- **Custom Stub**：外部宿主项目引入本框架 SDK 自行编译生成的专属定制安装壳体，可覆写内置页面、插入自定义向导步骤或完全接管 UI 与自定义安装事务，最终仍经 `unbound-installer-cli pack --stub <custom-stub>` 打包为标准 `UPKG` 单文件安装包。
+- **InstallerRuntime**：面向外部宿主与内置壳体复用的顶层运行时门面（SDK 入口），统一封装载荷定位、既有安装路径（含 ARP 注册表）探测、双击卸载器识别、静默 CLI 分发、日志落盘与 GUI 后台线程调度。
+- **CustomStep**：外部宿主注入 `InstallEngine` 的原生 Rust 可回滚事务步骤抽象（`execute` / `rollback`），在安装或卸载生命周期内与内置文件/注册表变更共享同一份 `TransactionJournal`，失败时按严格 LIFO 逆序回滚。
 - **PayloadSource**：载荷读取与解包抽象接缝（`Send + Sync` trait）。向安装引擎提供清单读取、完整性校验（SHA-256）以及按组件前缀流式解压的能力，使核心引擎与底层压缩格式（`UPKG`、目录载荷或测试内存载荷）彻底解耦。
 - **SystemAdapter**：操作系统副作用抽象接缝（`Send + Sync` trait）。封装环境变量、磁盘空间、UAC 权限与提权、文件系统读写、Windows 注册表、ARP（应用和功能）注册、快捷方式、PATH 修改、环境变更广播、文件关联、运行进程检测与外部命令执行；生产环境由 `unbound-installer-win` 实现，跨平台单元测试由内存替身实现。
 - **TransactionJournal**：事务日志。按时间顺序记录安装/升级/修复/修改过程中的每一项可逆副作用（新建文件、覆盖前备份、新建目录、快捷方式、注册表旧值、PATH 变更、文件关联与 ARP 注册）；当任意步骤失败或触发取消时，按严格 LIFO 逆序执行回滚并收集诊断信息。

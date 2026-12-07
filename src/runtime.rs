@@ -3,22 +3,227 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gui")]
 use std::process::Command;
+#[cfg(feature = "gui")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unbound_installer_core::{
-    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExistingInstallState,
-    ExitCode, FnProgressSink, InstallAction, InstallConfig, InstallEngine, InstallProgress,
-    InstallReceipt, InstallRequest, InstallScope, InstallStage, InstallerError, InstallerManifest,
-    PayloadSource, ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
+    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, CustomStep,
+    ExistingInstallState, ExitCode, InstallAction, InstallConfig, InstallEngine, InstallProgress,
+    InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest, PayloadSource,
+    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
+    UninstallSizeBreakdown,
 };
+#[cfg(feature = "gui")]
+use unbound_installer_core::{FnProgressSink, InstallStage};
 use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
+#[cfg(feature = "gui")]
 use unbound_installer_ui::{
-    DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, WorkerCompletion,
-    run_installer_gui,
+    DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, SplashConfig,
+    WizardExtension, WorkerCompletion, run_installer_gui,
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
+
+/// 传递给 L3 完全自定义 GUI 运行器的已解析上下文。
+pub struct RuntimeLaunchContext {
+    /// 解析后的命令行参数。
+    pub args: RuntimeCliArgs,
+    /// 操作系统副作用抽象适配器。
+    pub sys: Arc<dyn SystemAdapter>,
+    /// 已校验的安装清单。
+    pub manifest: InstallerManifest,
+    /// 可选的内嵌或外部 `UPKG` 载荷源（无载荷卸载回退模式下为 `None`）。
+    pub payload: Option<Arc<UpkgPayloadSource>>,
+    /// 启动前探测到的既有安装状态。
+    pub existing_state: ExistingInstallState,
+    /// 初始默认安装目录（若本机已安装且未指定 `--dir`，自动指向既有自定义路径）。
+    pub default_dir: PathBuf,
+    /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时为 `Some(InstallAction::Uninstall)`）。
+    pub initial_action: Option<InstallAction>,
+    /// 可选的卸载前分类磁盘体积明细。
+    pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
+    /// 已注册的原生自定义事务步骤列表。
+    pub custom_steps: Vec<Arc<dyn CustomStep>>,
+}
+
+/// L3 完全自定义 GUI 入口回调签名。
+pub type GuiRunnerFn = Arc<dyn Fn(RuntimeLaunchContext) -> Result<ExitCode> + Send + Sync>;
+
+/// 可扩展的安装运行时门面（同时服务 L1 默认轨、L2 扩展轨与 L3 完全自定义 GUI 轨）。
+#[derive(Default)]
+pub struct InstallerRuntime {
+    custom_steps: Vec<Arc<dyn CustomStep>>,
+    #[cfg(feature = "gui")]
+    wizard_extension: Option<Arc<dyn WizardExtension>>,
+    #[cfg(feature = "gui")]
+    splash: Option<SplashConfig>,
+    gui_runner: Option<GuiRunnerFn>,
+}
+
+/// [`InstallerRuntime`] 链式构建器。
+#[derive(Default)]
+pub struct InstallerRuntimeBuilder {
+    runtime: InstallerRuntime,
+}
+
+impl InstallerRuntimeBuilder {
+    /// 注册一个原生 Rust 自定义事务步骤（参与 `TransactionJournal` 严格 LIFO 逆序回滚）。
+    #[must_use]
+    pub fn with_custom_step(mut self, step: impl CustomStep + 'static) -> Self {
+        self.runtime.custom_steps.push(Arc::new(step));
+        self
+    }
+
+    /// 注册共享引用形式的原生 Rust 自定义事务步骤。
+    #[must_use]
+    pub fn with_custom_step_arc(mut self, step: Arc<dyn CustomStep>) -> Self {
+        self.runtime.custom_steps.push(step);
+        self
+    }
+
+    /// 注册 L2 图形向导扩展（支持覆写内置页、插入自定义步骤页与拦截事件）。
+    #[cfg(feature = "gui")]
+    #[must_use]
+    pub fn with_wizard_extension(mut self, extension: Arc<dyn WizardExtension>) -> Self {
+        self.runtime.wizard_extension = Some(extension);
+        self
+    }
+
+    /// 配置内置图形向导的启动画面参数（默认启用 `SplashConfig::default()`）。
+    #[cfg(feature = "gui")]
+    #[must_use]
+    pub fn with_splash(mut self, splash: SplashConfig) -> Self {
+        self.runtime.splash = Some(splash);
+        self
+    }
+
+    /// 注册 L3 完全自定义 GUI 运行器（接管图形模式启动，同时继续复用载荷解析、ARP 探测与静默 CLI）。
+    #[must_use]
+    pub fn with_gui_runner(mut self, runner: GuiRunnerFn) -> Self {
+        self.runtime.gui_runner = Some(runner);
+        self
+    }
+
+    /// 完成构建并返回 [`InstallerRuntime`]。
+    #[must_use]
+    pub fn build(self) -> InstallerRuntime {
+        self.runtime
+    }
+}
+
+impl InstallerRuntime {
+    /// 创建链式运行时构建器。
+    #[must_use]
+    pub fn builder() -> InstallerRuntimeBuilder {
+        InstallerRuntimeBuilder::default()
+    }
+
+    /// 使用指定的 [`SystemAdapter`] 执行安装运行时（支持静默 CLI 与图形向导双模式）。
+    #[must_use]
+    pub fn run_with_adapter(&self, args: &RuntimeCliArgs, sys: Arc<dyn SystemAdapter>) -> ExitCode {
+        if args.help {
+            print!("{}", RuntimeCliArgs::help_text("unbound-installer"));
+            return ExitCode::Success;
+        }
+
+        if args.version {
+            println!("unbound-installer {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::Success;
+        }
+
+        match self.run_with_adapter_inner(args, sys) {
+            Ok(code) => code,
+            Err(err) => {
+                let line = format!("Error: {err}");
+                eprintln!("{line}");
+                if let Some(log_path) = &args.log {
+                    let _ = append_log_line(log_path, &line);
+                }
+                err.exit_code()
+            }
+        }
+    }
+
+    /// 从当前进程环境变量与命令行参数启动安装运行时并返回标准化退出码。
+    #[must_use]
+    pub fn run_from_env(&self) -> ExitCode {
+        let args = match RuntimeCliArgs::parse_args(std::env::args_os().skip(1)) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                attach_parent_console();
+                eprintln!("Error: {err}");
+                return err.exit_code();
+            }
+        };
+
+        // Windows GUI 子系统下仅在 CLI 静默/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
+        if args.silent || args.help || args.version {
+            attach_parent_console();
+        }
+
+        let sys: Arc<dyn SystemAdapter> = Arc::from(default_system_adapter());
+        self.run_with_adapter(&args, sys)
+    }
+
+    /// 内部可返回 `Result<ExitCode>` 的运行时调度实现。
+    fn run_with_adapter_inner(
+        &self,
+        args: &RuntimeCliArgs,
+        sys: Arc<dyn SystemAdapter>,
+    ) -> Result<ExitCode> {
+        let package_path = resolve_package_path(args, sys.as_ref())?;
+        let (manifest, payload, fallback_dir) =
+            load_runtime_context(package_path.as_deref(), args, sys.as_ref())?;
+
+        if args.silent {
+            return run_silent(
+                args,
+                sys.as_ref(),
+                manifest,
+                payload.as_deref(),
+                fallback_dir,
+                &self.custom_steps,
+            );
+        }
+
+        if let Some(custom_runner) = &self.gui_runner {
+            let launch_ctx = build_launch_context(
+                args,
+                sys,
+                manifest,
+                payload,
+                fallback_dir,
+                self.custom_steps.clone(),
+            )?;
+            return custom_runner(launch_ctx);
+        }
+
+        #[cfg(feature = "gui")]
+        {
+            let config = prepare_gui_launch_config_with_options(
+                args,
+                sys,
+                manifest,
+                payload,
+                fallback_dir,
+                self.custom_steps.clone(),
+                self.wizard_extension.clone(),
+                self.splash.clone(),
+            )?;
+            run_installer_gui(config)
+        }
+
+        #[cfg(not(feature = "gui"))]
+        {
+            let _ = (sys, manifest, payload, fallback_dir);
+            Err(InstallerError::InvalidArguments(
+                "GUI support is disabled (enable feature `gui`, register a custom GUI runner, or pass --silent)".to_owned(),
+            ))
+        }
+    }
+}
 
 /// 判断给定可执行文件路径的文件名（忽略 ASCII 大小写）是否为 `uninstall` 或 `uninstall.exe`。
 #[must_use]
@@ -94,70 +299,16 @@ pub fn resolve_package_path(
     ))
 }
 
-/// 使用指定的 [`SystemAdapter`] 执行安装运行时（支持静默 CLI 与图形向导双模式）。
+/// 使用指定的 [`SystemAdapter`] 执行默认轨安装运行时（向后兼容便捷入口）。
 #[must_use]
 pub fn run_with_adapter(args: &RuntimeCliArgs, sys: Arc<dyn SystemAdapter>) -> ExitCode {
-    if args.help {
-        print!("{}", RuntimeCliArgs::help_text("unbound-installer"));
-        return ExitCode::Success;
-    }
-
-    if args.version {
-        println!("unbound-installer {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::Success;
-    }
-
-    match run_with_adapter_inner(args, sys) {
-        Ok(code) => code,
-        Err(err) => {
-            let line = format!("Error: {err}");
-            eprintln!("{line}");
-            if let Some(log_path) = &args.log {
-                let _ = append_log_line(log_path, &line);
-            }
-            err.exit_code()
-        }
-    }
+    InstallerRuntime::default().run_with_adapter(args, sys)
 }
 
-/// 从当前进程环境变量与命令行参数启动安装运行时并返回标准化退出码。
+/// 从当前进程环境变量与命令行参数启动默认轨安装运行时并返回标准化退出码（向后兼容便捷入口）。
 #[must_use]
 pub fn run_from_env() -> ExitCode {
-    let args = match RuntimeCliArgs::parse_args(std::env::args_os().skip(1)) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            attach_parent_console();
-            eprintln!("Error: {err}");
-            return err.exit_code();
-        }
-    };
-
-    // Windows GUI 子系统下仅在 CLI 静默/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
-    if args.silent || args.help || args.version {
-        attach_parent_console();
-    }
-
-    let sys: Arc<dyn SystemAdapter> = Arc::from(default_system_adapter());
-    run_with_adapter(&args, sys)
-}
-
-/// 内部可返回 `Result<ExitCode>` 的运行时调度实现。
-fn run_with_adapter_inner(args: &RuntimeCliArgs, sys: Arc<dyn SystemAdapter>) -> Result<ExitCode> {
-    let package_path = resolve_package_path(args, sys.as_ref())?;
-    let (manifest, payload, fallback_dir) =
-        load_runtime_context(package_path.as_deref(), args, sys.as_ref())?;
-
-    if args.silent {
-        return run_silent(
-            args,
-            sys.as_ref(),
-            manifest,
-            payload.as_deref(),
-            fallback_dir,
-        );
-    }
-
-    run_gui(args, sys, manifest, payload, fallback_dir)
+    InstallerRuntime::default().run_from_env()
 }
 
 /// 加载清单、可选 `UPKG` 载荷源，以及无载荷卸载场景下的收据回退目录。
@@ -272,6 +423,7 @@ fn run_silent(
     manifest: InstallerManifest,
     payload: Option<&UpkgPayloadSource>,
     fallback_dir: Option<PathBuf>,
+    custom_steps: &[Arc<dyn CustomStep>],
 ) -> Result<ExitCode> {
     let uninstall_receipt_dir = detect_uninstall_launch(args, sys);
     let action = args.action.unwrap_or_else(|| {
@@ -293,7 +445,7 @@ fn run_silent(
     request.force = args.force;
 
     let logger = LogSink::new(args.log.as_deref())?;
-    let engine = InstallEngine::new(sys);
+    let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
     let payload_ref = payload.map(|src| src as &dyn PayloadSource);
     let cancel = CancellationToken::new();
 
@@ -313,14 +465,15 @@ fn run_silent(
     }
 }
 
-/// 装配图形向导启动配置（含既有安装探测、卸载直达判定与分类磁盘体积明细）。
-pub fn prepare_gui_launch_config(
+/// 装配供 L3 自定义 GUI 运行器或内置向导共用的启动上下文（含 ARP 自定义路径自动定位与分类体积统计）。
+fn build_launch_context(
     args: &RuntimeCliArgs,
     sys: Arc<dyn SystemAdapter>,
     manifest: InstallerManifest,
     payload: Option<Arc<UpkgPayloadSource>>,
     fallback_dir: Option<PathBuf>,
-) -> Result<GuiLaunchConfig> {
+    custom_steps: Vec<Arc<dyn CustomStep>>,
+) -> Result<RuntimeLaunchContext> {
     let engine = InstallEngine::new(sys.as_ref());
     let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
     let initial_scope = args.scope.unwrap_or(manifest.install.default_scope);
@@ -329,8 +482,16 @@ pub fn prepare_gui_launch_config(
         .as_deref()
         .or(fallback_dir.as_deref())
         .or(uninstall_receipt_dir.as_deref());
-    let default_dir = engine.resolve_install_dir(&manifest, initial_scope, dir_override);
     let existing_state = engine.detect_existing_install(&manifest, initial_scope, dir_override)?;
+    let default_dir = if let Some(dir) = dir_override {
+        dir.to_path_buf()
+    } else if let Some(receipt) = existing_state.receipt()
+        && !receipt.install_dir.as_os_str().is_empty()
+    {
+        receipt.install_dir.clone()
+    } else {
+        engine.resolve_install_dir(&manifest, initial_scope, None)
+    };
 
     let initial_action =
         if uninstall_receipt_dir.is_some() || args.action == Some(InstallAction::Uninstall) {
@@ -346,8 +507,62 @@ pub fn prepare_gui_launch_config(
         None
     };
 
-    let log_path = args.log.clone();
-    let sys_worker = Arc::clone(&sys);
+    Ok(RuntimeLaunchContext {
+        args: args.clone(),
+        sys,
+        manifest,
+        payload,
+        existing_state,
+        default_dir,
+        initial_action,
+        uninstall_breakdown,
+        custom_steps,
+    })
+}
+
+/// 装配图形向导启动配置（含既有安装探测、卸载直达判定与分类磁盘体积明细）。
+#[cfg(feature = "gui")]
+pub fn prepare_gui_launch_config(
+    args: &RuntimeCliArgs,
+    sys: Arc<dyn SystemAdapter>,
+    manifest: InstallerManifest,
+    payload: Option<Arc<UpkgPayloadSource>>,
+    fallback_dir: Option<PathBuf>,
+) -> Result<GuiLaunchConfig> {
+    prepare_gui_launch_config_with_options(
+        args,
+        sys,
+        manifest,
+        payload,
+        fallback_dir,
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
+/// 带自定义事务步骤、向导扩展与启动画面参数的图形向导启动配置装配器。
+#[cfg(feature = "gui")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal GUI launch assembler bridges runtime options, payload, and extension hooks"
+)]
+fn prepare_gui_launch_config_with_options(
+    args: &RuntimeCliArgs,
+    sys: Arc<dyn SystemAdapter>,
+    manifest: InstallerManifest,
+    payload: Option<Arc<UpkgPayloadSource>>,
+    fallback_dir: Option<PathBuf>,
+    custom_steps: Vec<Arc<dyn CustomStep>>,
+    extension: Option<Arc<dyn WizardExtension>>,
+    splash: Option<SplashConfig>,
+) -> Result<GuiLaunchConfig> {
+    let ctx = build_launch_context(args, sys, manifest, payload, fallback_dir, custom_steps)?;
+
+    let log_path = ctx.args.log.clone();
+    let sys_worker = Arc::clone(&ctx.sys);
+    let payload_worker = ctx.payload.clone();
+    let steps_worker = ctx.custom_steps.clone();
     // `InstallerApp::start_worker` 已在独立后台线程中调用该回调，此处直接同步执行避免双层建线程。
     let worker: InstallWorkerFn = Arc::new(move |request, progress, cancel, done| {
         let file_logger = log_path
@@ -368,8 +583,11 @@ pub fn prepare_gui_launch_config(
             progress.on_progress(event);
         });
 
-        let engine = InstallEngine::new(sys_worker.as_ref());
-        let payload_ref = payload.as_deref().map(|src| src as &dyn PayloadSource);
+        let engine =
+            InstallEngine::new(sys_worker.as_ref()).with_custom_steps(steps_worker.clone());
+        let payload_ref = payload_worker
+            .as_deref()
+            .map(|src| src as &dyn PayloadSource);
         let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
             Ok(outcome) => {
                 if let Some(logger) = &file_logger {
@@ -395,14 +613,14 @@ pub fn prepare_gui_launch_config(
         done(completion);
     });
 
-    let sys_resolver = Arc::clone(&sys);
-    let manifest_resolver = manifest.clone();
+    let sys_resolver = Arc::clone(&ctx.sys);
+    let manifest_resolver = ctx.manifest.clone();
     let default_dir_resolver: DefaultDirResolverFn = Arc::new(move |scope| {
         let engine = InstallEngine::new(sys_resolver.as_ref());
         engine.resolve_install_dir(&manifest_resolver, scope, None)
     });
 
-    let executable = manifest.app.executable.clone();
+    let executable = ctx.manifest.app.executable.clone();
     let on_launch_app: LaunchAppFn = Arc::new(move |outcome| {
         let exe_path = outcome.install_dir.join(&executable);
         let _ = Command::new(&exe_path)
@@ -411,27 +629,17 @@ pub fn prepare_gui_launch_config(
     });
 
     Ok(GuiLaunchConfig {
-        manifest,
-        existing_state,
-        default_dir,
+        manifest: ctx.manifest,
+        existing_state: ctx.existing_state,
+        default_dir: ctx.default_dir,
         worker,
         default_dir_resolver: Some(default_dir_resolver),
         on_launch_app: Some(on_launch_app),
-        initial_action,
-        uninstall_breakdown,
+        initial_action: ctx.initial_action,
+        uninstall_breakdown: ctx.uninstall_breakdown,
+        extension,
+        splash,
     })
-}
-
-/// 图形向导模式执行：探测既有安装状态、装配后台线程执行器并启动 Fluent 向导窗口。
-fn run_gui(
-    args: &RuntimeCliArgs,
-    sys: Arc<dyn SystemAdapter>,
-    manifest: InstallerManifest,
-    payload: Option<Arc<UpkgPayloadSource>>,
-    fallback_dir: Option<PathBuf>,
-) -> Result<ExitCode> {
-    let config = prepare_gui_launch_config(args, sys, manifest, payload, fallback_dir)?;
-    run_installer_gui(config)
 }
 
 /// 静默模式进度日志接收器：将每条进度同步写入可选日志文件。
@@ -567,6 +775,7 @@ mod tests {
         assert!(!is_uninstaller_executable(Path::new("app-uninstaller.exe")));
     }
 
+    #[cfg(feature = "gui")]
     #[test]
     fn double_click_uninstall_exe_enters_uninstall_gui_with_and_without_payload() {
         use std::path::PathBuf;
@@ -713,5 +922,119 @@ mod tests {
         .expect("prepare fallback uninstall gui config");
         assert_eq!(fallback_cfg.initial_action, Some(InstallAction::Uninstall));
         assert!(fallback_cfg.uninstall_breakdown.is_some());
+    }
+
+    #[test]
+    fn runtime_builder_invokes_custom_gui_runner_with_detected_arp_path() {
+        use super::*;
+        use unbound_installer_pack::UpkgPacker;
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let payload_src = temp.path().join("payload");
+        std::fs::create_dir_all(&payload_src).expect("create payload dir");
+        std::fs::write(payload_src.join("demo.exe"), b"DEMO").expect("write demo.exe");
+
+        let manifest = InstallerManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app: AppMetadata {
+                id: "dev.unbound.runtime.test".to_owned(),
+                name: "Runtime Test App".to_owned(),
+                version: "1.0.0".to_owned(),
+                publisher: "Unbound Labs".to_owned(),
+                description: None,
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: None,
+                executable: "demo.exe".to_owned(),
+                icon: None,
+            },
+            install: InstallConfig::default(),
+            components: vec![ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 4,
+                depends_on: Vec::new(),
+                payload_prefix: String::new(),
+            }],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        };
+        let pkg_path = temp.path().join("setup.upkg");
+        UpkgPacker::new()
+            .pack_with_stub_bytes(b"STUB", &manifest, &payload_src, &pkg_path)
+            .expect("pack test installer");
+
+        let custom_dir = temp.path().join("CustomInstallLocation");
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.seed_file(custom_dir.join("demo.exe"), vec![1u8; 64]);
+        let receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: manifest.app.id.clone(),
+            app_name: manifest.app.name.clone(),
+            version: manifest.app.version.clone(),
+            scope: InstallScope::PerUser,
+            install_dir: custom_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![custom_dir.join("demo.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: None,
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
+        };
+        receipt
+            .save_to_adapter(mock.as_ref())
+            .expect("save existing receipt");
+        mock.register_arp(&unbound_installer_core::ArpEntry {
+            app_id: manifest.app.id.clone(),
+            display_name: manifest.app.name.clone(),
+            display_version: manifest.app.version.clone(),
+            publisher: manifest.app.publisher.clone(),
+            install_location: custom_dir.clone(),
+            uninstall_string: String::new(),
+            quiet_uninstall_string: None,
+            display_icon: None,
+            url_info_about: None,
+            help_link: None,
+            estimated_size_kb: 1,
+            scope: InstallScope::PerUser,
+        })
+        .expect("register arp");
+
+        let seen_dir = Arc::new(Mutex::new(None::<PathBuf>));
+        let seen_dir_clone = Arc::clone(&seen_dir);
+        let runtime = InstallerRuntime::builder()
+            .with_gui_runner(Arc::new(move |ctx| {
+                *seen_dir_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.default_dir);
+                Ok(ExitCode::Success)
+            }))
+            .build();
+
+        let args = RuntimeCliArgs {
+            package: Some(pkg_path),
+            ..RuntimeCliArgs::default()
+        };
+        let code = runtime.run_with_adapter(&args, mock);
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(
+            seen_dir
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref(),
+            Some(&custom_dir)
+        );
     }
 }

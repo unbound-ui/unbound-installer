@@ -1,9 +1,10 @@
 //! 事务日志（TransactionJournal）与严格 LIFO 逆序回滚实现。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::manifest::{InstallScope, RegistryHive, RegistryValue};
+use crate::step::{CustomStep, StepContext};
 use crate::traits::{ArpEntry, SystemAdapter};
 
 /// 单条可逆系统变更记录。
@@ -60,6 +61,11 @@ pub enum JournalEntry {
     },
     /// 本次事务覆写的既有 ARP 卸载入口（回滚时恢复旧版 ARP 元数据而非注销）。
     ReplacedArp(Box<ArpEntry>),
+    /// 本次事务已执行的原生自定义步骤（回滚时按 LIFO 逆序调用对应 `CustomStep::rollback`）。
+    CustomStepExecuted {
+        /// 自定义步骤唯一标识符。
+        step_id: String,
+    },
 }
 
 /// 线程安全的事务变更日志，用于在失败或取消时按 LIFO 逆序恢复系统状态。
@@ -114,6 +120,17 @@ impl TransactionJournal {
 
     /// 按严格 LIFO 逆序执行回滚，并返回单项回滚失败时的英文诊断信息列表。
     pub fn rollback(&self, sys: &dyn SystemAdapter) -> Vec<String> {
+        self.rollback_with_steps(sys, &[], None)
+    }
+
+    /// 按严格 LIFO 逆序执行回滚（同时支持逆序回滚已执行的原生自定义步骤），
+    /// 并返回单项回滚失败时的英文诊断信息列表。
+    pub fn rollback_with_steps(
+        &self,
+        sys: &dyn SystemAdapter,
+        custom_steps: &[Arc<dyn CustomStep>],
+        step_ctx: Option<&StepContext<'_>>,
+    ) -> Vec<String> {
         let snapshot = self.entries();
         let mut diagnostics = Vec::new();
 
@@ -223,6 +240,15 @@ impl TransactionJournal {
                             "failed to restore previous ARP for '{}': {err}",
                             previous.app_id
                         ));
+                    }
+                }
+                JournalEntry::CustomStepExecuted { step_id } => {
+                    if let Some(ctx) = step_ctx
+                        && let Some(step) = custom_steps.iter().find(|s| s.id() == step_id)
+                        && let Err(err) = step.rollback(ctx)
+                    {
+                        diagnostics
+                            .push(format!("failed to rollback custom step '{step_id}': {err}"));
                     }
                 }
             }

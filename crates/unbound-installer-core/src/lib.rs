@@ -11,6 +11,7 @@ pub mod error;
 pub mod journal;
 pub mod manifest;
 pub mod receipt;
+pub mod step;
 pub mod traits;
 pub mod vars;
 
@@ -33,6 +34,7 @@ pub use crate::manifest::{
 pub use crate::receipt::{
     InstallReceipt, RECEIPT_FILENAME, ReceiptFileAssociation, ReceiptRegistryEntry,
 };
+pub use crate::step::{CustomStep, CustomStepPhase, StepContext};
 pub use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
     FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProgressSink,
