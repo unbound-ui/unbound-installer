@@ -940,7 +940,10 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
     );
 
     // 升级到 2.0.0 时在最后广播阶段注入失败，强制触发事务回滚。
-    sys.inject_fail_on_broadcast(true);
+    sys.set_fault_injection(unbound_installer_win::FaultInjection {
+        fail_on_broadcast: true,
+        ..unbound_installer_win::FaultInjection::default()
+    });
     let mut v2 = build_sample_manifest("2.0.0");
     v2.hooks = HooksSpec::default();
     let payload_v2 = InMemoryPayload::new(v2.clone(), build_v2_payload_files(), &sys);
@@ -968,10 +971,13 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
             shortcut.display()
         );
     }
+    let current_assocs = sys.file_associations();
     for assoc in &v1_receipt.file_associations {
         assert!(
-            sys.file_association(InstallScope::PerUser, &assoc.extension)
-                .is_some(),
+            current_assocs
+                .iter()
+                .any(|item| item.scope == InstallScope::PerUser
+                    && item.extension == assoc.extension),
             "existing file association '{}' must survive failed upgrade rollback",
             assoc.extension
         );
@@ -1014,8 +1020,7 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
     single_file_manifest.components.truncate(1);
     let mut empty_payload_map = BTreeMap::new();
     empty_payload_map.insert("core".to_owned(), Vec::new());
-    let empty_payload =
-        InMemoryPayload::new(single_file_manifest.clone(), empty_payload_map, &sys);
+    let empty_payload = InMemoryPayload::new(single_file_manifest.clone(), empty_payload_map, &sys);
     let mut repair_req =
         InstallRequest::for_manifest(single_file_manifest.clone(), InstallAction::Modify);
     repair_req.install_dir = Some(installed.install_dir.clone());

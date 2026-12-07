@@ -491,5 +491,8 @@ fn failed_extraction_cleans_temp_part_files_and_created_subdirs() {
         .expect("read dest_dir")
         .filter_map(std::result::Result::ok)
         .collect();
-    assert!(remaining.is_empty(), "unexpected leftover entries: {remaining:?}");
+    assert!(
+        remaining.is_empty(),
+        "unexpected leftover entries: {remaining:?}"
+    );
 }
