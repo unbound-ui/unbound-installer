@@ -211,6 +211,61 @@ pub trait SystemAdapter: Send + Sync {
         args: &[String],
         working_dir: Option<&Path>,
     ) -> Result<CommandOutput>;
+
+    /// 递归计算指定目录或单个文件的实际磁盘占用字节数；路径不存在时返回 `0`。
+    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+        compute_fs_size_bytes(path)
+    }
+}
+
+/// 默认基于本地文件系统的递归磁盘体积统计实现（跳过符号链接，路径不存在时返回 0）。
+fn compute_fs_size_bytes(path: &Path) -> Result<u64> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Ok(0);
+    }
+    if file_type.is_file() {
+        return Ok(meta.len());
+    }
+    if !file_type.is_dir() {
+        return Ok(0);
+    }
+
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let entry_path = entry.path();
+            let entry_meta = match std::fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let ft = entry_meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry_path);
+            } else if ft.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// 文件解压进度回调类型别名。

@@ -131,6 +131,12 @@ pub struct InstallConfig {
     /// 安装或卸载前需要检查冲突的进程名列表。
     #[serde(default)]
     pub running_processes: Vec<String>,
+    /// 应用持久化用户数据目录模板列表（支持 `%APPDATA%` / `%LOCALAPPDATA%` / `$HOME` / `{app_id}` 展开）。
+    #[serde(default)]
+    pub data_dirs: Vec<String>,
+    /// 应用缓存目录模板列表（支持 `%APPDATA%` / `%LOCALAPPDATA%` / `$HOME` / `{app_id}` 展开）。
+    #[serde(default)]
+    pub cache_dirs: Vec<String>,
 }
 
 impl Default for InstallConfig {
@@ -145,6 +151,8 @@ impl Default for InstallConfig {
             min_disk_space_bytes: 0,
             register_uninstaller: true,
             running_processes: Vec::new(),
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         }
     }
 }
@@ -360,6 +368,9 @@ pub struct ThemeSpec {
     /// 是否启用 Win11 Mica 窗口材质。
     #[serde(default = "default_true")]
     pub use_mica: bool,
+    /// 打包时内嵌的应用图标 PNG Base64 字节串（供 GUI 启动时零解压直接加载）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png_base64: Option<String>,
 }
 
 impl Default for ThemeSpec {
@@ -370,6 +381,22 @@ impl Default for ThemeSpec {
             welcome_title: None,
             welcome_subtitle: None,
             use_mica: true,
+            icon_png_base64: None,
+        }
+    }
+}
+
+impl ThemeSpec {
+    /// 将原始 PNG 图标字节编码为标准 Base64 并写入 `icon_png_base64` 字段。
+    pub fn set_icon_png_bytes(&mut self, png_bytes: &[u8]) {
+        self.icon_png_base64 = Some(encode_base64(png_bytes));
+    }
+
+    /// 零解压解码清单内嵌的 PNG 图标字节；未配置图标时返回 `Ok(None)`。
+    pub fn icon_png_bytes(&self) -> Result<Option<Vec<u8>>> {
+        match &self.icon_png_base64 {
+            Some(encoded) => decode_base64(encoded).map(Some),
+            None => Ok(None),
         }
     }
 }
@@ -530,6 +557,7 @@ impl InstallerManifest {
         if let Some(color) = &self.theme.accent_color {
             validate_hex_color(color)?;
         }
+        let _ = self.theme.icon_png_bytes()?;
 
         Ok(())
     }
@@ -664,4 +692,95 @@ fn default_dir_user() -> String {
 /// 提供全机级默认安装目录模板。
 fn default_dir_machine() -> String {
     r"%PROGRAMFILES%\{app_name}".to_owned()
+}
+
+/// 标准 RFC 4648 Base64 编码表。
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// 将任意字节切片编码为标准无换行 Base64 字符串（零外部依赖）。
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// 将标准 Base64 字符串（忽略 ASCII 空白）解码为原始字节向量。
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(InstallerError::ManifestValidation(
+            "theme.icon_png_base64 has invalid base64 length".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (chunk_idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == clean.len();
+        let v0 = decode_base64_char(chunk[0])?;
+        let v1 = decode_base64_char(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+
+        if (pad2 && !pad3) || ((pad2 || pad3) && !is_last) {
+            return Err(InstallerError::ManifestValidation(
+                "theme.icon_png_base64 has malformed base64 padding".to_owned(),
+            ));
+        }
+
+        let v2 = if pad2 { 0 } else { decode_base64_char(chunk[2])? };
+        let v3 = if pad3 { 0 } else { decode_base64_char(chunk[3])? };
+
+        out.push((v0 << 2) | (v1 >> 4));
+        if !pad2 {
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        if !pad3 {
+            out.push((v2 << 6) | v3);
+        }
+    }
+
+    Ok(out)
+}
+
+/// 将单个标准 Base64 字符映射为 6-bit 数值。
+fn decode_base64_char(byte: u8) -> Result<u8> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(InstallerError::ManifestValidation(format!(
+            "theme.icon_png_base64 contains invalid base64 byte 0x{byte:02x}"
+        ))),
+    }
 }

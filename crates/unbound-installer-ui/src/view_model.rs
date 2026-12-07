@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use unbound_installer_core::{
     ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
     InstallRequest, InstallScope, InstallStage, InstallerManifest, ScopePolicy,
+    UninstallSizeBreakdown,
 };
 
 /// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
@@ -90,6 +91,12 @@ pub struct WizardViewModel {
     error_message: Option<String>,
     /// 失败时事务是否已执行回滚。
     rolled_back: bool,
+    /// 卸载时是否一并清理缓存目录（默认 `true`）。
+    remove_cache: bool,
+    /// 卸载时是否一并清理用户数据目录（默认 `false`）。
+    remove_data: bool,
+    /// 可选的卸载前分类磁盘体积明细。
+    uninstall_breakdown: Option<UninstallSizeBreakdown>,
 }
 
 impl WizardViewModel {
@@ -159,9 +166,54 @@ impl WizardViewModel {
             outcome: None,
             error_message: None,
             rolled_back: false,
+            remove_cache: true,
+            remove_data: false,
+            uninstall_breakdown: None,
         };
         vm.enforce_component_invariants();
         vm
+    }
+
+    /// 应用启动器指定的初始生命周期动作（例如双击 `uninstall.exe` 时直接切入卸载流程）。
+    pub fn apply_initial_action(&mut self, action: InstallAction) {
+        self.action = action;
+        if action == InstallAction::Uninstall {
+            self.page = WizardPage::Maintenance;
+            self.stage_label = "Preparing uninstallation...".to_owned();
+        }
+    }
+
+    /// 注入卸载前预计算的分类磁盘体积明细。
+    pub fn set_uninstall_breakdown(&mut self, breakdown: UninstallSizeBreakdown) {
+        self.uninstall_breakdown = Some(breakdown);
+    }
+
+    /// 返回卸载前分类磁盘体积明细引用。
+    #[must_use]
+    pub const fn uninstall_breakdown(&self) -> Option<&UninstallSizeBreakdown> {
+        self.uninstall_breakdown.as_ref()
+    }
+
+    /// 返回卸载时是否清理缓存目录。
+    #[must_use]
+    pub const fn remove_cache(&self) -> bool {
+        self.remove_cache
+    }
+
+    /// 设置卸载时是否清理缓存目录。
+    pub fn set_remove_cache(&mut self, enabled: bool) {
+        self.remove_cache = enabled;
+    }
+
+    /// 返回卸载时是否清理用户数据目录。
+    #[must_use]
+    pub const fn remove_data(&self) -> bool {
+        self.remove_data
+    }
+
+    /// 设置卸载时是否清理用户数据目录。
+    pub fn set_remove_data(&mut self, enabled: bool) {
+        self.remove_data = enabled;
     }
 
     /// 返回当前所在向导页面。
@@ -559,6 +611,8 @@ impl WizardViewModel {
             dry_run: false,
             force: false,
             elevation_args: Vec::new(),
+            remove_cache: self.remove_cache,
+            remove_data: self.remove_data,
         }
     }
 
@@ -873,6 +927,8 @@ mod tests {
             registry_entries: Vec::new(),
             arp_registered: true,
             uninstaller_path: Some(PathBuf::from("/opt/unbound-demo/uninstall.exe")),
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         }
     }
 

@@ -10,4 +10,7 @@ pub use unbound_installer_win as win;
 
 pub mod runtime;
 
-pub use crate::runtime::{resolve_package_path, run_from_env, run_with_adapter};
+pub use crate::runtime::{
+    detect_uninstall_launch, is_uninstaller_executable, prepare_gui_launch_config,
+    resolve_package_path, run_from_env, run_with_adapter,
+};

@@ -28,7 +28,7 @@ use unbound_widgets::{
 use unbound_installer_core::{
     CancellationToken, ExistingInstallState, ExitCode, FnProgressSink, InstallAction,
     InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallerError,
-    InstallerManifest, ProgressSink, Result, ThemePreference,
+    InstallerManifest, ProgressSink, Result, ThemePreference, UninstallSizeBreakdown,
 };
 
 use crate::view_model::{WizardPage, WizardViewModel, format_bytes};
@@ -152,6 +152,10 @@ pub struct GuiLaunchConfig {
     pub default_dir_resolver: Option<DefaultDirResolverFn>,
     /// 可选的安装后启动主应用回调。
     pub on_launch_app: Option<LaunchAppFn>,
+    /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时传入 `Some(InstallAction::Uninstall)`）。
+    pub initial_action: Option<InstallAction>,
+    /// 可选的卸载前分类磁盘体积明细（供向导展示本体/缓存/用户数据占用）。
+    pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
 }
 
 /// 跨线程投递到 UI 线程的强类型事件队列项。
@@ -236,7 +240,14 @@ impl InstallerApp {
     /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
-        let vm = WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
+        let mut vm =
+            WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
+        if let Some(action) = config.initial_action {
+            vm.apply_initial_action(action);
+        }
+        if let Some(breakdown) = config.uninstall_breakdown {
+            vm.set_uninstall_breakdown(breakdown);
+        }
         let shared_exit_code = Arc::new(Mutex::new(ExitCode::Cancelled));
         let app = Self {
             initial_vm: vm,
@@ -1327,6 +1338,8 @@ mod tests {
             worker: noop_worker(),
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =
@@ -1428,6 +1441,8 @@ mod tests {
             worker,
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =
@@ -1525,6 +1540,8 @@ mod tests {
             worker,
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =
@@ -1580,6 +1597,8 @@ mod tests {
             worker: noop_worker(),
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =
@@ -1607,6 +1626,8 @@ mod tests {
             worker,
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =
@@ -1676,6 +1697,8 @@ mod tests {
             worker,
             default_dir_resolver: None,
             on_launch_app: None,
+            initial_action: None,
+            uninstall_breakdown: None,
         });
 
         let mut harness =

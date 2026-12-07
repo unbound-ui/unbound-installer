@@ -32,6 +32,20 @@ pub type DefaultSystemAdapter = WindowsSystemAdapter;
 #[cfg(not(windows))]
 pub type DefaultSystemAdapter = NativeSystemAdapter;
 
+/// 在 Windows GUI 子系统进程中按需附加到父进程控制台（用于 `--silent` / `--help` / `--version` 输出）。
+///
+/// 双击启动图形界面时不应调用此函数，避免弹出控制台黑框；非 Windows 平台为空操作。
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: AttachConsole 仅尝试将无控制台进程附加到父进程控制台，失败时安全忽略。
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// 构造当前编译目标对应的默认 [`SystemAdapter`] 实例。
 #[must_use]
 pub fn default_system_adapter() -> Box<dyn SystemAdapter> {

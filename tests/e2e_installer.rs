@@ -250,6 +250,8 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 512,
             register_uninstaller: true,
             running_processes: Vec::new(),
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
         },
         components: vec![
             ComponentSpec {

@@ -147,6 +147,11 @@ impl UpkgReader {
         &self.manifest
     }
 
+    /// 零解压读取打包时内嵌的应用图标 PNG 字节（供 GUI 启动时直接加载窗口与欢迎页图标）。
+    pub fn icon_png_bytes(&self) -> Result<Option<Vec<u8>>> {
+        self.manifest.theme.icon_png_bytes()
+    }
+
     /// 返回完整的安装包元数据检视快照。
     pub fn inspect(&self) -> Result<UpkgInspection> {
         Ok(UpkgInspection {

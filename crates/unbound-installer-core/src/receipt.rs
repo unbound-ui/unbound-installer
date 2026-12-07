@@ -71,6 +71,12 @@ pub struct InstallReceipt {
     /// 自包含卸载器副本路径。
     #[serde(default)]
     pub uninstaller_path: Option<PathBuf>,
+    /// 安装时展开并持久化的用户数据目录路径列表（卸载时默认保留）。
+    #[serde(default)]
+    pub data_dirs: Vec<PathBuf>,
+    /// 安装时展开并持久化的缓存目录路径列表（卸载时默认清理）。
+    #[serde(default)]
+    pub cache_dirs: Vec<PathBuf>,
 }
 
 impl InstallReceipt {

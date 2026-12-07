@@ -1,6 +1,7 @@
 //! `unbound-installer-pack`：`UPKG` 单文件自解压打包协议、安全解压与 `PayloadSource` 实现。
 
 pub mod format;
+pub mod icon;
 pub mod packer;
 pub mod reader;
 pub mod security;
@@ -11,6 +12,10 @@ mod tests;
 pub use crate::format::{
     MAX_MANIFEST_LEN, UPKG_DEFAULT_FLAGS, UPKG_FOOTER_MAGIC, UPKG_FOOTER_SIZE,
     UPKG_HASH_PREFIX_LEN, UPKG_MAGIC, UPKG_VERSION, UpkgFooter, UpkgLayout,
+};
+pub use crate::icon::{
+    IcoFrame, PNG_MAGIC, PreparedIcon, build_group_icon_resource, inject_pe_icon, is_pe_executable,
+    load_icon_from_path, parse_ico_frames, png_to_ico, prepare_icon_bytes,
 };
 pub use crate::packer::{
     DEFAULT_COMPRESSION_LEVEL, MAX_COMPRESSION_LEVEL, MIN_COMPRESSION_LEVEL, PackSummary,

@@ -20,6 +20,7 @@ mod tests;
 pub use crate::cli::{ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
+    UninstallSizeBreakdown,
 };
 pub use crate::error::{InstallerError, Result};
 pub use crate::journal::{JournalEntry, TransactionJournal};
