@@ -104,6 +104,8 @@ pub struct WizardViewModel {
     uninstall_breakdown: Option<UninstallSizeBreakdown>,
     /// 树形组件列表是否处于展开状态。
     components_tree_expanded: bool,
+    /// 已折叠的组件节点 ID 集合（默认空，即所有节点默认展开）。
+    collapsed_components: HashSet<String>,
     /// 通过 `WizardExtension` 注册的自定义向导页列表。
     custom_pages: Vec<CustomPageSpec>,
     /// 当前正在展示的自定义页面 ID；为 `None` 时展示内置 [`WizardPage`]。
@@ -198,6 +200,7 @@ impl WizardViewModel {
             remove_data: false,
             uninstall_breakdown: None,
             components_tree_expanded: true,
+            collapsed_components: HashSet::new(),
             custom_pages: Vec::new(),
             active_custom_page: None,
             blocking_processes: Vec::new(),
@@ -260,6 +263,45 @@ impl WizardViewModel {
         self.components_tree_expanded = !self.components_tree_expanded;
     }
 
+    /// 返回指定组件节点当前是否处于展开状态（默认全部展开）。
+    #[must_use]
+    pub fn is_component_expanded(&self, id: &str) -> bool {
+        !self.collapsed_components.contains(id)
+    }
+
+    /// 切换指定组件节点的展开/折叠状态。
+    pub fn toggle_component_expanded(&mut self, id: &str) {
+        if !self.collapsed_components.remove(id) {
+            self.collapsed_components.insert(id.to_owned());
+        }
+    }
+
+    /// 判断指定组件是否存在直接子组件。
+    #[must_use]
+    pub fn has_child_components(&self, id: &str) -> bool {
+        self.manifest
+            .components
+            .iter()
+            .any(|comp| comp.parent.as_deref() == Some(id))
+    }
+
+    /// 判断清单是否非空且所有组件均被锁定（全必选或被必选祖先/依赖锁定）。
+    #[must_use]
+    pub fn are_all_components_locked(&self) -> bool {
+        !self.manifest.components.is_empty()
+            && self
+                .manifest
+                .components
+                .iter()
+                .all(|comp| self.is_component_locked(&comp.id))
+    }
+
+    /// 判断当前是否至少选中了一个组件。
+    #[must_use]
+    pub fn are_any_components_selected(&self) -> bool {
+        !self.selected_components.is_empty()
+    }
+
     /// 判断清单中的全部组件是否均已被选中。
     #[must_use]
     pub fn are_all_components_selected(&self) -> bool {
@@ -273,6 +315,9 @@ impl WizardViewModel {
 
     /// 点击树形组件根节点复选框：未全选时一键全选，已全选时仅保留必选组件。
     pub fn toggle_all_components(&mut self) {
+        if self.are_all_components_locked() {
+            return;
+        }
         if self.are_all_components_selected() {
             self.selected_components.clear();
             for comp in &self.manifest.components {
@@ -1361,5 +1406,177 @@ mod tests {
         assert!(vm.restart_from_error());
         assert_eq!(vm.page(), WizardPage::Options);
         assert!(vm.error_message().is_none());
+    }
+
+    #[test]
+    fn component_node_expand_collapse_and_children_detection() {
+        let mut manifest = sample_manifest(false);
+        manifest.components = vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 10 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core".to_owned(),
+                parent: None,
+            },
+            ComponentSpec {
+                id: "sdk".to_owned(),
+                name: "SDK".to_owned(),
+                description: None,
+                required: false,
+                default_selected: true,
+                size_bytes: 5 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "sdk".to_owned(),
+                parent: Some("core".to_owned()),
+            },
+            ComponentSpec {
+                id: "sdk-docs".to_owned(),
+                name: "SDK Docs".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 2 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "sdk-docs".to_owned(),
+                parent: Some("sdk".to_owned()),
+            },
+            ComponentSpec {
+                id: "cli".to_owned(),
+                name: "CLI".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "cli".to_owned(),
+                parent: None,
+            },
+        ];
+
+        let mut vm =
+            WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "/apps/demo");
+
+        // 所有节点默认展开。
+        assert!(vm.is_component_expanded("core"));
+        assert!(vm.is_component_expanded("sdk"));
+        assert!(vm.is_component_expanded("cli"));
+
+        // 子节点存在性判断覆盖多级父节点、叶子节点与未知 ID。
+        assert!(vm.has_child_components("core"));
+        assert!(vm.has_child_components("sdk"));
+        assert!(!vm.has_child_components("sdk-docs"));
+        assert!(!vm.has_child_components("cli"));
+        assert!(!vm.has_child_components("nonexistent"));
+
+        // 逐节点折叠与展开互不干扰。
+        vm.toggle_component_expanded("core");
+        assert!(!vm.is_component_expanded("core"));
+        assert!(vm.is_component_expanded("sdk"));
+
+        vm.toggle_component_expanded("sdk");
+        assert!(!vm.is_component_expanded("core"));
+        assert!(!vm.is_component_expanded("sdk"));
+
+        vm.toggle_component_expanded("core");
+        assert!(vm.is_component_expanded("core"));
+        assert!(!vm.is_component_expanded("sdk"));
+    }
+
+    #[test]
+    fn all_components_locked_and_any_selected_behavior() {
+        // 场景 1：混合必选与可选组件。
+        let mut mixed_vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(!mixed_vm.are_all_components_locked());
+        assert!(mixed_vm.are_any_components_selected());
+        assert!(!mixed_vm.are_all_components_selected());
+        mixed_vm.toggle_all_components();
+        assert!(mixed_vm.are_all_components_selected());
+        mixed_vm.toggle_all_components();
+        assert!(!mixed_vm.are_all_components_selected());
+        assert!(mixed_vm.are_any_components_selected());
+
+        // 场景 2：全必选（含必选父节点锁定的子组件）时全锁定且 toggle_all_components 无副作用。
+        let mut locked_manifest = sample_manifest(false);
+        locked_manifest.components = vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 10 * 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core".to_owned(),
+                parent: None,
+            },
+            ComponentSpec {
+                id: "core-sub".to_owned(),
+                name: "Core Sub".to_owned(),
+                description: None,
+                required: false,
+                default_selected: false,
+                size_bytes: 1024 * 1024,
+                depends_on: Vec::new(),
+                payload_prefix: "core-sub".to_owned(),
+                parent: Some("core".to_owned()),
+            },
+        ];
+        let mut locked_vm = WizardViewModel::new(
+            locked_manifest,
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(locked_vm.are_all_components_locked());
+        assert!(locked_vm.are_all_components_selected());
+        assert!(locked_vm.are_any_components_selected());
+        let before = locked_vm.selected_components();
+        locked_vm.toggle_all_components();
+        assert_eq!(locked_vm.selected_components(), before);
+
+        // 场景 3：纯可选且默认未选中时 are_any_components_selected 为 false，可正常全选与清空。
+        let mut optional_manifest = sample_manifest(false);
+        optional_manifest.components = vec![ComponentSpec {
+            id: "extra".to_owned(),
+            name: "Extra".to_owned(),
+            description: None,
+            required: false,
+            default_selected: false,
+            size_bytes: 1024 * 1024,
+            depends_on: Vec::new(),
+            payload_prefix: "extra".to_owned(),
+            parent: None,
+        }];
+        let mut optional_vm = WizardViewModel::new(
+            optional_manifest,
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(!optional_vm.are_all_components_locked());
+        assert!(!optional_vm.are_any_components_selected());
+        optional_vm.toggle_all_components();
+        assert!(optional_vm.are_any_components_selected());
+        assert!(optional_vm.are_all_components_selected());
+        optional_vm.toggle_all_components();
+        assert!(!optional_vm.are_any_components_selected());
+
+        // 场景 4：空组件清单不应被视作全锁定或有选中。
+        let mut empty_manifest = sample_manifest(false);
+        empty_manifest.components.clear();
+        let empty_vm = WizardViewModel::new(
+            empty_manifest,
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(!empty_vm.are_all_components_locked());
+        assert!(!empty_vm.are_any_components_selected());
     }
 }

@@ -58,6 +58,17 @@ const MIN_WINDOW_HEIGHT: u32 = 480;
 /// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
 
+/// 树形组件展开/折叠图标按钮（`ButtonSize::Sm` + 空标签 + 16px 图标）的精确布局宽度（逻辑像素）。
+///
+/// 与 `unbound_widgets` 中 `ButtonDesc::intrinsic_size` 一致：`BUTTON_SHELL_ICON_SIZE (16.0) + pad_x (18.0) = 34.0`。
+const TREE_EXPAND_BTN_WIDTH: f32 = 34.0;
+
+/// 树形组件展开/折叠图标按钮的精确布局高度（与 `ButtonSize::Sm::height()` 对齐）。
+const TREE_EXPAND_BTN_HEIGHT: f32 = ButtonSize::Sm.height();
+
+/// 树形组件递归渲染最大深度上限（防止循环父引用导致无限递归）。
+const MAX_COMPONENT_TREE_DEPTH: usize = 16;
+
 /// 向导各交互控件的稳定节点键集合（同时供无头交互测试精准定位）。
 pub mod keys {
     /// 顶部标题与步骤栏容器键。
@@ -142,6 +153,14 @@ pub mod keys {
     pub const COMPONENT_BASE: u64 = 1_000;
     /// 进度日志文本行起始键（按日志序号递增）。
     pub const LOG_LINE_BASE: u64 = 2_000;
+    /// 组件节点展开/折叠箭头按钮起始键（按组件列表索引递增）。
+    pub const COMPONENT_EXPAND_BASE: u64 = 10_000;
+    /// 组件树单行水平布局容器起始键（按组件列表索引递增）。
+    pub const COMPONENT_ROW_BASE: u64 = 11_000;
+    /// 叶子组件等宽透明占位容器起始键（按组件列表索引递增）。
+    pub const COMPONENT_SPACER_BASE: u64 = 12_000;
+    /// 组件子树缩进列容器起始键（按组件列表索引递增）。
+    pub const COMPONENT_SUBTREE_BASE: u64 = 13_000;
 }
 
 /// 后台安装工作线程完成回执。
@@ -851,13 +870,15 @@ impl InstallerApp {
                         );
                     });
 
-                    // 树形根节点：展开/折叠箭头 + 三态复选框（必选默认全选，一键控制全部可选项）。
+                    // 树形根节点：展开/折叠箭头 + 三态复选框（全必选时禁用，否则一键控制全部可选项）。
                     let expanded = vm.is_components_tree_expanded();
-                    let all_selected = vm.are_all_components_selected();
-                    let root_state = if all_selected {
+                    let all_locked = vm.are_all_components_locked();
+                    let root_state = if vm.are_all_components_selected() {
                         CheckState::Checked
-                    } else {
+                    } else if vm.are_any_components_selected() {
                         CheckState::Indeterminate
+                    } else {
+                        CheckState::Unchecked
                     };
                     let root_label = format!(
                         "{} ({})",
@@ -880,7 +901,9 @@ impl InstallerApp {
                         controlled_checkbox(
                             root_row,
                             keys::TREE_CHECK_ALL,
-                            CheckboxDesc::new(Rect::ZERO, root_label).with_state(root_state),
+                            CheckboxDesc::new(Rect::ZERO, root_label)
+                                .with_state(root_state)
+                                .with_disabled(all_locked),
                         );
                     });
 
@@ -891,78 +914,95 @@ impl InstallerApp {
                             .padding(Edges::ltrb(28.0, 4.0, 0.0, 0.0));
                         tree_children_desc.min_width = Dim::px(0.0);
 
-                        let comps = &vm.manifest().components;
                         card.container(1415, tree_children_desc, |children| {
-                            for (idx, comp) in comps.iter().enumerate() {
-                                if comp.parent.is_some() {
-                                    continue;
-                                }
-                                let key = keys::COMPONENT_BASE + idx as u64;
-                                let selected = vm.is_component_selected(&comp.id);
-                                let locked = vm.is_component_locked(&comp.id);
-                                let badge = if locked {
-                                    s.component_required_badge
-                                } else {
-                                    s.component_optional_badge
-                                };
-                                let label = format!(
-                                    "{} ({badge}, {})",
-                                    comp.name,
-                                    format_bytes(comp.size_bytes)
-                                );
-                                controlled_checkbox(
-                                    children,
-                                    key,
-                                    CheckboxDesc::new(Rect::ZERO, label)
-                                        .with_checked(selected)
-                                        .with_disabled(locked),
-                                );
-
-                                let sub_indices: Vec<usize> = comps
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, c)| c.parent.as_deref() == Some(comp.id.as_str()))
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if !sub_indices.is_empty() {
-                                    let mut sub_desc = RawNodeDesc::container()
-                                        .column()
-                                        .gap(4.0)
-                                        .padding(Edges::ltrb(28.0, 2.0, 0.0, 2.0));
-                                    sub_desc.min_width = Dim::px(0.0);
-                                    children.container(1430 + idx as u64, sub_desc, |sub_list| {
-                                        for sub_idx in sub_indices {
-                                            let sub_comp = &comps[sub_idx];
-                                            let sub_key = keys::COMPONENT_BASE + sub_idx as u64;
-                                            let sub_selected =
-                                                vm.is_component_selected(&sub_comp.id);
-                                            let sub_locked = vm.is_component_locked(&sub_comp.id);
-                                            let sub_badge = if sub_locked {
-                                                s.component_required_badge
-                                            } else {
-                                                s.component_optional_badge
-                                            };
-                                            let sub_label = format!(
-                                                "{} ({sub_badge}, {})",
-                                                sub_comp.name,
-                                                format_bytes(sub_comp.size_bytes)
-                                            );
-                                            controlled_checkbox(
-                                                sub_list,
-                                                sub_key,
-                                                CheckboxDesc::new(Rect::ZERO, sub_label)
-                                                    .with_checked(sub_selected)
-                                                    .with_disabled(sub_locked),
-                                            );
-                                        }
-                                    });
-                                }
-                            }
+                            Self::render_component_tree_level(children, vm, s, None, 0);
                         });
                     }
                 });
             });
         });
+    }
+
+    /// 递归渲染指定父节点下的组件勾选框树层（支持任意深度并带 `depth < 16` 防环保护）。
+    fn render_component_tree_level(
+        container: &mut ViewBuilder<'_>,
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        parent_id: Option<&str>,
+        depth: usize,
+    ) {
+        if depth >= MAX_COMPONENT_TREE_DEPTH {
+            return;
+        }
+        let comps = &vm.manifest().components;
+        for (idx, comp) in comps.iter().enumerate() {
+            if comp.parent.as_deref() != parent_id {
+                continue;
+            }
+            let has_children = vm.has_child_components(&comp.id);
+            let node_expanded = vm.is_component_expanded(&comp.id);
+            let key = keys::COMPONENT_BASE + idx as u64;
+            let selected = vm.is_component_selected(&comp.id);
+            let locked = vm.is_component_locked(&comp.id);
+            let badge = if locked {
+                s.component_required_badge
+            } else {
+                s.component_optional_badge
+            };
+            let label = format!("{} ({badge}, {})", comp.name, format_bytes(comp.size_bytes));
+
+            container.row_center(keys::COMPONENT_ROW_BASE + idx as u64, 6.0, |row| {
+                if has_children {
+                    let expand_icon = if node_expanded {
+                        FluentIcon::ChevronDown
+                    } else {
+                        FluentIcon::ChevronRight
+                    };
+                    row.button(
+                        keys::COMPONENT_EXPAND_BASE + idx as u64,
+                        ButtonDesc::icon_btn("")
+                            .with_shell_icon(expand_icon)
+                            .with_variant(ButtonVariant::Subtle)
+                            .with_size(ButtonSize::Sm),
+                    );
+                } else {
+                    // 无子节点的叶子行保留与展开箭头按钮等宽的透明占位容器，保证同层复选框垂直严格对齐。
+                    let mut spacer = RawNodeDesc::container();
+                    spacer.width = Dim::px(TREE_EXPAND_BTN_WIDTH);
+                    spacer.height = Dim::px(TREE_EXPAND_BTN_HEIGHT);
+                    spacer.flex_shrink = 0.0;
+                    row.container(keys::COMPONENT_SPACER_BASE + idx as u64, spacer, |_| {});
+                }
+                controlled_checkbox(
+                    row,
+                    key,
+                    CheckboxDesc::new(Rect::ZERO, label)
+                        .with_checked(selected)
+                        .with_disabled(locked),
+                );
+            });
+
+            if has_children && node_expanded {
+                let mut sub_desc = RawNodeDesc::container()
+                    .column()
+                    .gap(4.0)
+                    .padding(Edges::ltrb(28.0, 2.0, 0.0, 2.0));
+                sub_desc.min_width = Dim::px(0.0);
+                container.container(
+                    keys::COMPONENT_SUBTREE_BASE + idx as u64,
+                    sub_desc,
+                    |sub_list| {
+                        Self::render_component_tree_level(
+                            sub_list,
+                            vm,
+                            s,
+                            Some(comp.id.as_str()),
+                            depth + 1,
+                        );
+                    },
+                );
+            }
+        }
     }
 
     /// 渲染卸载确认页（软件本体必选 + 缓存默认勾选 + 用户数据默认不勾选及分类体积统计）。
@@ -1694,8 +1734,10 @@ impl InstallerApp {
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             keys::TREE_CHECK_ALL => {
-                state.vm.toggle_all_components();
-                return EventOutcome::new(DirtyFlags::PAINT);
+                if !state.vm.are_all_components_locked() {
+                    state.vm.toggle_all_components();
+                    return EventOutcome::new(DirtyFlags::PAINT);
+                }
             }
             keys::SCOPE_USER => {
                 let new_dir = self.resolve_scope_dir(state.vm.manifest(), InstallScope::PerUser);
@@ -1739,6 +1781,19 @@ impl InstallerApp {
                     .map(|c| c.id.clone())
                     && state.vm.toggle_component(&comp_id)
                 {
+                    return EventOutcome::new(DirtyFlags::PAINT);
+                }
+            }
+            other if (keys::COMPONENT_EXPAND_BASE..keys::COMPONENT_ROW_BASE).contains(&other) => {
+                let idx = (other - keys::COMPONENT_EXPAND_BASE) as usize;
+                if let Some(comp_id) = state
+                    .vm
+                    .manifest()
+                    .components
+                    .get(idx)
+                    .map(|c| c.id.clone())
+                {
+                    state.vm.toggle_component_expanded(&comp_id);
                     return EventOutcome::new(DirtyFlags::PAINT);
                 }
             }
