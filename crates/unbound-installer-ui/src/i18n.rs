@@ -68,11 +68,8 @@ impl Language {
         }
     }
 
-    /// 根据当前环境变量自动探测系统首选语言，无法识别时回退为 [`Language::En`]。
-    ///
-    /// 按 POSIX 与常见跨平台约定依次检查 `LC_ALL`、`LC_MESSAGES`、`LANG`、`LANGUAGE`；
-    /// 若在 Windows 桌面端需要读取未写入环境变量的系统区域设置（`GetUserDefaultLocaleName`），
-    /// 可在宿主层引入轻量级 `sys-locale` crate 并将结果传入 [`Self::from_locale_tag`]。
+    /// 自动探测操作系统首选语言（Windows 优先读取 `GetUserDefaultLocaleName`，类 Unix 读取 POSIX 环境变量），
+    /// 无法识别或不在支持列表时回退为 [`Language::En`]。
     #[must_use]
     pub fn detect_system() -> Self {
         const ENV_KEYS: [&str; 4] = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"];
@@ -85,6 +82,12 @@ impl Language {
                     }
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Some(win_locale) = detect_windows_user_locale()
+            && let Some(lang) = Self::from_locale_tag(&win_locale)
+        {
+            return lang;
         }
         Self::En
     }
@@ -161,6 +164,25 @@ impl Language {
 }
 
 /// 安装向导全页面强类型静态文案表。
+/// 在 Windows 桌面端直接调用 `kernel32!GetUserDefaultLocaleName` 读取用户首选 BCP-47 区域标签（如 `zh-CN`）。
+#[cfg(windows)]
+fn detect_windows_user_locale() -> Option<String> {
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: `buf` 指向有效可写 UTF-16 缓冲区，长度以元素数传入且不超出 `LOCALE_NAME_MAX_LENGTH`。
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let slice = &buf[..(len as usize - 1)];
+    Some(String::from_utf16_lossy(slice))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiStrings {
     /// 窗口标题后缀（如 `"Setup"`）。
