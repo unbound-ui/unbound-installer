@@ -1,0 +1,1065 @@
+//! 无头安装向导状态机（`WizardViewModel`），与图形渲染完全解耦。
+//!
+//! 负责管理页面流转、许可协议确认、作用域与目录选择、组件依赖联动勾选、
+//! 维护模式（升级/修复/修改/卸载）分支、实时安装进度日志以及完成/失败回滚状态。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use unbound_installer_core::{
+    ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
+    InstallRequest, InstallScope, InstallStage, InstallerManifest, ScopePolicy,
+};
+
+/// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
+const MAX_RECENT_LOGS: usize = 200;
+
+/// 安装向导页面枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WizardPage {
+    /// 欢迎页：展示应用名称、版本、发布者、简介及既有安装检测提示。
+    Welcome,
+    /// 维护页：检测到同版本或旧版本时，选择 Upgrade / Repair / Modify / Uninstall。
+    Maintenance,
+    /// 许可协议页：清单包含 `license_text` 时展示协议并要求勾选同意。
+    License,
+    /// 安装选项页：配置安装范围、目录、快捷方式/PATH 与可选组件。
+    Options,
+    /// 安装执行页：实时展示阶段、进度条、最近日志并支持取消。
+    Installing,
+    /// 完成页：展示成功摘要、可选启动应用勾选项与 Finish 按钮。
+    Complete,
+    /// 错误页：展示错误明细、回滚状态并支持 Retry 或 Close。
+    Error,
+}
+
+impl WizardPage {
+    /// 返回页面对应的英文标题。
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Welcome => "Welcome",
+            Self::Maintenance => "Maintenance",
+            Self::License => "License Agreement",
+            Self::Options => "Installation Options",
+            Self::Installing => "Installing",
+            Self::Complete => "Complete",
+            Self::Error => "Installation Failed",
+        }
+    }
+}
+
+/// 与渲染解耦的安装向导视图模型与状态机。
+#[derive(Debug, Clone)]
+pub struct WizardViewModel {
+    /// 解析后的安装清单。
+    manifest: InstallerManifest,
+    /// 启动时探测到的目标环境已有安装状态。
+    existing_state: ExistingInstallState,
+    /// 当前所在向导页面。
+    page: WizardPage,
+    /// 当前选定的生命周期动作。
+    action: InstallAction,
+    /// 用户是否已勾选同意许可协议。
+    license_accepted: bool,
+    /// 当前选定的安装作用域。
+    scope: InstallScope,
+    /// 当前目标安装目录。
+    install_dir: PathBuf,
+    /// 已勾选的组件 ID 集合。
+    selected_components: HashSet<String>,
+    /// 是否创建清单声明的快捷方式。
+    create_shortcuts: bool,
+    /// 是否将清单声明的目录加入 PATH。
+    add_to_path: bool,
+    /// 安装完成后是否启动主应用。
+    launch_after_finish: bool,
+    /// 当前安装进度百分比（0..=100）。
+    progress_percent: u8,
+    /// 最近一次上报的安装阶段。
+    current_stage: Option<InstallStage>,
+    /// 当前阶段展示文案。
+    stage_label: String,
+    /// 最近收到的安装日志列表。
+    recent_logs: Vec<String>,
+    /// 是否已请求取消安装。
+    cancelling: bool,
+    /// 成功执行后的结果摘要。
+    outcome: Option<InstallOutcome>,
+    /// 失败时的错误文案。
+    error_message: Option<String>,
+    /// 失败时事务是否已执行回滚。
+    rolled_back: bool,
+}
+
+impl WizardViewModel {
+    /// 使用安装清单、既有安装状态与默认安装目录初始化向导状态机。
+    #[must_use]
+    pub fn new(
+        manifest: InstallerManifest,
+        existing_state: ExistingInstallState,
+        default_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let mut scope = manifest.install.default_scope;
+        let mut install_dir = default_dir.into();
+        let mut selected_components = HashSet::new();
+
+        // 根据既有安装状态推导默认生命周期动作，并尽量继承已有收据的组件与作用域。
+        let (action, receipt_opt) = match &existing_state {
+            ExistingInstallState::UpgradeAvailable { receipt, .. } => {
+                (InstallAction::Upgrade, Some(receipt.as_ref()))
+            }
+            ExistingInstallState::SameVersion { receipt, .. } => {
+                (InstallAction::Repair, Some(receipt.as_ref()))
+            }
+            ExistingInstallState::NotInstalled | ExistingInstallState::DowngradeDetected { .. } => {
+                (InstallAction::Install, None)
+            }
+        };
+
+        if let Some(receipt) = receipt_opt {
+            scope = receipt.scope;
+            if !receipt.install_dir.as_os_str().is_empty() {
+                install_dir = receipt.install_dir.clone();
+            }
+            let valid_ids: HashSet<&str> =
+                manifest.components.iter().map(|c| c.id.as_str()).collect();
+            for comp_id in &receipt.installed_components {
+                if valid_ids.contains(comp_id.as_str()) {
+                    selected_components.insert(comp_id.clone());
+                }
+            }
+        }
+
+        if selected_components.is_empty() {
+            for comp in &manifest.components {
+                if comp.required || comp.default_selected {
+                    selected_components.insert(comp.id.clone());
+                }
+            }
+        }
+
+        let mut vm = Self {
+            manifest,
+            existing_state,
+            page: WizardPage::Welcome,
+            action,
+            license_accepted: false,
+            scope,
+            install_dir,
+            selected_components,
+            create_shortcuts: true,
+            add_to_path: true,
+            launch_after_finish: true,
+            progress_percent: 0,
+            current_stage: None,
+            stage_label: "Preparing installation...".to_owned(),
+            recent_logs: Vec::new(),
+            cancelling: false,
+            outcome: None,
+            error_message: None,
+            rolled_back: false,
+        };
+        vm.enforce_component_invariants();
+        vm
+    }
+
+    /// 返回当前所在向导页面。
+    #[must_use]
+    pub const fn page(&self) -> WizardPage {
+        self.page
+    }
+
+    /// 返回安装清单只读引用。
+    #[must_use]
+    pub const fn manifest(&self) -> &InstallerManifest {
+        &self.manifest
+    }
+
+    /// 返回探测到的既有安装状态。
+    #[must_use]
+    pub const fn existing_state(&self) -> &ExistingInstallState {
+        &self.existing_state
+    }
+
+    /// 返回当前选定的安装动作。
+    #[must_use]
+    pub const fn action(&self) -> InstallAction {
+        self.action
+    }
+
+    /// 返回用户是否已接受许可协议。
+    #[must_use]
+    pub const fn license_accepted(&self) -> bool {
+        self.license_accepted
+    }
+
+    /// 返回当前安装作用域。
+    #[must_use]
+    pub const fn scope(&self) -> InstallScope {
+        self.scope
+    }
+
+    /// 返回当前安装目录。
+    #[must_use]
+    pub fn install_dir(&self) -> &Path {
+        &self.install_dir
+    }
+
+    /// 返回按清单顺序排列的已勾选组件 ID 列表。
+    #[must_use]
+    pub fn selected_components(&self) -> Vec<String> {
+        self.manifest
+            .components
+            .iter()
+            .filter(|c| self.selected_components.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// 查询指定组件当前是否处于勾选状态。
+    #[must_use]
+    pub fn is_component_selected(&self, id: &str) -> bool {
+        self.selected_components.contains(id)
+    }
+
+    /// 返回是否创建快捷方式。
+    #[must_use]
+    pub const fn create_shortcuts(&self) -> bool {
+        self.create_shortcuts
+    }
+
+    /// 返回是否更新 PATH 环境变量。
+    #[must_use]
+    pub const fn add_to_path(&self) -> bool {
+        self.add_to_path
+    }
+
+    /// 返回完成后是否启动主应用。
+    #[must_use]
+    pub const fn launch_after_finish(&self) -> bool {
+        self.launch_after_finish
+    }
+
+    /// 返回当前安装进度百分比（0..=100）。
+    #[must_use]
+    pub const fn progress_percent(&self) -> u8 {
+        self.progress_percent
+    }
+
+    /// 返回当前安装阶段枚举。
+    #[must_use]
+    pub const fn current_stage(&self) -> Option<InstallStage> {
+        self.current_stage
+    }
+
+    /// 返回当前安装阶段展示文案。
+    #[must_use]
+    pub fn stage_label(&self) -> &str {
+        &self.stage_label
+    }
+
+    /// 返回最近记录的安装日志切片。
+    #[must_use]
+    pub fn recent_logs(&self) -> &[String] {
+        &self.recent_logs
+    }
+
+    /// 返回当前是否正在取消安装。
+    #[must_use]
+    pub const fn is_cancelling(&self) -> bool {
+        self.cancelling
+    }
+
+    /// 返回安装成功后的结果摘要。
+    #[must_use]
+    pub const fn outcome(&self) -> Option<&InstallOutcome> {
+        self.outcome.as_ref()
+    }
+
+    /// 返回失败页的错误说明文案。
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// 返回失败时事务是否已回滚。
+    #[must_use]
+    pub const fn rolled_back(&self) -> bool {
+        self.rolled_back
+    }
+
+    /// 检查清单是否包含非空的内联许可协议文本。
+    #[must_use]
+    pub fn has_license(&self) -> bool {
+        self.manifest
+            .app
+            .license_text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    }
+
+    /// 判断当前是否应展示维护模式页（检测到同版本或可升级旧版本）。
+    #[must_use]
+    pub const fn requires_maintenance(&self) -> bool {
+        matches!(
+            self.existing_state,
+            ExistingInstallState::SameVersion { .. }
+                | ExistingInstallState::UpgradeAvailable { .. }
+        )
+    }
+
+    /// 返回维护页可选的动作列表。
+    #[must_use]
+    pub fn available_maintenance_actions(&self) -> Vec<InstallAction> {
+        match self.existing_state {
+            ExistingInstallState::UpgradeAvailable { .. } => vec![
+                InstallAction::Upgrade,
+                InstallAction::Repair,
+                InstallAction::Modify,
+                InstallAction::Uninstall,
+            ],
+            ExistingInstallState::SameVersion { .. } => vec![
+                InstallAction::Repair,
+                InstallAction::Modify,
+                InstallAction::Uninstall,
+            ],
+            ExistingInstallState::NotInstalled | ExistingInstallState::DowngradeDetected { .. } => {
+                vec![InstallAction::Install]
+            }
+        }
+    }
+
+    /// 判断是否允许用户在向导中切换安装作用域。
+    #[must_use]
+    pub const fn can_change_scope(&self) -> bool {
+        self.manifest.install.allow_scope_change
+            && matches!(self.manifest.install.scope, ScopePolicy::UserChoice)
+    }
+
+    /// 判断是否允许用户在向导中修改安装目录。
+    #[must_use]
+    pub const fn can_change_dir(&self) -> bool {
+        self.manifest.install.allow_dir_change
+    }
+
+    /// 计算当前选中组件与清单最小要求中较大的预估磁盘占用空间（字节）。
+    #[must_use]
+    pub fn estimated_size_bytes(&self) -> u64 {
+        let components_total: u64 = self
+            .manifest
+            .components
+            .iter()
+            .filter(|c| self.selected_components.contains(&c.id))
+            .map(|c| c.size_bytes)
+            .sum();
+        components_total.max(self.manifest.install.min_disk_space_bytes)
+    }
+
+    /// 判断当前页面是否允许点击“下一步 / 安装”。
+    #[must_use]
+    pub fn can_go_next(&self) -> bool {
+        match self.page {
+            WizardPage::Welcome => true,
+            WizardPage::Maintenance => self.available_maintenance_actions().contains(&self.action),
+            WizardPage::License => self.license_accepted,
+            WizardPage::Options => {
+                !self.install_dir.as_os_str().is_empty() && !self.selected_components.is_empty()
+            }
+            WizardPage::Installing | WizardPage::Complete | WizardPage::Error => false,
+        }
+    }
+
+    /// 判断当前页面是否允许点击“上一步”。
+    #[must_use]
+    pub const fn can_go_back(&self) -> bool {
+        matches!(
+            self.page,
+            WizardPage::Maintenance | WizardPage::License | WizardPage::Options
+        )
+    }
+
+    /// 执行向前页面跳转；成功跳转时返回 `true`。
+    pub fn go_next(&mut self) -> bool {
+        if !self.can_go_next() {
+            return false;
+        }
+        let next = match self.page {
+            WizardPage::Welcome => {
+                if self.requires_maintenance() {
+                    WizardPage::Maintenance
+                } else if self.has_license() {
+                    WizardPage::License
+                } else {
+                    WizardPage::Options
+                }
+            }
+            WizardPage::Maintenance => match self.action {
+                InstallAction::Uninstall | InstallAction::Repair => WizardPage::Installing,
+                InstallAction::Modify => WizardPage::Options,
+                InstallAction::Upgrade | InstallAction::Install => {
+                    if self.has_license() {
+                        WizardPage::License
+                    } else {
+                        WizardPage::Options
+                    }
+                }
+            },
+            WizardPage::License => WizardPage::Options,
+            WizardPage::Options => WizardPage::Installing,
+            WizardPage::Installing | WizardPage::Complete | WizardPage::Error => return false,
+        };
+
+        if next == WizardPage::Installing {
+            self.reset_execution_state();
+        }
+        self.page = next;
+        true
+    }
+
+    /// 执行向后页面跳转；成功返回时返回 `true`。
+    pub fn go_back(&mut self) -> bool {
+        if !self.can_go_back() {
+            return false;
+        }
+        self.page = match self.page {
+            WizardPage::Maintenance => WizardPage::Welcome,
+            WizardPage::License => {
+                if self.requires_maintenance() {
+                    WizardPage::Maintenance
+                } else {
+                    WizardPage::Welcome
+                }
+            }
+            WizardPage::Options => {
+                if self.requires_maintenance() && self.action == InstallAction::Modify {
+                    WizardPage::Maintenance
+                } else if self.has_license() {
+                    WizardPage::License
+                } else if self.requires_maintenance() {
+                    WizardPage::Maintenance
+                } else {
+                    WizardPage::Welcome
+                }
+            }
+            WizardPage::Welcome
+            | WizardPage::Installing
+            | WizardPage::Complete
+            | WizardPage::Error => return false,
+        };
+        true
+    }
+
+    /// 在维护页选择目标动作（Upgrade / Repair / Modify / Uninstall）。
+    pub fn select_maintenance_action(&mut self, action: InstallAction) {
+        if self.available_maintenance_actions().contains(&action) {
+            self.action = action;
+        }
+    }
+
+    /// 设置用户是否已接受许可协议。
+    pub fn set_license_accepted(&mut self, accepted: bool) {
+        self.license_accepted = accepted;
+    }
+
+    /// 切换安装作用域并更新对应的默认安装目录（受 `ScopePolicy` 与 `allow_scope_change` 约束）。
+    pub fn set_scope(&mut self, scope: InstallScope, new_default_dir: impl Into<PathBuf>) {
+        if !self.can_change_scope() {
+            return;
+        }
+        self.scope = scope;
+        self.install_dir = new_default_dir.into();
+    }
+
+    /// 设置目标安装目录（当允许修改目录或目录为空时生效）。
+    pub fn set_install_dir(&mut self, path: impl Into<PathBuf>) {
+        if self.can_change_dir() || self.install_dir.as_os_str().is_empty() {
+            self.install_dir = path.into();
+        }
+    }
+
+    /// 切换指定可选组件的勾选状态，并自动联动必选组件与依赖图。
+    ///
+    /// - 勾选组件时，自动勾选其全部传递依赖（`depends_on`）；
+    /// - 取消勾选组件时，若该组件为必选组件或被其他已选必选组件依赖则保持选中，
+    ///   否则自动取消勾选所有依赖它的非必选组件。
+    ///
+    /// 返回状态是否发生变更。
+    pub fn toggle_component(&mut self, id: &str) -> bool {
+        let Some(spec) = self.manifest.components.iter().find(|c| c.id == id) else {
+            return false;
+        };
+
+        if self.selected_components.contains(id) {
+            if spec.required {
+                return false;
+            }
+            // 计算依赖该组件的所有反向依赖闭包，若其中包含必选组件则禁止取消勾选。
+            let dependents = self.collect_reverse_dependents(id);
+            let blocked_by_required = dependents.iter().any(|dep_id| {
+                self.manifest
+                    .components
+                    .iter()
+                    .find(|c| c.id == *dep_id)
+                    .is_some_and(|c| c.required)
+            });
+            if blocked_by_required {
+                return false;
+            }
+            self.selected_components.remove(id);
+            for dep_id in dependents {
+                self.selected_components.remove(&dep_id);
+            }
+            self.enforce_component_invariants();
+            true
+        } else {
+            self.selected_components.insert(id.to_owned());
+            self.enforce_component_invariants();
+            true
+        }
+    }
+
+    /// 设置是否创建快捷方式。
+    pub fn set_create_shortcuts(&mut self, enabled: bool) {
+        self.create_shortcuts = enabled;
+    }
+
+    /// 设置是否写入 PATH 环境变量。
+    pub fn set_add_to_path(&mut self, enabled: bool) {
+        self.add_to_path = enabled;
+    }
+
+    /// 设置完成后是否启动主应用。
+    pub fn set_launch_after_finish(&mut self, enabled: bool) {
+        self.launch_after_finish = enabled;
+    }
+
+    /// 标记当前安装正在取消。
+    pub fn mark_cancelling(&mut self) {
+        if self.page == WizardPage::Installing {
+            self.cancelling = true;
+            self.stage_label = "Cancelling installation...".to_owned();
+            self.push_log("Cancellation requested by user".to_owned());
+        }
+    }
+
+    /// 根据当前向导配置构造可直接提交给 `InstallEngine::execute` 的 `InstallRequest`。
+    #[must_use]
+    pub fn build_install_request(&self) -> InstallRequest {
+        InstallRequest {
+            manifest: self.manifest.clone(),
+            action: self.action,
+            scope: self.scope,
+            install_dir: Some(self.install_dir.clone()),
+            selected_components: self.selected_components(),
+            create_shortcuts: self.create_shortcuts,
+            add_to_path: self.add_to_path,
+            allow_elevation: matches!(self.scope, InstallScope::PerMachine),
+            allow_downgrade: false,
+            dry_run: false,
+            force: false,
+            elevation_args: Vec::new(),
+        }
+    }
+
+    /// 消费一条来自安装引擎的进度事件并更新进度条与最近日志。
+    pub fn apply_progress(&mut self, event: InstallProgress) {
+        self.current_stage = Some(event.stage);
+        self.progress_percent = event.percent.min(100);
+        self.stage_label = event.message.clone();
+
+        let log_line = match event.detail {
+            Some(detail) if !detail.is_empty() => format!("{} - {}", event.message, detail),
+            _ => event.message,
+        };
+        self.push_log(log_line);
+    }
+
+    /// 标记安装成功并跳转到 `Complete` 页。
+    pub fn finish_success(&mut self, outcome: InstallOutcome) {
+        self.progress_percent = 100;
+        self.current_stage = Some(InstallStage::Completed);
+        self.cancelling = false;
+        self.error_message = None;
+        self.rolled_back = false;
+        self.stage_label = match outcome.action {
+            InstallAction::Uninstall => "Uninstallation completed".to_owned(),
+            InstallAction::Repair => "Repair completed".to_owned(),
+            InstallAction::Modify => "Modification completed".to_owned(),
+            InstallAction::Upgrade => "Upgrade completed".to_owned(),
+            InstallAction::Install => "Installation completed".to_owned(),
+        };
+        if outcome.action == InstallAction::Uninstall {
+            self.launch_after_finish = false;
+        }
+        self.outcome = Some(outcome);
+        self.page = WizardPage::Complete;
+    }
+
+    /// 标记安装失败或取消并跳转到 `Error` 页。
+    pub fn finish_error(&mut self, message: impl Into<String>, rolled_back: bool) {
+        let msg = message.into();
+        self.cancelling = false;
+        self.rolled_back = rolled_back;
+        self.error_message = Some(msg.clone());
+        self.push_log(format!("Error: {msg}"));
+        self.page = WizardPage::Error;
+    }
+
+    /// 从错误页点击 Retry 返回配置页以便重新尝试。
+    pub fn restart_from_error(&mut self) -> bool {
+        if self.page != WizardPage::Error {
+            return false;
+        }
+        self.error_message = None;
+        self.rolled_back = false;
+        self.cancelling = false;
+        self.page = if self.requires_maintenance()
+            && matches!(
+                self.action,
+                InstallAction::Repair | InstallAction::Uninstall
+            ) {
+            WizardPage::Maintenance
+        } else {
+            WizardPage::Options
+        };
+        true
+    }
+
+    /// 返回当前步骤在可见流程中的 1-based 序号。
+    #[must_use]
+    pub fn step_index(&self) -> usize {
+        let steps = self.planned_steps();
+        let target = if self.page == WizardPage::Error {
+            WizardPage::Complete
+        } else {
+            self.page
+        };
+        steps
+            .iter()
+            .position(|step| *step == target)
+            .map_or(1, |idx| idx + 1)
+    }
+
+    /// 返回当前向导流程的总步骤数。
+    #[must_use]
+    pub fn total_steps(&self) -> usize {
+        self.planned_steps().len()
+    }
+
+    /// 推导当前向导退出时对应的默认退出码。
+    #[must_use]
+    pub const fn suggested_exit_code(&self) -> ExitCode {
+        match self.page {
+            WizardPage::Complete => ExitCode::Success,
+            WizardPage::Error => ExitCode::GeneralError,
+            _ => ExitCode::Cancelled,
+        }
+    }
+
+    /// 计算当前动作与清单配置对应的有序步骤列表。
+    fn planned_steps(&self) -> Vec<WizardPage> {
+        let mut steps = vec![WizardPage::Welcome];
+        if self.requires_maintenance() {
+            steps.push(WizardPage::Maintenance);
+            match self.action {
+                InstallAction::Uninstall | InstallAction::Repair => {}
+                InstallAction::Modify => {
+                    steps.push(WizardPage::Options);
+                }
+                InstallAction::Upgrade | InstallAction::Install => {
+                    if self.has_license() {
+                        steps.push(WizardPage::License);
+                    }
+                    steps.push(WizardPage::Options);
+                }
+            }
+        } else {
+            if self.has_license() {
+                steps.push(WizardPage::License);
+            }
+            steps.push(WizardPage::Options);
+        }
+        steps.push(WizardPage::Installing);
+        steps.push(WizardPage::Complete);
+        steps
+    }
+
+    /// 重置执行页的进度、阶段与日志缓冲。
+    fn reset_execution_state(&mut self) {
+        self.progress_percent = 0;
+        self.current_stage = None;
+        self.cancelling = false;
+        self.outcome = None;
+        self.error_message = None;
+        self.rolled_back = false;
+        self.recent_logs.clear();
+        self.stage_label = match self.action {
+            InstallAction::Uninstall => "Preparing uninstallation...".to_owned(),
+            InstallAction::Repair => "Preparing repair...".to_owned(),
+            InstallAction::Modify => "Preparing modification...".to_owned(),
+            InstallAction::Upgrade => "Preparing upgrade...".to_owned(),
+            InstallAction::Install => "Preparing installation...".to_owned(),
+        };
+    }
+
+    /// 追加一条日志并在超出上限时淘汰最旧记录。
+    fn push_log(&mut self, line: String) {
+        if self.recent_logs.len() >= MAX_RECENT_LOGS {
+            self.recent_logs.remove(0);
+        }
+        self.recent_logs.push(line);
+    }
+
+    /// 补齐全部必选组件以及已选组件的传递依赖。
+    fn enforce_component_invariants(&mut self) {
+        let comp_map: HashMap<&str, &ComponentSpec> = self
+            .manifest
+            .components
+            .iter()
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+
+        for comp in &self.manifest.components {
+            if comp.required {
+                self.selected_components.insert(comp.id.clone());
+            }
+        }
+
+        let mut queue: Vec<String> = self.selected_components.iter().cloned().collect();
+        let mut idx = 0;
+        while idx < queue.len() {
+            let current = queue[idx].clone();
+            idx += 1;
+            if let Some(spec) = comp_map.get(current.as_str()) {
+                for dep in &spec.depends_on {
+                    if comp_map.contains_key(dep.as_str())
+                        && self.selected_components.insert(dep.clone())
+                    {
+                        queue.push(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 收集所有直接或间接依赖指定组件 ID 的组件集合。
+    fn collect_reverse_dependents(&self, target_id: &str) -> HashSet<String> {
+        let mut dependents = HashSet::new();
+        let mut queue = vec![target_id.to_owned()];
+        let mut idx = 0;
+        while idx < queue.len() {
+            let current = queue[idx].clone();
+            idx += 1;
+            for comp in &self.manifest.components {
+                if comp.depends_on.iter().any(|dep| dep == &current)
+                    && dependents.insert(comp.id.clone())
+                {
+                    queue.push(comp.id.clone());
+                }
+            }
+        }
+        dependents
+    }
+}
+
+/// 将字节数格式化为人类可读的英文容量字符串（如 `24.5 MB`）。
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use semver::Version;
+    use unbound_installer_core::{
+        AppMetadata, ComponentSpec, InstallConfig, InstallReceipt, ThemeSpec,
+    };
+
+    use super::*;
+
+    /// 构造测试用清单，可选附带内联许可协议与多层组件依赖。
+    fn sample_manifest(with_license: bool) -> InstallerManifest {
+        InstallerManifest {
+            schema_version: 1,
+            app: AppMetadata {
+                id: "dev.unbound.demo".to_owned(),
+                name: "Unbound Demo".to_owned(),
+                version: "2.0.0".to_owned(),
+                publisher: "Unbound Studio".to_owned(),
+                description: Some("Modern desktop utility".to_owned()),
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: with_license
+                    .then(|| "MIT License\nPermission is hereby granted.".to_owned()),
+                executable: "demo.exe".to_owned(),
+                icon: None,
+            },
+            install: InstallConfig {
+                scope: ScopePolicy::UserChoice,
+                default_scope: InstallScope::PerUser,
+                min_disk_space_bytes: 10 * 1024 * 1024,
+                ..InstallConfig::default()
+            },
+            components: vec![
+                ComponentSpec {
+                    id: "core".to_owned(),
+                    name: "Core Runtime".to_owned(),
+                    description: Some("Essential application binaries".to_owned()),
+                    required: true,
+                    default_selected: true,
+                    size_bytes: 20 * 1024 * 1024,
+                    depends_on: Vec::new(),
+                    payload_prefix: "core".to_owned(),
+                },
+                ComponentSpec {
+                    id: "cli".to_owned(),
+                    name: "CLI Tools".to_owned(),
+                    description: Some("Command-line interface".to_owned()),
+                    required: false,
+                    default_selected: false,
+                    size_bytes: 5 * 1024 * 1024,
+                    depends_on: vec!["core".to_owned()],
+                    payload_prefix: "cli".to_owned(),
+                },
+                ComponentSpec {
+                    id: "shell-ext".to_owned(),
+                    name: "Shell Extension".to_owned(),
+                    description: Some("Explorer context menu integration".to_owned()),
+                    required: false,
+                    default_selected: false,
+                    size_bytes: 2 * 1024 * 1024,
+                    depends_on: vec!["cli".to_owned()],
+                    payload_prefix: "shell".to_owned(),
+                },
+            ],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        }
+    }
+
+    /// 构造既有安装收据样本。
+    fn sample_receipt(version: &str) -> InstallReceipt {
+        InstallReceipt {
+            schema_version: 1,
+            app_id: "dev.unbound.demo".to_owned(),
+            app_name: "Unbound Demo".to_owned(),
+            version: version.to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: PathBuf::from("/opt/unbound-demo"),
+            installed_components: vec!["core".to_owned(), "cli".to_owned()],
+            installed_files: vec![PathBuf::from("/opt/unbound-demo/demo.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(PathBuf::from("/opt/unbound-demo/uninstall.exe")),
+        }
+    }
+
+    #[test]
+    fn fresh_install_flow_with_license() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(true),
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert_eq!(vm.page(), WizardPage::Welcome);
+        assert_eq!(vm.step_index(), 1);
+        assert_eq!(vm.total_steps(), 5);
+        assert!(!vm.can_go_back());
+        assert!(vm.can_go_next());
+
+        // Welcome -> License。
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::License);
+        assert_eq!(vm.step_index(), 2);
+        assert!(!vm.can_go_next());
+
+        // 勾选许可协议后允许继续 -> Options。
+        vm.set_license_accepted(true);
+        assert!(vm.can_go_next());
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::Options);
+        assert_eq!(vm.step_index(), 3);
+
+        // 配置作用域、目录与附加选项。
+        vm.set_scope(InstallScope::PerMachine, "/program-files/demo");
+        assert_eq!(vm.scope(), InstallScope::PerMachine);
+        assert_eq!(vm.install_dir(), Path::new("/program-files/demo"));
+        vm.set_create_shortcuts(false);
+        vm.set_add_to_path(false);
+
+        let req = vm.build_install_request();
+        assert_eq!(req.action, InstallAction::Install);
+        assert_eq!(req.scope, InstallScope::PerMachine);
+        assert_eq!(req.install_dir, Some(PathBuf::from("/program-files/demo")));
+        assert!(!req.create_shortcuts);
+        assert!(!req.add_to_path);
+        assert!(req.allow_elevation);
+
+        // Options -> Installing。
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::Installing);
+        assert_eq!(vm.step_index(), 4);
+        assert!(!vm.can_go_back());
+        assert!(!vm.can_go_next());
+    }
+
+    #[test]
+    fn skips_license_page_when_manifest_has_no_license() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(!vm.has_license());
+        assert_eq!(vm.total_steps(), 4);
+
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::Options);
+        assert_eq!(vm.step_index(), 2);
+
+        // 返回时应直接回到 Welcome。
+        assert!(vm.go_back());
+        assert_eq!(vm.page(), WizardPage::Welcome);
+    }
+
+    #[test]
+    fn component_dependency_toggle_sync() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(vm.is_component_selected("core"));
+        assert!(!vm.is_component_selected("cli"));
+        assert!(!vm.is_component_selected("shell-ext"));
+
+        // 必选组件不可取消。
+        assert!(!vm.toggle_component("core"));
+        assert!(vm.is_component_selected("core"));
+
+        // 勾选 shell-ext 自动联动勾选其依赖 cli。
+        assert!(vm.toggle_component("shell-ext"));
+        assert!(vm.is_component_selected("shell-ext"));
+        assert!(vm.is_component_selected("cli"));
+        assert_eq!(vm.estimated_size_bytes(), (20 + 5 + 2) * 1024 * 1024);
+
+        // 取消勾选 cli 自动联动取消依赖它的 shell-ext。
+        assert!(vm.toggle_component("cli"));
+        assert!(!vm.is_component_selected("cli"));
+        assert!(!vm.is_component_selected("shell-ext"));
+        assert!(vm.is_component_selected("core"));
+    }
+
+    #[test]
+    fn maintenance_branches_for_upgrade_repair_modify_and_uninstall() {
+        let state = ExistingInstallState::UpgradeAvailable {
+            current: Version::new(1, 0, 0),
+            target: Version::new(2, 0, 0),
+            receipt: Box::new(sample_receipt("1.0.0")),
+        };
+
+        // 1. Upgrade（有许可协议时走 License -> Options -> Installing）。
+        let mut vm = WizardViewModel::new(sample_manifest(true), state.clone(), "/fallback");
+        assert!(vm.requires_maintenance());
+        assert_eq!(vm.action(), InstallAction::Upgrade);
+        assert_eq!(vm.install_dir(), Path::new("/opt/unbound-demo"));
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::Maintenance);
+        assert!(vm.go_next());
+        assert_eq!(vm.page(), WizardPage::License);
+
+        // 2. Repair 直接进入 Installing。
+        let mut vm_repair = WizardViewModel::new(sample_manifest(true), state.clone(), "/fallback");
+        assert!(vm_repair.go_next());
+        vm_repair.select_maintenance_action(InstallAction::Repair);
+        assert!(vm_repair.go_next());
+        assert_eq!(vm_repair.page(), WizardPage::Installing);
+
+        // 3. Modify 跳过 License 直接进入 Options，返回时回到 Maintenance。
+        let mut vm_modify = WizardViewModel::new(sample_manifest(true), state.clone(), "/fallback");
+        assert!(vm_modify.go_next());
+        vm_modify.select_maintenance_action(InstallAction::Modify);
+        assert!(vm_modify.go_next());
+        assert_eq!(vm_modify.page(), WizardPage::Options);
+        assert!(vm_modify.go_back());
+        assert_eq!(vm_modify.page(), WizardPage::Maintenance);
+
+        // 4. Uninstall 直接进入 Installing，完成后不默认勾选启动应用。
+        let mut vm_uninst = WizardViewModel::new(sample_manifest(true), state, "/fallback");
+        assert!(vm_uninst.go_next());
+        vm_uninst.select_maintenance_action(InstallAction::Uninstall);
+        assert!(vm_uninst.go_next());
+        assert_eq!(vm_uninst.page(), WizardPage::Installing);
+        vm_uninst.finish_success(InstallOutcome {
+            action: InstallAction::Uninstall,
+            install_dir: PathBuf::from("/opt/unbound-demo"),
+            scope: InstallScope::PerUser,
+            dry_run: false,
+            installed_components: Vec::new(),
+            installed_files: Vec::new(),
+            removed_files: vec![PathBuf::from("/opt/unbound-demo/demo.exe")],
+            receipt: None,
+            warnings: Vec::new(),
+        });
+        assert_eq!(vm_uninst.page(), WizardPage::Complete);
+        assert!(!vm_uninst.launch_after_finish());
+    }
+
+    #[test]
+    fn progress_updates_and_error_rollback_retry_flow() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "/apps/demo",
+        );
+        assert!(vm.go_next()); // Options
+        assert!(vm.go_next()); // Installing
+
+        vm.apply_progress(InstallProgress::new(
+            InstallStage::Extracting,
+            45,
+            "Extracting component core",
+            Some("/apps/demo/demo.exe".to_owned()),
+        ));
+        assert_eq!(vm.progress_percent(), 45);
+        assert_eq!(vm.current_stage(), Some(InstallStage::Extracting));
+        assert_eq!(vm.recent_logs().len(), 1);
+        assert!(vm.recent_logs()[0].contains("demo.exe"));
+
+        vm.mark_cancelling();
+        assert!(vm.is_cancelling());
+
+        vm.finish_error("Installation cancelled by user", true);
+        assert_eq!(vm.page(), WizardPage::Error);
+        assert!(vm.rolled_back());
+        assert_eq!(vm.error_message(), Some("Installation cancelled by user"));
+        assert_eq!(vm.step_index(), vm.total_steps());
+
+        // 点击 Retry 返回 Options 页。
+        assert!(vm.restart_from_error());
+        assert_eq!(vm.page(), WizardPage::Options);
+        assert!(vm.error_message().is_none());
+    }
+}
