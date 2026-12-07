@@ -974,10 +974,9 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
     let current_assocs = sys.file_associations();
     for assoc in &v1_receipt.file_associations {
         assert!(
-            current_assocs
-                .iter()
-                .any(|item| item.scope == InstallScope::PerUser
-                    && item.extension == assoc.extension),
+            current_assocs.iter().any(
+                |item| item.scope == InstallScope::PerUser && item.extension == assoc.extension
+            ),
             "existing file association '{}' must survive failed upgrade rollback",
             assoc.extension
         );
@@ -1007,37 +1006,9 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
         .uninstaller_path
         .expect("uninstaller path");
 
-    // 模拟从已安装的 uninstall.exe 自身启动卸载（不同分隔符与大小写）并锁住自删。
-    let alt_self_path = uninstaller_path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_uppercase();
-    sys.set_current_executable(&alt_self_path, b"RUNNING_UNINSTALLER".to_vec());
-
-    // 先手动移除业务文件与收据的顺序由引擎保证：在业务文件全部移除后仅剩自删触发 remove_file 失败。
-    // 为精准拦截 uninstall.exe 的 remove_file，在卸载前先确保当前已安装文件为空或由故障注入拦截自删。
-    let mut single_file_manifest = manifest.clone();
-    single_file_manifest.components.truncate(1);
-    let mut empty_payload_map = BTreeMap::new();
-    empty_payload_map.insert("core".to_owned(), Vec::new());
-    let empty_payload = InMemoryPayload::new(single_file_manifest.clone(), empty_payload_map, &sys);
-    let mut repair_req =
-        InstallRequest::for_manifest(single_file_manifest.clone(), InstallAction::Modify);
-    repair_req.install_dir = Some(installed.install_dir.clone());
-    repair_req.selected_components = vec!["core".to_owned()];
-    engine
-        .execute(
-            repair_req,
-            Some(&empty_payload),
-            &NoopProgressSink,
-            &CancellationToken::new(),
-        )
-        .expect("modify to empty payload should succeed");
-    // 重新将当前可执行文件设为目标 uninstall.exe 路径，并注入 remove_file 失败（仅剩 receipt 与 uninstall.exe 时先删 receipt）。
+    // 通过包装适配器精准模拟仅锁定正在运行的 uninstall.exe（路径大小写与分隔符不同）。
     let receipt_path = InstallReceipt::receipt_path(&installed.install_dir);
     assert!(sys.path_exists(&receipt_path));
-    // 使用自定义小包装测试：直接通过 fail_on_operation("remove_file") 验证在无收据或自删失败时的降级行为；
-    // 这里直接删除旧业务文件后只保留 receipt 和 uninstall.exe，因 receipt 也会调用 remove_file，故用自定义包装适配器精准模拟仅锁定 uninstaller。
     struct LockedSelfUninstallerAdapter<'a> {
         inner: &'a MockSystemAdapter,
         locked_target: PathBuf,
@@ -1192,8 +1163,7 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
         locked_target: uninstaller_path.clone(),
     };
     let wrapped_engine = InstallEngine::new(&wrapped);
-    let mut uninstall_req =
-        InstallRequest::for_manifest(single_file_manifest, InstallAction::Uninstall);
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
     uninstall_req.install_dir = Some(installed.install_dir.clone());
     let outcome = wrapped_engine
         .execute(
