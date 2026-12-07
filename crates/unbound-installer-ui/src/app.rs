@@ -1107,32 +1107,32 @@ impl InstallerApp {
                 );
             } else {
                 match vm.page() {
-                WizardPage::Welcome
-                | WizardPage::Maintenance
-                | WizardPage::License
-                | WizardPage::Options
-                | WizardPage::UninstallConfirm => {
-                    row.button(
-                        keys::BTN_CANCEL,
-                        ButtonDesc::new(Rect::ZERO, s.btn_cancel)
-                            .with_variant(ButtonVariant::Subtle),
-                    );
-                }
-                WizardPage::Installing => {
-                    let cancel_label = if vm.is_cancelling() {
-                        s.btn_cancelling
-                    } else {
-                        s.btn_cancel
-                    };
-                    row.button(
-                        keys::BTN_CANCEL,
-                        ButtonDesc::new(Rect::ZERO, cancel_label)
-                            .with_variant(ButtonVariant::Secondary),
-                    );
-                }
-                WizardPage::Complete => {
-                    row.text_muted(1801, s.complete_footer_hint, 12.0);
-                }
+                    WizardPage::Welcome
+                    | WizardPage::Maintenance
+                    | WizardPage::License
+                    | WizardPage::Options
+                    | WizardPage::UninstallConfirm => {
+                        row.button(
+                            keys::BTN_CANCEL,
+                            ButtonDesc::new(Rect::ZERO, s.btn_cancel)
+                                .with_variant(ButtonVariant::Subtle),
+                        );
+                    }
+                    WizardPage::Installing => {
+                        let cancel_label = if vm.is_cancelling() {
+                            s.btn_cancelling
+                        } else {
+                            s.btn_cancel
+                        };
+                        row.button(
+                            keys::BTN_CANCEL,
+                            ButtonDesc::new(Rect::ZERO, cancel_label)
+                                .with_variant(ButtonVariant::Secondary),
+                        );
+                    }
+                    WizardPage::Complete => {
+                        row.text_muted(1801, s.complete_footer_hint, 12.0);
+                    }
                     WizardPage::Error => {
                         row.button(
                             keys::BTN_CANCEL,
@@ -1165,52 +1165,53 @@ impl InstallerApp {
                     );
                 } else {
                     match vm.page() {
-                    WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
-                        let label = if vm.page() == WizardPage::Maintenance
-                            && vm.action() == InstallAction::Repair
-                        {
-                            s.btn_repair
-                        } else {
-                            s.btn_next
-                        };
-                        right.button(
-                            keys::BTN_NEXT,
-                            ButtonDesc::new(Rect::ZERO, label).with_variant(ButtonVariant::Primary),
-                        );
-                    }
-                    WizardPage::Options => {
-                        let label = match vm.action() {
-                            InstallAction::Upgrade => s.btn_upgrade,
-                            InstallAction::Modify => s.btn_apply,
-                            _ => s.btn_install,
-                        };
-                        let variant = if vm.can_go_next() {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        };
-                        right.button(
-                            keys::BTN_NEXT,
-                            ButtonDesc::new(Rect::ZERO, label).with_variant(variant),
-                        );
-                    }
-                    WizardPage::UninstallConfirm => {
-                        right.button(
-                            keys::BTN_NEXT,
-                            ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
-                                .with_variant(ButtonVariant::Primary),
-                        );
-                    }
-                    WizardPage::Installing => {
-                        right.text_muted(1803, s.installing_please_wait, 12.0);
-                    }
-                    WizardPage::Complete => {
-                        right.button(
-                            keys::BTN_FINISH,
-                            ButtonDesc::new(Rect::ZERO, s.btn_finish)
-                                .with_variant(ButtonVariant::Primary),
-                        );
-                    }
+                        WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
+                            let label = if vm.page() == WizardPage::Maintenance
+                                && vm.action() == InstallAction::Repair
+                            {
+                                s.btn_repair
+                            } else {
+                                s.btn_next
+                            };
+                            right.button(
+                                keys::BTN_NEXT,
+                                ButtonDesc::new(Rect::ZERO, label)
+                                    .with_variant(ButtonVariant::Primary),
+                            );
+                        }
+                        WizardPage::Options => {
+                            let label = match vm.action() {
+                                InstallAction::Upgrade => s.btn_upgrade,
+                                InstallAction::Modify => s.btn_apply,
+                                _ => s.btn_install,
+                            };
+                            let variant = if vm.can_go_next() {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            };
+                            right.button(
+                                keys::BTN_NEXT,
+                                ButtonDesc::new(Rect::ZERO, label).with_variant(variant),
+                            );
+                        }
+                        WizardPage::UninstallConfirm => {
+                            right.button(
+                                keys::BTN_NEXT,
+                                ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
+                                    .with_variant(ButtonVariant::Primary),
+                            );
+                        }
+                        WizardPage::Installing => {
+                            right.text_muted(1803, s.installing_please_wait, 12.0);
+                        }
+                        WizardPage::Complete => {
+                            right.button(
+                                keys::BTN_FINISH,
+                                ButtonDesc::new(Rect::ZERO, s.btn_finish)
+                                    .with_variant(ButtonVariant::Primary),
+                            );
+                        }
                         WizardPage::Error => {
                             right.button(
                                 keys::BTN_RETRY,
@@ -1284,7 +1285,7 @@ impl Application for InstallerApp {
                 node: keys::MENU_LANGUAGE,
             } => {
                 if state.lang_menu.is_open() {
-                    state.lang_menu.close(ContextClose::OutsideClick);
+                    state.lang_menu.close(ContextClose::ClickOutside);
                     EventOutcome::new(DirtyFlags::PAINT)
                 } else {
                     EventOutcome::new(DirtyFlags::NONE)
@@ -1438,9 +1439,7 @@ impl Application for InstallerApp {
                         return;
                     }
                     match vm.page() {
-                        WizardPage::Welcome => {
-                            Self::view_welcome(state, icon_asset, lang, s, body)
-                        }
+                        WizardPage::Welcome => Self::view_welcome(state, icon_asset, lang, s, body),
                         WizardPage::Maintenance => Self::view_maintenance(vm, s, body),
                         WizardPage::License => Self::view_license(vm, s, body),
                         WizardPage::Options => Self::view_options(vm, s, body),
@@ -1723,11 +1722,12 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
 
     let fallback_app = app.clone();
     let mut primary_app = Some(app);
-    run_multi_window_with_config(mw_config, move |_id, _cfg| {
-        primary_app
-            .take()
-            .unwrap_or_else(|| fallback_app.clone())
-    })
+    run_multi_window_with_config(
+        mw_config,
+        move |_id: unbound_app::WindowId, _cfg: &WindowConfig| {
+            primary_app.take().unwrap_or_else(|| fallback_app.clone())
+        },
+    )
     .map_err(|err| InstallerError::System {
         operation: "run_multi_window_with_config".to_owned(),
         detail: err.to_string(),
@@ -2293,7 +2293,10 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
         assert!(override_welcome_called.load(Ordering::SeqCst));
-        assert_eq!(harness.runtime().state().view_model().page(), WizardPage::Welcome);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Welcome
+        );
 
         // 从 Welcome 点击 Next 进入自定义页 "activation"。
         click_widget(&mut harness, keys::BTN_NEXT);
@@ -2316,8 +2319,14 @@ mod tests {
         allow_next.store(true, Ordering::SeqCst);
         click_widget(&mut harness, keys::BTN_NEXT);
         let _ = harness.step_frame(1.0 / 60.0);
-        assert_eq!(harness.runtime().state().view_model().active_custom_page(), None);
-        assert_eq!(harness.runtime().state().view_model().page(), WizardPage::Options);
+        assert_eq!(
+            harness.runtime().state().view_model().active_custom_page(),
+            None
+        );
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Options
+        );
 
         // 点击 Back 退回自定义页 "activation"。
         click_widget(&mut harness, keys::BTN_BACK);

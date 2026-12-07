@@ -719,9 +719,7 @@ impl SystemAdapter for MockSystemAdapter {
             return Ok(Some(entry.install_location.clone()));
         }
         drop(state);
-        let subkey = format!(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}"
-        );
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
         match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
             Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
                 let trimmed = val.trim();

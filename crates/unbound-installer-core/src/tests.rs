@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::cli::{ExitCode, RuntimeCliArgs};
 use crate::engine::{ExistingInstallState, InstallAction, InstallEngine, InstallRequest};
@@ -14,6 +14,7 @@ use crate::manifest::{
     ThemeSpec,
 };
 use crate::receipt::InstallReceipt;
+use crate::step::{CustomStep, CustomStepPhase, StepContext};
 use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
     FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource,
@@ -292,9 +293,7 @@ impl SystemAdapter for StubSystem {
         if from_arp.is_some() {
             return Ok(from_arp);
         }
-        let subkey = format!(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}"
-        );
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
         match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
             Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
                 let trimmed = val.trim();

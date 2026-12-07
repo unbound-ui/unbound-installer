@@ -24,11 +24,7 @@ pub struct CustomPageSpec {
 impl CustomPageSpec {
     /// 构造一个新的自定义向导页声明。
     #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        title: impl Into<String>,
-        insert_after: WizardPage,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, insert_after: WizardPage) -> Self {
         Self {
             id: id.into(),
             title: title.into(),

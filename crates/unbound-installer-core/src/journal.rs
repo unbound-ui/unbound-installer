@@ -247,9 +247,8 @@ impl TransactionJournal {
                         && let Some(step) = custom_steps.iter().find(|s| s.id() == step_id)
                         && let Err(err) = step.rollback(ctx)
                     {
-                        diagnostics.push(format!(
-                            "failed to rollback custom step '{step_id}': {err}"
-                        ));
+                        diagnostics
+                            .push(format!("failed to rollback custom step '{step_id}': {err}"));
                     }
                 }
             }

@@ -223,9 +223,7 @@ pub trait SystemAdapter: Send + Sync {
         app_id: &str,
         scope: InstallScope,
     ) -> Result<Option<PathBuf>> {
-        let subkey = format!(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}"
-        );
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
         match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
             Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
                 let trimmed = val.trim();

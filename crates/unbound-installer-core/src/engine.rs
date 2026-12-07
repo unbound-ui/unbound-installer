@@ -270,7 +270,9 @@ impl<'a> InstallEngine<'a> {
         scope: InstallScope,
     ) -> Option<PathBuf> {
         if let Ok(Some(arp_dir)) = self.sys.find_installed_location(&manifest.app.id, scope)
-            && self.sys.path_exists(&InstallReceipt::receipt_path(&arp_dir))
+            && self
+                .sys
+                .path_exists(&InstallReceipt::receipt_path(&arp_dir))
         {
             return Some(arp_dir);
         }

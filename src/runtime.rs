@@ -585,7 +585,9 @@ fn prepare_gui_launch_config_with_options(
 
         let engine =
             InstallEngine::new(sys_worker.as_ref()).with_custom_steps(steps_worker.clone());
-        let payload_ref = payload_worker.as_deref().map(|src| src as &dyn PayloadSource);
+        let payload_ref = payload_worker
+            .as_deref()
+            .map(|src| src as &dyn PayloadSource);
         let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
             Ok(outcome) => {
                 if let Some(logger) = &file_logger {
