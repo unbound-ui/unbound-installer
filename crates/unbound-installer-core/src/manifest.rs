@@ -1,0 +1,667 @@
+//! 声明式安装清单（InstallerManifest）的数据模型、序列化与语义校验。
+
+use std::collections::{HashMap, HashSet};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{InstallerError, Result};
+
+/// 当前支持的清单模式版本号。
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// 声明式安装包清单，作为打包器、安装引擎与向导界面的唯一真源。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallerManifest {
+    /// 清单模式版本，当前固定为 1。
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// 应用基础元数据。
+    pub app: AppMetadata,
+    /// 安装策略与默认目录配置。
+    #[serde(default)]
+    pub install: InstallConfig,
+    /// 可安装组件列表，至少包含一个组件。
+    #[serde(default)]
+    pub components: Vec<ComponentSpec>,
+    /// 安装后创建的快捷方式列表。
+    #[serde(default)]
+    pub shortcuts: Vec<ShortcutSpec>,
+    /// 需要加入 PATH 环境变量的相对目录列表。
+    #[serde(default)]
+    pub path_entries: Vec<PathEntrySpec>,
+    /// 需要注册的文件扩展名关联列表。
+    #[serde(default)]
+    pub file_associations: Vec<FileAssociationSpec>,
+    /// 需要写入的自定义注册表项列表。
+    #[serde(default)]
+    pub registry_entries: Vec<RegistryEntrySpec>,
+    /// 安装与卸载各阶段的生命周期钩子命令。
+    #[serde(default)]
+    pub hooks: HooksSpec,
+    /// 图形安装向导的视觉主题配置。
+    #[serde(default)]
+    pub theme: ThemeSpec,
+}
+
+/// 应用基础元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMetadata {
+    /// 应用唯一标识符（反向域名或合法 slug）。
+    pub id: String,
+    /// 应用展示名称。
+    pub name: String,
+    /// 应用版本号（必须符合 SemVer 规范）。
+    pub version: String,
+    /// 发布者名称。
+    pub publisher: String,
+    /// 应用简短描述。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 官方主页 URL。
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// 技术支持 URL。
+    #[serde(default)]
+    pub support_url: Option<String>,
+    /// 许可协议文件在载荷中的相对路径。
+    #[serde(default)]
+    pub license_file: Option<String>,
+    /// 内联许可协议纯文本。
+    #[serde(default)]
+    pub license_text: Option<String>,
+    /// 主可执行文件相对于安装目录的路径。
+    pub executable: String,
+    /// 应用图标相对于安装目录的路径。
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// 清单允许的安装作用域策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopePolicy {
+    /// 仅允许当前用户安装（无需 UAC）。
+    #[default]
+    PerUser,
+    /// 仅允许全机安装（需要 UAC 管理员权限）。
+    PerMachine,
+    /// 允许用户在当前用户与全机安装之间选择。
+    UserChoice,
+}
+
+/// 实际生效的安装作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallScope {
+    /// 当前用户作用域（HKCU / %LOCALAPPDATA%）。
+    #[default]
+    PerUser,
+    /// 全机作用域（HKLM / %PROGRAMFILES%）。
+    PerMachine,
+}
+
+/// 安装行为与目录配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallConfig {
+    /// 允许的作用域策略。
+    #[serde(default)]
+    pub scope: ScopePolicy,
+    /// 默认选中的安装作用域。
+    #[serde(default)]
+    pub default_scope: InstallScope,
+    /// 当前用户作用域的默认安装目录模板。
+    #[serde(default = "default_dir_user")]
+    pub default_dir_user: String,
+    /// 全机作用域的默认安装目录模板。
+    #[serde(default = "default_dir_machine")]
+    pub default_dir_machine: String,
+    /// 是否允许用户修改安装目录。
+    #[serde(default = "default_true")]
+    pub allow_dir_change: bool,
+    /// 是否允许用户切换安装作用域。
+    #[serde(default = "default_true")]
+    pub allow_scope_change: bool,
+    /// 安装所需的最小磁盘可用空间（字节）。
+    #[serde(default)]
+    pub min_disk_space_bytes: u64,
+    /// 是否在 Windows 应用和功能（ARP）中注册卸载入口。
+    #[serde(default = "default_true")]
+    pub register_uninstaller: bool,
+    /// 安装或卸载前需要检查冲突的进程名列表。
+    #[serde(default)]
+    pub running_processes: Vec<String>,
+}
+
+impl Default for InstallConfig {
+    fn default() -> Self {
+        Self {
+            scope: ScopePolicy::PerUser,
+            default_scope: InstallScope::PerUser,
+            default_dir_user: default_dir_user(),
+            default_dir_machine: default_dir_machine(),
+            allow_dir_change: true,
+            allow_scope_change: true,
+            min_disk_space_bytes: 0,
+            register_uninstaller: true,
+            running_processes: Vec::new(),
+        }
+    }
+}
+
+/// 单个可安装组件的定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentSpec {
+    /// 组件唯一 ID。
+    pub id: String,
+    /// 组件展示名称。
+    pub name: String,
+    /// 组件说明。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 是否为必选组件。
+    #[serde(default)]
+    pub required: bool,
+    /// 在向导中是否默认勾选。
+    #[serde(default = "default_true")]
+    pub default_selected: bool,
+    /// 组件预计占用空间（字节）。
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// 所依赖的其他组件 ID 列表。
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// 该组件文件在载荷归档中的路径前缀。
+    #[serde(default)]
+    pub payload_prefix: String,
+}
+
+/// 快捷方式投放位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutLocation {
+    /// 桌面快捷方式。
+    Desktop,
+    /// 开始菜单根目录。
+    StartMenu,
+    /// 开始菜单下的应用专属子文件夹。
+    StartMenuProgramFolder,
+}
+
+/// 快捷方式声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutSpec {
+    /// 快捷方式名称（不含 .lnk 扩展名）。
+    pub name: String,
+    /// 目标文件相对于安装目录的路径。
+    pub target: String,
+    /// 启动命令行参数。
+    #[serde(default)]
+    pub arguments: Option<String>,
+    /// 快捷方式描述文本。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 图标相对于安装目录的路径。
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 投放位置。
+    pub location: ShortcutLocation,
+    /// 关联的组件 ID；为空时表示始终生效。
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// PATH 环境变量条目声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathEntrySpec {
+    /// 相对于安装目录的子目录路径（空字符串或 "." 表示安装根目录）。
+    pub relative_dir: String,
+    /// 关联的组件 ID；为空时表示始终生效。
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// 文件扩展名关联声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAssociationSpec {
+    /// 文件扩展名（必须以 `.` 开头，例如 `.myapp`）。
+    pub extension: String,
+    /// Windows ProgID 标识符。
+    pub prog_id: String,
+    /// 文件类型展示描述。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 打开命令参数模板（例如 `"%1"`）。
+    #[serde(default)]
+    pub command_args: Option<String>,
+    /// 关联图标相对于安装目录的路径。
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 关联的组件 ID；为空时表示始终生效。
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// 注册表根键选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryHive {
+    /// HKEY_CURRENT_USER。
+    CurrentUser,
+    /// HKEY_LOCAL_MACHINE。
+    LocalMachine,
+    /// 跟随本次安装作用域自动选择 HKCU 或 HKLM。
+    AutoScope,
+}
+
+impl RegistryHive {
+    /// 将 `AutoScope` 按当前安装作用域解析为具体的根键。
+    #[must_use]
+    pub fn resolve(self, scope: InstallScope) -> Self {
+        match self {
+            Self::AutoScope => match scope {
+                InstallScope::PerUser => Self::CurrentUser,
+                InstallScope::PerMachine => Self::LocalMachine,
+            },
+            other => other,
+        }
+    }
+}
+
+/// 支持写入的注册表值类型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum RegistryValue {
+    /// REG_SZ 字符串值。
+    String(String),
+    /// REG_EXPAND_SZ 可展开环境变量字符串值。
+    ExpandString(String),
+    /// REG_DWORD 32 位无符号整数值。
+    Dword(u32),
+}
+
+/// 自定义注册表项声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryEntrySpec {
+    /// 注册表根键。
+    pub hive: RegistryHive,
+    /// 子键路径。
+    pub subkey: String,
+    /// 值名称（空字符串代表默认值）。
+    pub value_name: String,
+    /// 要写入的值。
+    pub value: RegistryValue,
+    /// 关联的组件 ID；为空时表示始终生效。
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// 外部生命周期钩子命令定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookCommand {
+    /// 要执行的程序路径或名称（支持变量展开）。
+    pub program: String,
+    /// 命令行参数列表（每项支持变量展开）。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 可选工作目录（支持变量展开）。
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// 命令返回非零退出码时是否忽略失败继续执行。
+    #[serde(default)]
+    pub ignore_failure: bool,
+}
+
+/// 安装与卸载各阶段的钩子集合。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksSpec {
+    /// 安装开始前执行的钩子。
+    #[serde(default)]
+    pub pre_install: Vec<HookCommand>,
+    /// 安装完成后执行的钩子。
+    #[serde(default)]
+    pub post_install: Vec<HookCommand>,
+    /// 卸载开始前执行的钩子。
+    #[serde(default)]
+    pub pre_uninstall: Vec<HookCommand>,
+    /// 卸载完成后执行的钩子。
+    #[serde(default)]
+    pub post_uninstall: Vec<HookCommand>,
+}
+
+/// 图形界面明暗主题偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// 跟随操作系统主题设置。
+    #[default]
+    System,
+    /// 强制浅色主题。
+    Light,
+    /// 强制深色主题。
+    Dark,
+}
+
+/// 图形安装向导视觉主题配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeSpec {
+    /// 明暗模式偏好。
+    #[serde(default)]
+    pub mode: ThemePreference,
+    /// 可选强调色（格式为 `#RRGGBB`）。
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// 自定义欢迎页主标题。
+    #[serde(default)]
+    pub welcome_title: Option<String>,
+    /// 自定义欢迎页副标题。
+    #[serde(default)]
+    pub welcome_subtitle: Option<String>,
+    /// 是否启用 Win11 Mica 窗口材质。
+    #[serde(default = "default_true")]
+    pub use_mica: bool,
+}
+
+impl Default for ThemeSpec {
+    fn default() -> Self {
+        Self {
+            mode: ThemePreference::System,
+            accent_color: None,
+            welcome_title: None,
+            welcome_subtitle: None,
+            use_mica: true,
+        }
+    }
+}
+
+impl InstallerManifest {
+    /// 从 TOML 字符串解析清单并立即执行语义校验。
+    pub fn from_toml_str(input: &str) -> Result<Self> {
+        let manifest: Self =
+            toml::from_str(input).map_err(|err| InstallerError::ManifestParse(err.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// 将清单序列化为格式化的 TOML 字符串。
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(|err| InstallerError::ManifestParse(err.to_string()))
+    }
+
+    /// 解析并返回 SemVer 格式的应用版本号。
+    pub fn parsed_version(&self) -> Result<Version> {
+        Version::parse(&self.app.version).map_err(|err| {
+            InstallerError::ManifestValidation(format!(
+                "invalid semver version '{}': {err}",
+                self.app.version
+            ))
+        })
+    }
+
+    /// 根据安装作用域返回对应的默认目录模板。
+    #[must_use]
+    pub fn default_dir_for_scope(&self, scope: InstallScope) -> &str {
+        match scope {
+            InstallScope::PerUser => &self.install.default_dir_user,
+            InstallScope::PerMachine => &self.install.default_dir_machine,
+        }
+    }
+
+    /// 校验清单的模式版本、字段合法性、组件依赖图与引用完整性。
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(InstallerError::ManifestValidation(format!(
+                "unsupported schema_version {}, expected {CURRENT_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+
+        validate_identifier(&self.app.id, "app.id")?;
+
+        if self.app.name.trim().is_empty() {
+            return Err(InstallerError::ManifestValidation(
+                "app.name must not be empty".to_owned(),
+            ));
+        }
+        if self.app.publisher.trim().is_empty() {
+            return Err(InstallerError::ManifestValidation(
+                "app.publisher must not be empty".to_owned(),
+            ));
+        }
+        if self.app.executable.trim().is_empty() {
+            return Err(InstallerError::ManifestValidation(
+                "app.executable must not be empty".to_owned(),
+            ));
+        }
+        let _ = self.parsed_version()?;
+
+        match (self.install.scope, self.install.default_scope) {
+            (ScopePolicy::PerUser, InstallScope::PerMachine) => {
+                return Err(InstallerError::ManifestValidation(
+                    "install.default_scope cannot be per_machine when install.scope is per_user"
+                        .to_owned(),
+                ));
+            }
+            (ScopePolicy::PerMachine, InstallScope::PerUser) => {
+                return Err(InstallerError::ManifestValidation(
+                    "install.default_scope cannot be per_user when install.scope is per_machine"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+
+        if self.components.is_empty() {
+            return Err(InstallerError::ManifestValidation(
+                "manifest must define at least one component".to_owned(),
+            ));
+        }
+
+        let mut component_map: HashMap<&str, &ComponentSpec> =
+            HashMap::with_capacity(self.components.len());
+        for comp in &self.components {
+            validate_identifier(&comp.id, "component.id")?;
+            if comp.name.trim().is_empty() {
+                return Err(InstallerError::ManifestValidation(format!(
+                    "component '{}' must have a non-empty name",
+                    comp.id
+                )));
+            }
+            if component_map.insert(comp.id.as_str(), comp).is_some() {
+                return Err(InstallerError::ManifestValidation(format!(
+                    "duplicate component id '{}'",
+                    comp.id
+                )));
+            }
+        }
+
+        // 校验组件依赖存在且不存在循环依赖。
+        for comp in &self.components {
+            for dep in &comp.depends_on {
+                if !component_map.contains_key(dep.as_str()) {
+                    return Err(InstallerError::ManifestValidation(format!(
+                        "component '{}' depends on unknown component '{dep}'",
+                        comp.id
+                    )));
+                }
+            }
+        }
+        detect_component_cycles(&self.components, &component_map)?;
+
+        // 校验各扩展条目引用的组件 ID 与字段格式。
+        for shortcut in &self.shortcuts {
+            if shortcut.name.trim().is_empty() || shortcut.target.trim().is_empty() {
+                return Err(InstallerError::ManifestValidation(
+                    "shortcut name and target must not be empty".to_owned(),
+                ));
+            }
+            validate_optional_component(&shortcut.component, &component_map, "shortcut")?;
+        }
+
+        for entry in &self.path_entries {
+            validate_optional_component(&entry.component, &component_map, "path_entry")?;
+        }
+
+        for assoc in &self.file_associations {
+            if !assoc.extension.starts_with('.') || assoc.extension.len() < 2 {
+                return Err(InstallerError::ManifestValidation(format!(
+                    "file association extension '{}' must start with '.' and have at least one character after it",
+                    assoc.extension
+                )));
+            }
+            if assoc.prog_id.trim().is_empty() {
+                return Err(InstallerError::ManifestValidation(format!(
+                    "file association '{}' must specify a non-empty prog_id",
+                    assoc.extension
+                )));
+            }
+            validate_optional_component(&assoc.component, &component_map, "file_association")?;
+        }
+
+        for reg in &self.registry_entries {
+            if reg.subkey.trim().is_empty() {
+                return Err(InstallerError::ManifestValidation(
+                    "registry entry subkey must not be empty".to_owned(),
+                ));
+            }
+            validate_optional_component(&reg.component, &component_map, "registry_entry")?;
+        }
+
+        if let Some(color) = &self.theme.accent_color {
+            validate_hex_color(color)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// 校验标识符（反向域名或合法 slug）格式是否合规。
+fn validate_identifier(value: &str, field_name: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(InstallerError::ManifestValidation(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if value.starts_with('.') || value.ends_with('.') || value.contains("..") {
+        return Err(InstallerError::ManifestValidation(format!(
+            "{field_name} '{value}' must not start/end with '.' or contain '..'"
+        )));
+    }
+    let valid_chars = value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'));
+    if !valid_chars {
+        return Err(InstallerError::ManifestValidation(format!(
+            "{field_name} '{value}' contains invalid characters (allowed: ASCII alphanumeric, '.', '-', '_')"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验可选组件引用是否存在于组件集合中。
+fn validate_optional_component(
+    component: &Option<String>,
+    component_map: &HashMap<&str, &ComponentSpec>,
+    context: &str,
+) -> Result<()> {
+    if let Some(comp_id) = component
+        && !component_map.contains_key(comp_id.as_str())
+    {
+        return Err(InstallerError::ManifestValidation(format!(
+            "{context} references unknown component '{comp_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// 使用三色 DFS 检测组件依赖图中的环路。
+fn detect_component_cycles<'a>(
+    components: &'a [ComponentSpec],
+    component_map: &HashMap<&'a str, &'a ComponentSpec>,
+) -> Result<()> {
+    /// DFS 访问状态。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Visiting,
+        Visited,
+    }
+
+    fn dfs<'a>(
+        id: &'a str,
+        component_map: &HashMap<&'a str, &'a ComponentSpec>,
+        states: &mut HashMap<&'a str, VisitState>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        states.insert(id, VisitState::Visiting);
+        stack.push(id);
+
+        if let Some(spec) = component_map.get(id) {
+            for dep in &spec.depends_on {
+                let dep_key = dep.as_str();
+                match states.get(dep_key).copied() {
+                    Some(VisitState::Visiting) => {
+                        let cycle_start =
+                            stack.iter().position(|item| *item == dep_key).unwrap_or(0);
+                        let mut cycle_nodes: Vec<&str> = stack[cycle_start..].to_vec();
+                        cycle_nodes.push(dep_key);
+                        return Err(InstallerError::ManifestValidation(format!(
+                            "cyclic component dependency detected: {}",
+                            cycle_nodes.join(" -> ")
+                        )));
+                    }
+                    Some(VisitState::Visited) => {}
+                    None => dfs(dep_key, component_map, states, stack)?,
+                }
+            }
+        }
+
+        stack.pop();
+        states.insert(id, VisitState::Visited);
+        Ok(())
+    }
+
+    let mut states: HashMap<&str, VisitState> = HashMap::with_capacity(components.len());
+    let mut stack: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(components.len());
+
+    for comp in components {
+        let id = comp.id.as_str();
+        if seen.insert(id) && !states.contains_key(id) {
+            dfs(id, component_map, &mut states, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
+/// 校验 `#RRGGBB` 十六进制颜色字符串格式。
+fn validate_hex_color(color: &str) -> Result<()> {
+    let bytes = color.as_bytes();
+    let is_valid =
+        bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit);
+    if !is_valid {
+        return Err(InstallerError::ManifestValidation(format!(
+            "theme.accent_color '{color}' must be in #RRGGBB format"
+        )));
+    }
+    Ok(())
+}
+
+/// 提供默认模式版本号 1。
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+/// 提供默认布尔值 true。
+fn default_true() -> bool {
+    true
+}
+
+/// 提供用户级默认安装目录模板。
+fn default_dir_user() -> String {
+    r"%LOCALAPPDATA%\Programs\{app_id}".to_owned()
+}
+
+/// 提供全机级默认安装目录模板。
+fn default_dir_machine() -> String {
+    r"%PROGRAMFILES%\{app_name}".to_owned()
+}
