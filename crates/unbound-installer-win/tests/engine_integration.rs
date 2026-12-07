@@ -48,7 +48,6 @@ impl PayloadSource for InMemoryPayload<'_> {
         &self,
         _component_id: &str,
         payload_prefix: &str,
-        parent: None,
         dest_dir: &Path,
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,

@@ -478,7 +478,9 @@ impl SystemAdapter for NativeSystemAdapter {
             let proc_name = comm.trim();
             for target in names {
                 if proc_name.eq_ignore_ascii_case(target)
-                    && !matched.iter().any(|item: &String| item.eq_ignore_ascii_case(target))
+                    && !matched
+                        .iter()
+                        .any(|item: &String| item.eq_ignore_ascii_case(target))
                 {
                     matched.push(target.clone());
                 }
@@ -516,7 +518,9 @@ impl SystemAdapter for NativeSystemAdapter {
             }
         }
         for pid in pids {
-            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
         }
         if !terminated.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(300));

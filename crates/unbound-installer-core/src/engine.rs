@@ -372,7 +372,8 @@ impl<'a> InstallEngine<'a> {
         } else {
             receipt.install_dir.clone()
         };
-        let mut app_excludes = Vec::with_capacity(receipt.data_dirs.len() + receipt.cache_dirs.len());
+        let mut app_excludes =
+            Vec::with_capacity(receipt.data_dirs.len() + receipt.cache_dirs.len());
         app_excludes.extend(receipt.data_dirs.iter().cloned());
         app_excludes.extend(receipt.cache_dirs.iter().cloned());
         let app_bytes = self
@@ -549,7 +550,12 @@ impl<'a> InstallEngine<'a> {
         };
 
         // 3. 检查冲突运行中进程。
-        self.check_running_processes(manifest, request.force, request.close_running_processes, progress)?;
+        self.check_running_processes(
+            manifest,
+            request.force,
+            request.close_running_processes,
+            progress,
+        )?;
 
         // 4. 解析组件集合与磁盘空间预检。
         let resolved_components =
@@ -1278,7 +1284,12 @@ impl<'a> InstallEngine<'a> {
             request.allow_elevation,
             &request.elevation_args,
         )?;
-        self.check_running_processes(manifest, request.force, request.close_running_processes, progress)?;
+        self.check_running_processes(
+            manifest,
+            request.force,
+            request.close_running_processes,
+            progress,
+        )?;
 
         if request.dry_run {
             progress.on_progress(InstallProgress::new(

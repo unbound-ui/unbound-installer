@@ -502,11 +502,9 @@ impl InstallerApp {
                     state.worker_running = false;
                     state.cancel_token = None;
                     state.set_exit_code(exit_code);
-                    state.vm.finish_error_with_processes(
-                        message,
-                        rolled_back,
-                        running_processes,
-                    );
+                    state
+                        .vm
+                        .finish_error_with_processes(message, rolled_back, running_processes);
                 }
                 WorkerMessage::FolderPicked(path) => {
                     // 用户选择目录后，若末尾不是软件名则自动补全应用目录名。
