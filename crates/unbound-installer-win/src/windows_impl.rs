@@ -1040,4 +1040,3 @@ fn normalize_path_segment(segment: &str) -> String {
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
 }
-

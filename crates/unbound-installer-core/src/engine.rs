@@ -575,7 +575,8 @@ impl<'a> InstallEngine<'a> {
                 payload.preview_component_entries(&spec.id, &spec.payload_prefix)?;
             for rel_dir in preview_dirs {
                 let full_dir = install_dir.join(&rel_dir);
-                if !self.sys.path_exists(&full_dir) && recorded_created_dirs.insert(full_dir.clone())
+                if !self.sys.path_exists(&full_dir)
+                    && recorded_created_dirs.insert(full_dir.clone())
                 {
                     journal.record(JournalEntry::CreatedDir(full_dir));
                 }
@@ -686,7 +687,8 @@ impl<'a> InstallEngine<'a> {
                     program_folder: Some(manifest.app.name.clone()),
                 };
                 let shortcut_path = self.sys.create_shortcut(&req)?;
-                if !(preserve_existing_integrations && existing_shortcuts.contains(&shortcut_path)) {
+                if !(preserve_existing_integrations && existing_shortcuts.contains(&shortcut_path))
+                {
                     journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
                 }
                 created_shortcuts.push(shortcut_path);
@@ -1140,11 +1142,10 @@ impl<'a> InstallEngine<'a> {
             match self.sys.remove_file(uninstaller) {
                 Ok(()) => removed_files.push(uninstaller.clone()),
                 Err(err) => {
-                    let is_self_exe = self
-                        .sys
-                        .current_executable()
-                        .ok()
-                        .is_some_and(|cur| paths_equivalent_case_insensitive(uninstaller, &cur));
+                    let is_self_exe =
+                        self.sys.current_executable().ok().is_some_and(|cur| {
+                            paths_equivalent_case_insensitive(uninstaller, &cur)
+                        });
                     if is_self_exe {
                         warnings.push(format!(
                             "deferred removal of running uninstaller '{}': {err}",
