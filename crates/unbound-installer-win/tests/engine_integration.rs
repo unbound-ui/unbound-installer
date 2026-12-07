@@ -1,0 +1,913 @@
+//! 基于 `MockSystemAdapter`（及非 Windows `NativeSystemAdapter`）与 `InstallEngine` 的全面端到端集成测试。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use unbound_installer_core::{
+    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExistingInstallState,
+    FileAssociationSpec, FileExtractCallback, HookCommand, HooksSpec, InstallAction, InstallConfig,
+    InstallEngine, InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest,
+    NoopProgressSink, PathEntrySpec, PayloadSource, RegistryEntrySpec, RegistryHive, RegistryValue,
+    Result, ScopePolicy, ShortcutLocation, ShortcutSpec, SystemAdapter, ThemeSpec,
+};
+use unbound_installer_win::MockSystemAdapter;
+
+/// 内存载荷源，将组件映射为内存文件表并通过 `SystemAdapter` 写入目标安装目录。
+struct InMemoryPayload<'a> {
+    manifest: InstallerManifest,
+    files_by_prefix: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+    sys: &'a dyn SystemAdapter,
+}
+
+impl<'a> InMemoryPayload<'a> {
+    /// 构造指定清单与文件映射的内存载荷源。
+    fn new(
+        manifest: InstallerManifest,
+        files_by_prefix: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        sys: &'a dyn SystemAdapter,
+    ) -> Self {
+        Self {
+            manifest,
+            files_by_prefix,
+            sys,
+        }
+    }
+}
+
+impl PayloadSource for InMemoryPayload<'_> {
+    fn manifest(&self) -> Result<InstallerManifest> {
+        Ok(self.manifest.clone())
+    }
+
+    fn verify_integrity(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn extract_component(
+        &self,
+        _component_id: &str,
+        payload_prefix: &str,
+        dest_dir: &Path,
+        cancel: &CancellationToken,
+        on_file: &mut FileExtractCallback<'_>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut written = Vec::new();
+        if let Some(entries) = self.files_by_prefix.get(payload_prefix) {
+            for (rel_path, content) in entries {
+                cancel.check()?;
+                let full_path = dest_dir.join(rel_path);
+                self.sys.write_file(&full_path, content)?;
+                on_file(&full_path, content.len() as u64)?;
+                written.push(full_path);
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// 构造包含多组件、快捷方式、PATH、文件关联、注册表与钩子的标准测试清单。
+fn build_sample_manifest(version: &str) -> InstallerManifest {
+    InstallerManifest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app: AppMetadata {
+            id: "com.unbound.demo".to_owned(),
+            name: "Unbound Demo".to_owned(),
+            version: version.to_owned(),
+            publisher: "Unbound UI".to_owned(),
+            description: Some("Demo desktop application".to_owned()),
+            homepage: Some("https://unbound.example/demo".to_owned()),
+            support_url: Some("https://unbound.example/support".to_owned()),
+            license_file: None,
+            license_text: Some("MIT License".to_owned()),
+            executable: "bin/demo.exe".to_owned(),
+            icon: Some("assets/demo.ico".to_owned()),
+        },
+        install: InstallConfig {
+            scope: ScopePolicy::UserChoice,
+            default_scope: InstallScope::PerUser,
+            default_dir_user: r"%LOCALAPPDATA%\Programs\{app_id}".to_owned(),
+            default_dir_machine: r"%PROGRAMFILES%\{app_name}".to_owned(),
+            allow_dir_change: true,
+            allow_scope_change: true,
+            min_disk_space_bytes: 1024,
+            register_uninstaller: true,
+            running_processes: vec!["demo.exe".to_owned()],
+        },
+        components: vec![
+            ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core Runtime".to_owned(),
+                description: Some("Essential application files".to_owned()),
+                required: true,
+                default_selected: true,
+                size_bytes: 4096,
+                depends_on: Vec::new(),
+                payload_prefix: "core".to_owned(),
+            },
+            ComponentSpec {
+                id: "cli".to_owned(),
+                name: "CLI Tools".to_owned(),
+                description: Some("Command line interface".to_owned()),
+                required: false,
+                default_selected: true,
+                size_bytes: 2048,
+                depends_on: vec!["core".to_owned()],
+                payload_prefix: "cli".to_owned(),
+            },
+            ComponentSpec {
+                id: "docs".to_owned(),
+                name: "Documentation".to_owned(),
+                description: Some("Offline manual".to_owned()),
+                required: false,
+                default_selected: false,
+                size_bytes: 1024,
+                depends_on: vec!["core".to_owned()],
+                payload_prefix: "docs".to_owned(),
+            },
+        ],
+        shortcuts: vec![
+            ShortcutSpec {
+                name: "Unbound Demo".to_owned(),
+                target: "bin/demo.exe".to_owned(),
+                arguments: Some("--from-shortcut".to_owned()),
+                description: Some("Launch Unbound Demo".to_owned()),
+                icon: Some("assets/demo.ico".to_owned()),
+                location: ShortcutLocation::Desktop,
+                component: Some("core".to_owned()),
+            },
+            ShortcutSpec {
+                name: "Unbound Demo Start".to_owned(),
+                target: "bin/demo.exe".to_owned(),
+                arguments: None,
+                description: Some("Start Menu entry".to_owned()),
+                icon: None,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: Some("core".to_owned()),
+            },
+            ShortcutSpec {
+                name: "Unbound Manual".to_owned(),
+                target: "docs/manual.txt".to_owned(),
+                arguments: None,
+                description: Some("Open offline manual".to_owned()),
+                icon: None,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: Some("docs".to_owned()),
+            },
+        ],
+        path_entries: vec![PathEntrySpec {
+            relative_dir: "bin".to_owned(),
+            component: Some("cli".to_owned()),
+        }],
+        file_associations: vec![FileAssociationSpec {
+            extension: ".udemo".to_owned(),
+            prog_id: "Unbound.Demo.Document".to_owned(),
+            description: Some("Unbound Demo Document".to_owned()),
+            command_args: Some("\"%1\"".to_owned()),
+            icon: Some("assets/demo.ico".to_owned()),
+            component: Some("core".to_owned()),
+        }],
+        registry_entries: vec![
+            RegistryEntrySpec {
+                hive: RegistryHive::AutoScope,
+                subkey: r"Software\Unbound\Demo".to_owned(),
+                value_name: "InstallDir".to_owned(),
+                value: RegistryValue::String("{install_dir}".to_owned()),
+                component: Some("core".to_owned()),
+            },
+            RegistryEntrySpec {
+                hive: RegistryHive::AutoScope,
+                subkey: r"Software\Unbound\Demo".to_owned(),
+                value_name: "SchemaRev".to_owned(),
+                value: RegistryValue::Dword(1),
+                component: Some("core".to_owned()),
+            },
+        ],
+        hooks: HooksSpec {
+            pre_install: vec![HookCommand {
+                program: "pre-check.exe".to_owned(),
+                args: vec!["--version".to_owned(), "{app_version}".to_owned()],
+                working_dir: None,
+                ignore_failure: false,
+            }],
+            post_install: vec![HookCommand {
+                program: "{install_dir}/bin/demo.exe".to_owned(),
+                args: vec!["--register".to_owned()],
+                working_dir: Some("{install_dir}".to_owned()),
+                ignore_failure: false,
+            }],
+            pre_uninstall: Vec::new(),
+            post_uninstall: Vec::new(),
+        },
+        theme: ThemeSpec::default(),
+    }
+}
+
+/// 构造 v1.0.0 载荷文件映射。
+fn build_v1_payload_files() -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "core".to_owned(),
+        vec![
+            ("bin/demo.exe".to_owned(), b"DEMO_V1_BINARY".to_vec()),
+            ("assets/demo.ico".to_owned(), b"ICO_V1".to_vec()),
+            ("bin/legacy.dll".to_owned(), b"LEGACY_V1_DLL".to_vec()),
+        ],
+    );
+    map.insert(
+        "cli".to_owned(),
+        vec![("bin/demo-cli.exe".to_owned(), b"CLI_V1_BINARY".to_vec())],
+    );
+    map.insert(
+        "docs".to_owned(),
+        vec![("docs/manual.txt".to_owned(), b"MANUAL_V1".to_vec())],
+    );
+    map
+}
+
+/// 构造 v2.0.0 载荷文件映射（移除 legacy.dll，新增 engine_v2.dll）。
+fn build_v2_payload_files() -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "core".to_owned(),
+        vec![
+            ("bin/demo.exe".to_owned(), b"DEMO_V2_BINARY".to_vec()),
+            ("assets/demo.ico".to_owned(), b"ICO_V2".to_vec()),
+            ("bin/engine_v2.dll".to_owned(), b"ENGINE_V2_DLL".to_vec()),
+        ],
+    );
+    map.insert(
+        "cli".to_owned(),
+        vec![("bin/demo-cli.exe".to_owned(), b"CLI_V2_BINARY".to_vec())],
+    );
+    map.insert(
+        "docs".to_owned(),
+        vec![("docs/manual.txt".to_owned(), b"MANUAL_V2".to_vec())],
+    );
+    map
+}
+
+#[test]
+fn fresh_install_full_pipeline_with_dependencies_and_registrations() {
+    let sys = MockSystemAdapter::new();
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+    let engine = InstallEngine::new(&sys);
+
+    // 仅显式请求 cli 组件，验证引擎自动展开其依赖 core。
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.selected_components = vec!["cli".to_owned()];
+
+    let outcome = engine
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("fresh install should succeed");
+
+    assert_eq!(outcome.action, InstallAction::Install);
+    assert_eq!(
+        outcome.installed_components,
+        vec!["core".to_owned(), "cli".to_owned()]
+    );
+    assert!(sys.path_exists(&outcome.install_dir.join("bin/demo.exe")));
+    assert!(sys.path_exists(&outcome.install_dir.join("bin/demo-cli.exe")));
+    assert!(!sys.path_exists(&outcome.install_dir.join("docs/manual.txt")));
+    assert!(sys.path_exists(&outcome.install_dir.join("uninstall.exe")));
+    assert!(sys.path_exists(&InstallReceipt::receipt_path(&outcome.install_dir)));
+
+    // 验证仅创建了 core 对应的 2 个快捷方式（docs 未选中）。
+    assert_eq!(sys.shortcuts().len(), 2);
+
+    // 验证 PATH、文件关联、注册表、ARP 与广播计数。
+    assert_eq!(sys.path_entries(InstallScope::PerUser).len(), 1);
+    assert_eq!(sys.file_associations().len(), 1);
+    assert_eq!(sys.file_associations()[0].extension, ".udemo");
+
+    assert_eq!(
+        sys.registry_value(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "SchemaRev",
+        ),
+        Some(RegistryValue::Dword(1))
+    );
+    assert!(matches!(
+        sys.registry_value(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "InstallDir",
+        ),
+        Some(RegistryValue::String(ref v)) if v.contains("com.unbound.demo")
+    ));
+
+    let arp = sys
+        .arp_entry(InstallScope::PerUser, "com.unbound.demo")
+        .expect("ARP entry should be registered");
+    assert_eq!(arp.display_version, "1.0.0");
+    assert_eq!(arp.publisher, "Unbound UI");
+    assert_eq!(sys.broadcast_count(), 1);
+
+    // 验证前置与后置钩子按顺序执行。
+    let cmds = sys.executed_commands();
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].program, "pre-check.exe");
+    assert_eq!(cmds[0].args, vec!["--version", "1.0.0"]);
+    assert!(cmds[1].program.ends_with("bin/demo.exe"));
+    assert_eq!(cmds[1].args, vec!["--register"]);
+}
+
+#[test]
+fn upgrade_from_v1_to_v2_updates_files_and_arp_version() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+
+    let v1_manifest = build_sample_manifest("1.0.0");
+    let v1_payload = InMemoryPayload::new(v1_manifest.clone(), build_v1_payload_files(), &sys);
+    let v1_req = InstallRequest::for_manifest(v1_manifest, InstallAction::Install);
+    let v1_outcome = engine
+        .execute(
+            v1_req,
+            Some(&v1_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v1 install should succeed");
+    assert!(sys.path_exists(&v1_outcome.install_dir.join("bin/legacy.dll")));
+
+    // 探测已有安装状态应识别为可升级。
+    let v2_manifest = build_sample_manifest("2.0.0");
+    let state = engine
+        .detect_existing_install(&v2_manifest, InstallScope::PerUser, None)
+        .expect("detect_existing_install should succeed");
+    assert!(matches!(
+        state,
+        ExistingInstallState::UpgradeAvailable {
+            ref current,
+            ref target,
+            ..
+        } if current.to_string() == "1.0.0" && target.to_string() == "2.0.0"
+    ));
+
+    let v2_payload = InMemoryPayload::new(v2_manifest.clone(), build_v2_payload_files(), &sys);
+    let v2_req = InstallRequest::for_manifest(v2_manifest, InstallAction::Upgrade);
+    let v2_outcome = engine
+        .execute(
+            v2_req,
+            Some(&v2_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("upgrade should succeed");
+
+    // 旧文件已清理，新文件已写入，ARP 与收据均更新至 2.0.0。
+    assert!(!sys.path_exists(&v2_outcome.install_dir.join("bin/legacy.dll")));
+    assert!(sys.path_exists(&v2_outcome.install_dir.join("bin/engine_v2.dll")));
+    assert_eq!(
+        sys.read_file(&v2_outcome.install_dir.join("bin/demo.exe"))
+            .expect("updated binary should exist"),
+        b"DEMO_V2_BINARY"
+    );
+    let arp = sys
+        .arp_entry(InstallScope::PerUser, "com.unbound.demo")
+        .expect("ARP should remain registered");
+    assert_eq!(arp.display_version, "2.0.0");
+    assert_eq!(
+        v2_outcome.receipt.as_ref().map(|r| r.version.as_str()),
+        Some("2.0.0")
+    );
+}
+
+#[test]
+fn repair_restores_deleted_files_and_registrations() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let install_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("initial install should succeed");
+
+    // 人为破坏：删除主程序并清空一条注册表值。
+    let exe_path = install_outcome.install_dir.join("bin/demo.exe");
+    sys.remove_file(&exe_path)
+        .expect("simulated corruption should delete exe");
+    sys.delete_registry_value(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        r"Software\Unbound\Demo",
+        "SchemaRev",
+    )
+    .expect("simulated corruption should delete registry value");
+    assert!(!sys.path_exists(&exe_path));
+
+    let repair_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Repair),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("repair should succeed");
+
+    assert_eq!(repair_outcome.action, InstallAction::Repair);
+    assert!(sys.path_exists(&exe_path));
+    assert_eq!(
+        sys.read_file(&exe_path).expect("repaired exe should exist"),
+        b"DEMO_V1_BINARY"
+    );
+    assert_eq!(
+        sys.registry_value(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "SchemaRev",
+        ),
+        Some(RegistryValue::Dword(1))
+    );
+}
+
+#[test]
+fn modify_components_adds_and_removes_optional_components() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    // 初始安装全部组件（core + cli + docs）。
+    let mut install_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    install_req.selected_components = vec!["core".to_owned(), "cli".to_owned(), "docs".to_owned()];
+    let initial = engine
+        .execute(
+            install_req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("initial full install should succeed");
+    assert!(sys.path_exists(&initial.install_dir.join("docs/manual.txt")));
+    assert_eq!(sys.shortcuts().len(), 3);
+
+    // 修改组件：移除 docs，仅保留 core 与 cli。
+    let mut modify_req = InstallRequest::for_manifest(manifest, InstallAction::Modify);
+    modify_req.selected_components = vec!["core".to_owned(), "cli".to_owned()];
+    let modified = engine
+        .execute(
+            modify_req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("modify should succeed");
+
+    assert_eq!(modified.action, InstallAction::Modify);
+    assert_eq!(
+        modified.installed_components,
+        vec!["core".to_owned(), "cli".to_owned()]
+    );
+    assert!(!sys.path_exists(&modified.install_dir.join("docs/manual.txt")));
+    assert!(sys.path_exists(&modified.install_dir.join("bin/demo-cli.exe")));
+    assert!(
+        modified
+            .removed_files
+            .iter()
+            .any(|p| p.ends_with("docs/manual.txt"))
+    );
+    let receipt = modified.receipt.expect("modify should produce receipt");
+    assert_eq!(receipt.shortcuts.len(), 2);
+}
+
+#[test]
+fn uninstall_cleans_all_files_shortcuts_path_associations_registry_and_arp() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let install_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let broadcasts_after_install = sys.broadcast_count();
+    let uninstall_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall should succeed");
+
+    assert_eq!(uninstall_outcome.action, InstallAction::Uninstall);
+    assert!(!sys.path_exists(&install_outcome.install_dir.join("bin/demo.exe")));
+    assert!(!sys.path_exists(&install_outcome.install_dir.join("uninstall.exe")));
+    assert!(!sys.path_exists(&InstallReceipt::receipt_path(&install_outcome.install_dir)));
+    assert!(!sys.is_dir(&install_outcome.install_dir));
+    assert!(sys.shortcuts().is_empty());
+    assert!(sys.path_entries(InstallScope::PerUser).is_empty());
+    assert!(sys.file_associations().is_empty());
+    assert_eq!(sys.registry_len(), 0);
+    assert!(sys.arp_entries().is_empty());
+    assert_eq!(sys.broadcast_count(), broadcasts_after_install + 1);
+}
+
+#[test]
+fn fault_injection_at_shortcut_rolls_back_cleanly() {
+    let sys = MockSystemAdapter::new();
+    sys.inject_fail_on_shortcut(Some("Unbound Demo Start".to_owned()));
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("shortcut fault should abort installation");
+
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "create_shortcut"
+    ));
+
+    // 验证 LIFO 回滚后文件系统、快捷方式、PATH、注册表与 ARP 全部零残留。
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+    assert!(!sys.path_exists(&install_dir.join("bin/demo-cli.exe")));
+    assert!(sys.shortcuts().is_empty());
+    assert!(sys.path_entries(InstallScope::PerUser).is_empty());
+    assert!(sys.file_associations().is_empty());
+    assert_eq!(sys.registry_len(), 0);
+    assert!(sys.arp_entries().is_empty());
+}
+
+#[test]
+fn fault_injection_at_path_add_rolls_back_shortcuts_and_files() {
+    let sys = MockSystemAdapter::new();
+    sys.inject_fail_on_path_add();
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("PATH fault should abort installation");
+
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "add_to_path"
+    ));
+
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+    assert!(sys.shortcuts().is_empty());
+    assert!(sys.path_entries(InstallScope::PerUser).is_empty());
+    assert!(sys.file_associations().is_empty());
+    assert_eq!(sys.registry_len(), 0);
+    assert!(sys.arp_entries().is_empty());
+}
+
+#[test]
+fn fault_injection_at_arp_rolls_back_all_side_effects_and_restores_previous_registry() {
+    let sys = MockSystemAdapter::new();
+    // 预置一条已有注册表值，验证回滚时会精准恢复旧值而非直接删除。
+    sys.write_registry(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        r"Software\Unbound\Demo",
+        "SchemaRev",
+        &RegistryValue::Dword(99),
+    )
+    .expect("seeding pre-existing registry value should succeed");
+    sys.inject_fail_on_arp();
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("ARP fault should abort installation");
+
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "register_arp"
+    ));
+
+    // 所有新建文件、卸载器副本、快捷方式、PATH、文件关联与新增注册表项全部清理干净。
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+    assert!(!sys.path_exists(&install_dir.join("uninstall.exe")));
+    assert!(sys.shortcuts().is_empty());
+    assert!(sys.path_entries(InstallScope::PerUser).is_empty());
+    assert!(sys.file_associations().is_empty());
+    assert!(sys.arp_entries().is_empty());
+
+    // 新增的 InstallDir 被回滚删除，原有的 SchemaRev 精准恢复为 99。
+    assert_eq!(
+        sys.registry_value(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "InstallDir",
+        ),
+        None
+    );
+    assert_eq!(
+        sys.registry_value(
+            RegistryHive::CurrentUser,
+            InstallScope::PerUser,
+            r"Software\Unbound\Demo",
+            "SchemaRev",
+        ),
+        Some(RegistryValue::Dword(99))
+    );
+}
+
+#[test]
+fn fault_injection_during_upgrade_restores_v1_backup() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+
+    let v1_manifest = build_sample_manifest("1.0.0");
+    let v1_payload = InMemoryPayload::new(v1_manifest.clone(), build_v1_payload_files(), &sys);
+    let v1_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(v1_manifest, InstallAction::Install),
+            Some(&v1_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v1 install should succeed");
+
+    // 升级到 v2.0.0 时在 ARP 阶段注入失败，验证备份还原到 v1.0.0。
+    sys.inject_fail_on_arp();
+    let v2_manifest = build_sample_manifest("2.0.0");
+    let v2_payload = InMemoryPayload::new(v2_manifest.clone(), build_v2_payload_files(), &sys);
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(v2_manifest, InstallAction::Upgrade),
+            Some(&v2_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("upgrade should fail on injected ARP fault");
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "register_arp"
+    ));
+
+    // v1 二进制、legacy.dll 与 v1 收据均从备份完整恢复，v2 新增文件已清理。
+    assert_eq!(
+        sys.read_file(&v1_outcome.install_dir.join("bin/demo.exe"))
+            .expect("v1 binary should be restored"),
+        b"DEMO_V1_BINARY"
+    );
+    assert!(sys.path_exists(&v1_outcome.install_dir.join("bin/legacy.dll")));
+    assert!(!sys.path_exists(&v1_outcome.install_dir.join("bin/engine_v2.dll")));
+
+    let restored_receipt = InstallReceipt::load_from_adapter(&sys, &v1_outcome.install_dir)
+        .expect("receipt should load")
+        .expect("v1 receipt should be restored");
+    assert_eq!(restored_receipt.version, "1.0.0");
+}
+
+#[test]
+fn preflight_blocks_running_process_and_allows_force() {
+    let sys = MockSystemAdapter::new();
+    // 使用不同大小写验证进程名大小写不敏感匹配。
+    sys.set_running_processes(vec!["DEMO.EXE".to_owned()]);
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("running process should block installation");
+    assert!(
+        matches!(err, InstallerError::ProcessRunning(ref procs) if procs == &vec!["demo.exe".to_owned()])
+    );
+
+    // 启用 force 后可绕过进程拦截。
+    let mut forced_req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    forced_req.force = true;
+    engine
+        .execute(
+            forced_req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("force install should bypass running process check");
+}
+
+#[test]
+fn preflight_blocks_insufficient_disk_space() {
+    let sys = MockSystemAdapter::new();
+    sys.set_available_disk_space(512);
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("insufficient disk space should block installation");
+
+    assert!(matches!(
+        err,
+        InstallerError::InsufficientDiskSpace { available: 512, .. }
+    ));
+}
+
+#[test]
+fn per_machine_requires_elevation_and_records_relaunch_args() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    // 未提权且不允许自动重启：直接返回 ElevationRequired，不调用 relaunch_elevated。
+    let mut req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    req.scope = InstallScope::PerMachine;
+    req.allow_elevation = false;
+    let err = engine
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("non-elevated per-machine install should require elevation");
+    assert!(matches!(err, InstallerError::ElevationRequired));
+    assert!(sys.relaunch_calls().is_empty());
+
+    // 允许提权重启时，应记录透传参数并返回 ElevationRequired 让当前进程退出。
+    let mut relaunch_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    relaunch_req.scope = InstallScope::PerMachine;
+    relaunch_req.allow_elevation = true;
+    relaunch_req.elevation_args = vec![
+        "--silent".to_owned(),
+        "--scope".to_owned(),
+        "machine".to_owned(),
+    ];
+    let err = engine
+        .execute(
+            relaunch_req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("relaunch should still return ElevationRequired to terminate unelevated host");
+    assert!(matches!(err, InstallerError::ElevationRequired));
+    assert_eq!(
+        sys.relaunch_calls(),
+        vec![vec![
+            "--silent".to_owned(),
+            "--scope".to_owned(),
+            "machine".to_owned()
+        ]]
+    );
+
+    // 提权后 Per-Machine 安装顺利完成并写入 Machine 作用域。
+    sys.set_elevated(true);
+    let mut elevated_req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    elevated_req.scope = InstallScope::PerMachine;
+    let outcome = engine
+        .execute(
+            elevated_req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("elevated per-machine install should succeed");
+    assert_eq!(outcome.scope, InstallScope::PerMachine);
+    assert!(
+        sys.arp_entry(InstallScope::PerMachine, "com.unbound.demo")
+            .is_some()
+    );
+    assert_eq!(sys.path_entries(InstallScope::PerMachine).len(), 1);
+}
+
+#[test]
+fn mock_command_handler_and_nth_write_fault_injection() {
+    let sys = MockSystemAdapter::new();
+    sys.set_command_handler(Arc::new(|program, _args, _dir| {
+        Ok(unbound_installer_core::CommandOutput {
+            exit_code: Some(0),
+            stdout: format!("handled {program}"),
+            stderr: String::new(),
+        })
+    }));
+    // 第 2 次文件写入时触发故障注入。
+    sys.inject_fail_on_nth_write(2);
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let install_dir = engine.resolve_install_dir(&manifest, InstallScope::PerUser, None);
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("2nd file write should fail");
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "write_file"
+    ));
+
+    // 第 1 次写入的文件应已被回滚清理。
+    assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
+    assert_eq!(sys.executed_commands().len(), 1);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn native_unix_adapter_real_filesystem_install_and_uninstall() {
+    use unbound_installer_win::NativeSystemAdapter;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir should be created");
+    let state_dir = temp_dir.path().join("state");
+    let install_dir = temp_dir.path().join("app-install");
+
+    let sys = NativeSystemAdapter::with_state_dir(state_dir);
+    let engine = InstallEngine::new(&sys);
+
+    let mut manifest = build_sample_manifest("1.0.0");
+    manifest.hooks = HooksSpec::default();
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let mut req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    req.install_dir = Some(install_dir.clone());
+    let installed = engine
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("native unix install should succeed");
+
+    assert!(install_dir.join("bin/demo.exe").exists());
+    assert!(InstallReceipt::receipt_path(&install_dir).exists());
+    assert_eq!(installed.install_dir, install_dir);
+
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(install_dir.clone());
+    engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("native unix uninstall should succeed");
+
+    assert!(!install_dir.join("bin/demo.exe").exists());
+    assert!(!InstallReceipt::receipt_path(&install_dir).exists());
+}
