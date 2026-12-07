@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use semver::Version;
 
@@ -9,6 +10,7 @@ use crate::error::{InstallerError, Result};
 use crate::journal::{JournalEntry, TransactionJournal};
 use crate::manifest::{ComponentSpec, HookCommand, InstallScope, InstallerManifest, ScopePolicy};
 use crate::receipt::{InstallReceipt, ReceiptFileAssociation, ReceiptRegistryEntry};
+use crate::step::{CustomStep, CustomStepPhase, StepContext};
 use crate::traits::{
     ArpEntry, CancellationToken, FileAssociationRequest, InstallProgress, InstallStage,
     PayloadSource, ProgressSink, ShortcutRequest, SystemAdapter,
@@ -83,6 +85,19 @@ pub enum ExistingInstallState {
         /// 已有安装收据。
         receipt: Box<InstallReceipt>,
     },
+}
+
+impl ExistingInstallState {
+    /// 若本机已检测到安装记录，返回对应的持久化安装收据引用。
+    #[must_use]
+    pub fn receipt(&self) -> Option<&InstallReceipt> {
+        match self {
+            Self::NotInstalled => None,
+            Self::UpgradeAvailable { receipt, .. }
+            | Self::SameVersion { receipt, .. }
+            | Self::DowngradeDetected { receipt, .. } => Some(receipt),
+        }
+    }
 }
 
 /// 单次引擎执行请求的完整参数集合。
@@ -200,26 +215,35 @@ pub struct InstallOutcome {
 /// 事务式安装引擎，通过 SystemAdapter 与 PayloadSource 实现全流程跨平台可控执行。
 pub struct InstallEngine<'a> {
     sys: &'a dyn SystemAdapter,
+    custom_steps: Vec<Arc<dyn CustomStep>>,
 }
 
 impl<'a> InstallEngine<'a> {
     /// 使用指定的系统适配器构造安装引擎。
     #[must_use]
     pub fn new(sys: &'a dyn SystemAdapter) -> Self {
-        Self { sys }
+        Self {
+            sys,
+            custom_steps: Vec::new(),
+        }
     }
 
-    /// 计算最终生效的安装目录（优先采用 dir_override，否则展开清单默认模板）。
+    /// 注册单个原生 Rust 自定义事务步骤（按注册顺序在对应阶段执行，失败时按 LIFO 逆序回滚）。
     #[must_use]
-    pub fn resolve_install_dir(
-        &self,
-        manifest: &InstallerManifest,
-        scope: InstallScope,
-        dir_override: Option<&Path>,
-    ) -> PathBuf {
-        if let Some(dir) = dir_override {
-            return dir.to_path_buf();
-        }
+    pub fn with_custom_step(mut self, step: Arc<dyn CustomStep>) -> Self {
+        self.custom_steps.push(step);
+        self
+    }
+
+    /// 批量追加原生 Rust 自定义事务步骤。
+    #[must_use]
+    pub fn with_custom_steps(mut self, steps: Vec<Arc<dyn CustomStep>>) -> Self {
+        self.custom_steps.extend(steps);
+        self
+    }
+
+    /// 展开清单声明的默认安装目录模板（不查询系统既有安装记录）。
+    fn expand_default_dir(&self, manifest: &InstallerManifest, scope: InstallScope) -> PathBuf {
         let raw_template = manifest.default_dir_for_scope(scope);
         let effective_template = if cfg!(not(windows))
             && raw_template.contains("%LOCALAPPDATA%")
@@ -238,7 +262,46 @@ impl<'a> InstallEngine<'a> {
         expand_path(effective_template, &ctx, self.sys)
     }
 
-    /// 探测目标安装目录是否存在既有收据，并与清单 SemVer 版本进行比对。
+    /// 查询指定作用域下本机已存在的安装目录（优先查询 ARP `InstallLocation`，其次检查默认模板目录）。
+    #[must_use]
+    pub fn find_existing_install_dir(
+        &self,
+        manifest: &InstallerManifest,
+        scope: InstallScope,
+    ) -> Option<PathBuf> {
+        if let Ok(Some(arp_dir)) = self.sys.find_installed_location(&manifest.app.id, scope)
+            && self.sys.path_exists(&InstallReceipt::receipt_path(&arp_dir))
+        {
+            return Some(arp_dir);
+        }
+        let default_dir = self.expand_default_dir(manifest, scope);
+        if self
+            .sys
+            .path_exists(&InstallReceipt::receipt_path(&default_dir))
+        {
+            return Some(default_dir);
+        }
+        None
+    }
+
+    /// 计算最终生效的安装目录（优先采用 `dir_override`，其次自动命中本机 ARP 既有自定义路径，否则展开清单默认模板）。
+    #[must_use]
+    pub fn resolve_install_dir(
+        &self,
+        manifest: &InstallerManifest,
+        scope: InstallScope,
+        dir_override: Option<&Path>,
+    ) -> PathBuf {
+        if let Some(dir) = dir_override {
+            return dir.to_path_buf();
+        }
+        if let Some(existing_dir) = self.find_existing_install_dir(manifest, scope) {
+            return existing_dir;
+        }
+        self.expand_default_dir(manifest, scope)
+    }
+
+    /// 探测本机是否存在既有安装收据（未指定 `dir_override` 时自动检索 ARP 记录与另一作用域），并与清单 SemVer 版本进行比对。
     pub fn detect_existing_install(
         &self,
         manifest: &InstallerManifest,
@@ -247,7 +310,22 @@ impl<'a> InstallEngine<'a> {
     ) -> Result<ExistingInstallState> {
         let target_version = manifest.parsed_version()?;
         let install_dir = self.resolve_install_dir(manifest, scope, dir_override);
-        let Some(receipt) = InstallReceipt::load_from_adapter(self.sys, &install_dir)? else {
+        let receipt = match InstallReceipt::load_from_adapter(self.sys, &install_dir)? {
+            Some(found) => Some(found),
+            None if dir_override.is_none() => {
+                let alt_scope = match scope {
+                    InstallScope::PerUser => InstallScope::PerMachine,
+                    InstallScope::PerMachine => InstallScope::PerUser,
+                };
+                if let Some(alt_dir) = self.find_existing_install_dir(manifest, alt_scope) {
+                    InstallReceipt::load_from_adapter(self.sys, &alt_dir)?
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let Some(receipt) = receipt else {
             return Ok(ExistingInstallState::NotInstalled);
         };
 
@@ -548,7 +626,17 @@ impl<'a> InstallEngine<'a> {
                     "Rolling back changes",
                     Some(err.to_string()),
                 ));
-                let _diagnostics = journal.rollback(self.sys);
+                let rollback_ctx = StepContext {
+                    manifest,
+                    action: request.action,
+                    scope: request.scope,
+                    install_dir: &install_dir,
+                    sys: self.sys,
+                    progress,
+                    cancel,
+                };
+                let _diagnostics =
+                    journal.rollback_with_steps(self.sys, &self.custom_steps, Some(&rollback_ctx));
                 if self.sys.is_dir(&backup_root) {
                     let _ = self.sys.remove_dir_all(&backup_root);
                 }
@@ -598,6 +686,15 @@ impl<'a> InstallEngine<'a> {
             self.sys.create_dir_all(install_dir)?;
             journal.record(JournalEntry::CreatedDir(install_dir.to_path_buf()));
         }
+
+        self.run_custom_steps(
+            CustomStepPhase::PreExtract,
+            request,
+            install_dir,
+            Some(journal),
+            progress,
+            cancel,
+        )?;
 
         // 阶段 2：备份旧版本已记录文件与旧收据。
         let mut backed_up_originals: HashSet<PathBuf> = HashSet::new();
@@ -747,6 +844,15 @@ impl<'a> InstallEngine<'a> {
                     .collect()
             })
             .unwrap_or_default();
+
+        self.run_custom_steps(
+            CustomStepPhase::PostExtract,
+            request,
+            install_dir,
+            Some(journal),
+            progress,
+            cancel,
+        )?;
 
         // 阶段 4：创建快捷方式。
         let mut created_shortcuts: Vec<PathBuf> = Vec::new();
@@ -1112,6 +1218,15 @@ impl<'a> InstallEngine<'a> {
             self.sys.broadcast_environment_change()?;
         }
 
+        self.run_custom_steps(
+            CustomStepPhase::PostRegister,
+            request,
+            install_dir,
+            Some(journal),
+            progress,
+            cancel,
+        )?;
+
         Ok(InstallOutcome {
             action: request.action,
             install_dir: install_dir.to_path_buf(),
@@ -1193,6 +1308,15 @@ impl<'a> InstallEngine<'a> {
                 &mut warnings,
             )?;
         }
+
+        self.run_custom_steps(
+            CustomStepPhase::PreUninstall,
+            request,
+            &install_dir,
+            None,
+            progress,
+            cancel,
+        )?;
 
         progress.on_progress(InstallProgress::new(
             InstallStage::Uninstalling,
@@ -1321,6 +1445,15 @@ impl<'a> InstallEngine<'a> {
             )?;
         }
 
+        self.run_custom_steps(
+            CustomStepPhase::PostUninstall,
+            request,
+            &install_dir,
+            None,
+            progress,
+            cancel,
+        )?;
+
         progress.on_progress(InstallProgress::new(
             InstallStage::Completed,
             100,
@@ -1339,6 +1472,40 @@ impl<'a> InstallEngine<'a> {
             receipt: None,
             warnings,
         })
+    }
+
+    /// 执行挂载在指定阶段的原生自定义步骤，并在存在事务日志时登记以支持 LIFO 逆序回滚。
+    fn run_custom_steps(
+        &self,
+        phase: CustomStepPhase,
+        request: &InstallRequest,
+        install_dir: &Path,
+        journal: Option<&TransactionJournal>,
+        progress: &dyn ProgressSink,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let ctx = StepContext {
+            manifest: &request.manifest,
+            action: request.action,
+            scope: request.scope,
+            install_dir,
+            sys: self.sys,
+            progress,
+            cancel,
+        };
+        for step in &self.custom_steps {
+            if step.phase() != phase {
+                continue;
+            }
+            cancel.check()?;
+            step.execute(&ctx)?;
+            if let Some(j) = journal {
+                j.record(JournalEntry::CustomStepExecuted {
+                    step_id: step.id().to_owned(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 检查全机作用域所需的管理员权限，并在允许时触发提权重启。

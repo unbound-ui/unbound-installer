@@ -279,6 +279,35 @@ impl SystemAdapter for StubSystem {
         Ok(())
     }
 
+    fn find_installed_location(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+    ) -> Result<Option<PathBuf>> {
+        let from_arp = self.with_state(|s| {
+            s.arp_entries
+                .get(&(scope, app_id.to_owned()))
+                .map(|entry| entry.install_location.clone())
+        });
+        if from_arp.is_some() {
+            return Ok(from_arp);
+        }
+        let subkey = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}"
+        );
+        match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
+            Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(trimmed)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
         let dir = match req.location {
             ShortcutLocation::Desktop => PathBuf::from("/virtual/Desktop"),
@@ -1164,4 +1193,186 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
         .expect("full uninstall succeeds");
     assert!(sys.path_exists(&cache_dir.join("tiles2.bin")));
     assert!(!sys.path_exists(&data_dir));
+}
+
+#[test]
+fn detects_existing_custom_install_dir_via_arp_and_cross_scope() {
+    let sys = FakeSystemAdapter::new(true);
+    let manifest_v1 = sample_manifest("1.0.0");
+    let custom_dir = PathBuf::from("/virtual/custom/apps/DemoApp");
+    let payload = StubPayload::new(&sys, manifest_v1.clone(), "v1");
+    let cancel = CancellationToken::new();
+    let engine = InstallEngine::new(&sys);
+
+    // 1. 安装到非默认自定义目录（PerMachine 作用域）。
+    let mut req = InstallRequest::for_manifest(manifest_v1, InstallAction::Install);
+    req.scope = InstallScope::PerMachine;
+    req.install_dir = Some(custom_dir.clone());
+    engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("custom dir install succeeds");
+
+    // 2. 新版本不传 dir_override，在同作用域下通过 ARP 自动定位自定义路径。
+    let manifest_v2 = sample_manifest("2.0.0");
+    assert_eq!(
+        engine.resolve_install_dir(&manifest_v2, InstallScope::PerMachine, None),
+        custom_dir
+    );
+
+    // 3. 即使调用方默认以 PerUser 作用域探测，也能跨作用域回退查到 PerMachine 的既有安装收据。
+    let detected = engine
+        .detect_existing_install(&manifest_v2, InstallScope::PerUser, None)
+        .expect("detect existing");
+    match detected {
+        ExistingInstallState::UpgradeAvailable {
+            current,
+            target,
+            receipt,
+        } => {
+            assert_eq!(current.to_string(), "1.0.0");
+            assert_eq!(target.to_string(), "2.0.0");
+            assert_eq!(receipt.install_dir, custom_dir);
+            assert_eq!(receipt.scope, InstallScope::PerMachine);
+        }
+        other => panic!("expected UpgradeAvailable via ARP lookup, got {other:?}"),
+    }
+}
+
+struct RecordingStep {
+    id: &'static str,
+    phase: CustomStepPhase,
+    log: Arc<Mutex<Vec<String>>>,
+    fail_execute: bool,
+}
+
+impl CustomStep for RecordingStep {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn phase(&self) -> CustomStepPhase {
+        self.phase
+    }
+
+    fn execute(&self, _ctx: &StepContext<'_>) -> Result<()> {
+        self.log
+            .lock()
+            .expect("lock log")
+            .push(format!("exec:{}", self.id));
+        if self.fail_execute {
+            return Err(InstallerError::System {
+                operation: self.id.to_owned(),
+                detail: "injected custom step failure".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn rollback(&self, _ctx: &StepContext<'_>) -> Result<()> {
+        self.log
+            .lock()
+            .expect("lock log")
+            .push(format!("rollback:{}", self.id));
+        Ok(())
+    }
+}
+
+#[test]
+fn custom_steps_execute_in_phase_order_and_rollback_lifo_on_failure() {
+    let sys = FakeSystemAdapter::new(false);
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let cancel = CancellationToken::new();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // 1. 全阶段正常执行（安装 + 卸载）。
+    let engine = InstallEngine::new(&sys)
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "pre-extract",
+            phase: CustomStepPhase::PreExtract,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "post-extract",
+            phase: CustomStepPhase::PostExtract,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "post-register",
+            phase: CustomStepPhase::PostRegister,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "pre-uninstall",
+            phase: CustomStepPhase::PreUninstall,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "post-uninstall",
+            phase: CustomStepPhase::PostUninstall,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }));
+
+    let req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install with custom steps succeeds");
+    let uninst = InstallRequest::for_manifest(manifest.clone(), InstallAction::Uninstall);
+    engine
+        .execute(uninst, None, &NoopProgressSink, &cancel)
+        .expect("uninstall with custom steps succeeds");
+
+    assert_eq!(
+        *log.lock().expect("lock log"),
+        vec![
+            "exec:pre-extract",
+            "exec:post-extract",
+            "exec:post-register",
+            "exec:pre-uninstall",
+            "exec:post-uninstall",
+        ]
+    );
+
+    // 2. PostRegister 失败时，已执行的 PostExtract 与 PreExtract 按严格 LIFO 逆序回滚。
+    log.lock().expect("lock log").clear();
+    let failing_engine = InstallEngine::new(&sys)
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "step-1",
+            phase: CustomStepPhase::PreExtract,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "step-2",
+            phase: CustomStepPhase::PostExtract,
+            log: Arc::clone(&log),
+            fail_execute: false,
+        }))
+        .with_custom_step(Arc::new(RecordingStep {
+            id: "step-3-boom",
+            phase: CustomStepPhase::PostRegister,
+            log: Arc::clone(&log),
+            fail_execute: true,
+        }));
+
+    let req2 = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    let err = failing_engine
+        .execute(req2, Some(&payload), &NoopProgressSink, &cancel)
+        .expect_err("must fail on step-3-boom");
+    assert!(err.to_string().contains("injected custom step failure"));
+    assert_eq!(
+        *log.lock().expect("lock log"),
+        vec![
+            "exec:step-1",
+            "exec:step-2",
+            "exec:step-3-boom",
+            "rollback:step-2",
+            "rollback:step-1",
+        ]
+    );
 }

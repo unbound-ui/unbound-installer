@@ -707,6 +707,34 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(())
     }
 
+    fn find_installed_location(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+    ) -> Result<Option<PathBuf>> {
+        let state = self.lock();
+        if let Some(entry) = state.arp_entries.get(&(scope_id(scope), app_id.to_owned()))
+            && !entry.install_location.as_os_str().is_empty()
+        {
+            return Ok(Some(entry.install_location.clone()));
+        }
+        drop(state);
+        let subkey = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}"
+        );
+        match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "InstallLocation")? {
+            Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(trimmed)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
         let mut state = self.lock();
         state.check_operation_fault("create_shortcut")?;
