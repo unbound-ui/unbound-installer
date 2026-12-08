@@ -1900,11 +1900,12 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use semver::Version;
     use unbound_app::prelude::PointerButton;
     use unbound_app::testing::HeadlessTestHarness;
     use unbound_installer_core::{
-        AppMetadata, ComponentSpec, InstallConfig, InstallStage, ScopePolicy, ThemeSpec,
-        UninstallSizeBreakdown,
+        AppMetadata, ComponentSpec, InstallConfig, InstallReceipt, InstallStage, ScopePolicy,
+        ThemeSpec, UninstallSizeBreakdown,
     };
 
     use super::*;
@@ -2000,6 +2001,37 @@ mod tests {
             .runtime_mut()
             .pointer_up(center, PointerButton::Left);
         let _ = harness.step_frame(1.0 / 60.0);
+    }
+
+    /// 获取无头测试中指定节点键的当前布局宽度（逻辑像素）。
+    fn widget_width(harness: &HeadlessTestHarness<InstallerApp>, key: u64) -> f32 {
+        harness
+            .runtime()
+            .widget_rect(key)
+            .unwrap_or_else(|| panic!("expected widget rect for key {key}"))
+            .width()
+    }
+
+    /// 构造测试用既有安装收据（用于触发维护模式页面）。
+    fn test_receipt(version: &str) -> InstallReceipt {
+        InstallReceipt {
+            schema_version: 1,
+            app_id: "dev.unbound.wizard".to_owned(),
+            app_name: "Unbound Wizard".to_owned(),
+            version: version.to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: PathBuf::from("/opt/unbound-wizard"),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![PathBuf::from("/opt/unbound-wizard/wizard.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(PathBuf::from("/opt/unbound-wizard/uninstall.exe")),
+            data_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
+        }
     }
 
     #[test]
@@ -2496,5 +2528,107 @@ mod tests {
             harness.runtime().state().view_model().active_custom_page(),
             Some("activation")
         );
+    }
+
+    #[test]
+    fn headless_maintenance_selection_buttons_resize_dynamically_on_click() {
+        const WIDTH_EPSILON: f32 = 0.5;
+        const MIN_SELECTED_EXTRA_WIDTH: f32 = 1.0;
+
+        let mut cfg = test_config(test_manifest(false, ThemeSpec::default()), noop_worker());
+        cfg.existing_state = ExistingInstallState::SameVersion {
+            version: Version::new(1, 2, 0),
+            receipt: Box::new(test_receipt("1.2.0")),
+        };
+
+        let (app, _exit_code) = InstallerApp::new(cfg);
+        let app = app.with_language(Language::En);
+        let mut harness =
+            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        harness.runtime_mut().enable_debug_sanitizers(true);
+
+        // 首帧渲染确认位于 Welcome 页，随后点击 Next 进入 Maintenance 页（默认选中 Repair）。
+        let _ = harness.step_frame(1.0 / 60.0);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Welcome
+        );
+        click_widget(&mut harness, keys::BTN_NEXT);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Maintenance
+        );
+        assert_eq!(
+            harness.runtime().state().view_model().action(),
+            InstallAction::Repair
+        );
+
+        // 验证初始态：未选中按钮宽度一致，选中按钮宽度严格大于未选中按钮。
+        let initial_selected_w = widget_width(&harness, keys::MAINT_REPAIR);
+        let initial_modify_w = widget_width(&harness, keys::MAINT_MODIFY);
+        let initial_uninstall_w = widget_width(&harness, keys::MAINT_UNINSTALL);
+
+        assert!(
+            (initial_modify_w - initial_uninstall_w).abs() < WIDTH_EPSILON,
+            "initial unselected buttons should match in width: modify={initial_modify_w}, uninstall={initial_uninstall_w}"
+        );
+        assert!(
+            initial_selected_w > initial_modify_w + MIN_SELECTED_EXTRA_WIDTH,
+            "initial selected button should be wider than unselected: repair={initial_selected_w}, modify={initial_modify_w}"
+        );
+        assert!(
+            initial_selected_w > initial_uninstall_w + MIN_SELECTED_EXTRA_WIDTH,
+            "initial selected button should be wider than unselected: repair={initial_selected_w}, uninstall={initial_uninstall_w}"
+        );
+
+        // 依次通过真实指针点击切换 Modify -> Uninstall -> Repair，验证动态拓宽与回缩契约。
+        let all_keys = [
+            keys::MAINT_REPAIR,
+            keys::MAINT_MODIFY,
+            keys::MAINT_UNINSTALL,
+        ];
+        let transitions = [
+            (keys::MAINT_MODIFY, InstallAction::Modify),
+            (keys::MAINT_UNINSTALL, InstallAction::Uninstall),
+            (keys::MAINT_REPAIR, InstallAction::Repair),
+        ];
+
+        for (target_key, expected_action) in transitions {
+            click_widget(&mut harness, target_key);
+            assert_eq!(
+                harness.runtime().state().view_model().action(),
+                expected_action
+            );
+
+            let selected_w = widget_width(&harness, target_key);
+            assert!(
+                (selected_w - initial_selected_w).abs() < WIDTH_EPSILON,
+                "newly selected button {target_key} should expand to selected width: got={selected_w}, expected={initial_selected_w}"
+            );
+
+            let unselected_widths: Vec<f32> = all_keys
+                .iter()
+                .copied()
+                .filter(|&key| key != target_key)
+                .map(|key| widget_width(&harness, key))
+                .collect();
+            assert_eq!(unselected_widths.len(), 2);
+
+            let unselected_a = unselected_widths[0];
+            let unselected_b = unselected_widths[1];
+            assert!(
+                (unselected_a - unselected_b).abs() < WIDTH_EPSILON,
+                "unselected buttons should shrink back to equal width after selecting {target_key}: a={unselected_a}, b={unselected_b}"
+            );
+            assert!(
+                (unselected_a - initial_modify_w).abs() < WIDTH_EPSILON,
+                "unselected buttons should match initial unselected width after selecting {target_key}: got={unselected_a}, expected={initial_modify_w}"
+            );
+            assert!(
+                selected_w > unselected_a + MIN_SELECTED_EXTRA_WIDTH
+                    && selected_w > unselected_b + MIN_SELECTED_EXTRA_WIDTH,
+                "selected button {target_key} should stay wider than unselected buttons: selected={selected_w}, unselected=({unselected_a}, {unselected_b})"
+            );
+        }
     }
 }
