@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unbound_abi::{Dim, Edges, RawNodeDesc};
+use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
 use unbound_app::{
@@ -29,7 +30,7 @@ use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
     ContextClose, ContextMenuState, DevToolsPolicy, ImageDesc, MenuDesc, MenuItem, ObjectFit,
-    PathPickerDesc, ProgressDesc, Severity, TitleBarDesc, WindowCaptionLabels,
+    PathPickerDesc, ProgressDesc, Severity, TerminalViewDesc, TitleBarDesc, WindowCaptionLabels,
     append_subdir_if_missing,
 };
 
@@ -1106,17 +1107,15 @@ impl InstallerApp {
             });
 
             v.col_grow(1505, 0.0, |log_host| {
-                log_host.scroll_view(keys::SCROLL_LOGS, true, |sv| {
-                    sv.card(1506, CardDesc::new(Rect::ZERO), |card| {
-                        if vm.recent_logs().is_empty() {
-                            card.text_muted(1507, s.log_waiting_tasks, 12.0);
-                        } else {
-                            for (idx, line) in vm.recent_logs().iter().enumerate() {
-                                card.text_muted(keys::LOG_LINE_BASE + idx as u64, line, 12.0);
-                            }
-                        }
-                    });
-                });
+                let terminal_desc = TerminalViewDesc::new(Rect::ZERO)
+                    .with_buffer(Arc::clone(vm.console_buffer()))
+                    .with_follow_tail(true)
+                    .with_placeholder(s.log_waiting_tasks);
+                let mut terminal_layout = RawNodeDesc::container();
+                terminal_layout.width = Dim::percent(100.0);
+                terminal_layout.flex_grow = 1.0;
+                terminal_layout.min_height = Dim::px(160.0);
+                log_host.add_with_layout(keys::SCROLL_LOGS, terminal_layout, terminal_desc);
             });
         });
     }
@@ -1846,6 +1845,9 @@ pub fn parse_hex_accent(hex: &str) -> Option<Color> {
 /// 通过 `unbound-app` 多窗口协调器启动，自动启用自定义应用图标与原生单窗口同宿启动画面
 /// （零白屏冷启动、居中展示应用图标并在防闪烁驻留后平滑淡出）。
 pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
+    // 启用进程内标准输出与日志捕获，使无控制台 GUI 安装器可通过 F12 DevTools Console 查看完整诊断日志。
+    let _ = install_console_capture(ConsoleCaptureConfig::default());
+
     let lang = Language::detect_system();
     let title = lang.strings().window_title(&config.manifest.app.name);
     let use_mica = config.manifest.theme.use_mica;
