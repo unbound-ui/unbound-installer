@@ -5,6 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use unbound_widgets::{ConsoleBuffer, LogLevel, LogStream};
 
 use crate::extension::CustomPageSpec;
 
@@ -88,6 +91,8 @@ pub struct WizardViewModel {
     stage_label: String,
     /// 最近收到的安装日志列表。
     recent_logs: Vec<String>,
+    /// 供高性能虚拟化终端控件绑定的共享 ANSI 日志环形缓冲区。
+    console_buffer: Arc<ConsoleBuffer>,
     /// 是否已请求取消安装。
     cancelling: bool,
     /// 成功执行后的结果摘要。
@@ -179,6 +184,7 @@ impl WizardViewModel {
             current_stage: None,
             stage_label: "Preparing installation...".to_owned(),
             recent_logs: Vec::new(),
+            console_buffer: Arc::new(ConsoleBuffer::new()),
             cancelling: false,
             outcome: None,
             error_message: None,
@@ -429,6 +435,12 @@ impl WizardViewModel {
     #[must_use]
     pub fn recent_logs(&self) -> &[String] {
         &self.recent_logs
+    }
+
+    /// 返回共享 ANSI 控制台日志缓冲区（供 `TerminalViewDesc::with_buffer` 零拷贝绑定）。
+    #[must_use]
+    pub const fn console_buffer(&self) -> &Arc<ConsoleBuffer> {
+        &self.console_buffer
     }
 
     /// 返回当前是否正在取消安装。
@@ -832,7 +844,11 @@ impl WizardViewModel {
         if self.page == WizardPage::Installing {
             self.cancelling = true;
             self.stage_label = "Cancelling installation...".to_owned();
-            self.push_log("Cancellation requested by user".to_owned());
+            self.push_log_with(
+                LogStream::System,
+                LogLevel::Warn,
+                "Cancellation requested by user".to_owned(),
+            );
         }
     }
 
@@ -909,7 +925,7 @@ impl WizardViewModel {
         self.rolled_back = rolled_back;
         self.blocking_processes = running_processes;
         self.error_message = Some(msg.clone());
-        self.push_log(format!("Error: {msg}"));
+        self.push_log_with(LogStream::Stderr, LogLevel::Error, format!("Error: {msg}"));
         self.page = WizardPage::Error;
     }
 
@@ -1022,6 +1038,7 @@ impl WizardViewModel {
         self.error_message = None;
         self.rolled_back = false;
         self.recent_logs.clear();
+        Arc::make_mut(&mut self.console_buffer).clear();
         self.stage_label = match self.action {
             InstallAction::Uninstall => "Preparing uninstallation...".to_owned(),
             InstallAction::Repair => "Preparing repair...".to_owned(),
@@ -1031,8 +1048,14 @@ impl WizardViewModel {
         };
     }
 
-    /// 追加一条日志并在超出上限时淘汰最旧记录。
+    /// 追加一条常规标准输出日志并在超出上限时淘汰最旧记录。
     fn push_log(&mut self, line: String) {
+        self.push_log_with(LogStream::Stdout, LogLevel::Info, line);
+    }
+
+    /// 按指定流与日志级别追加一条日志，同步写入共享 `ConsoleBuffer` 与最近日志列表。
+    fn push_log_with(&mut self, stream: LogStream, level: LogLevel, line: String) {
+        Arc::make_mut(&mut self.console_buffer).push_line(stream, level, &line);
         if self.recent_logs.len() >= MAX_RECENT_LOGS {
             self.recent_logs.remove(0);
         }
