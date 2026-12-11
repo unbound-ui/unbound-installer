@@ -15,8 +15,8 @@ use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture
 use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
 use unbound_app::{
-    AppContext, AppEvent, Application, DirtyFlags, EventOutcome, MultiWindowConfig, TitleBarSlots,
-    ViewBuilder, WidgetSpec, WindowCommand, run_multi_window_with_config,
+    AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, MultiWindowConfig,
+    TitleBarSlots, ViewBuilder, WidgetSpec, WindowCommand, run_multi_window_with_config,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -29,8 +29,8 @@ use unbound_platform::{
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
-    ContextClose, ContextMenuState, DevToolsPolicy, ImageDesc, MenuDesc, MenuItem, ObjectFit,
-    PathPickerDesc, ProgressDesc, Severity, TerminalViewDesc, TitleBarDesc, WindowCaptionLabels,
+    ContextClose, ContextMenuState, ImageDesc, MenuDesc, MenuItem, ObjectFit, PathPickerDesc,
+    ProgressDesc, Severity, TerminalViewDesc, TitleBarDesc, WindowCaptionLabels,
     append_subdir_if_missing,
 };
 
