@@ -36,3 +36,135 @@ doctor *ARGS:
 # 不要裸跑 cargo / cmake / ninja / pnpm build / tsc 等编译命令。
 # 需要特化框架配方时，在这里定义同名 recipe 即可覆盖 import 的版本。
 # ---------------------------------------------------------------------------
+
+# 触发正式发布流水线（公开仓直调 .github/workflows/release.yml，自动创建 Tag 与 Release）
+[unix]
+release VERSION="" REF="":
+    #!/usr/bin/env sh
+    set -eu
+    ver="{{VERSION}}"
+    if [ -z "$ver" ]; then
+      ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)"
+    fi
+    if [ -z "$ver" ]; then
+      echo "无法从 Cargo.toml 解析版本号，请显式传入 VERSION（例如 just release v0.1.0）" >&2
+      exit 1
+    fi
+    case "$ver" in
+      v*) tag="$ver" ;;
+      *)  tag="v$ver" ;;
+    esac
+    ref="{{REF}}"
+    if [ -z "$ref" ]; then
+      ref="$(git rev-parse --abbrev-ref HEAD)"
+    fi
+    pre="false"
+    case "$tag" in
+      *-*) pre="true" ;;
+    esac
+    gh workflow run release.yml --ref "$ref" -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=false" -f "dry_run=false"
+
+[windows]
+release VERSION="" REF="":
+    $ver = "{{VERSION}}".Trim()
+    if (-not $ver) {
+      $inWs = $false
+      foreach ($line in Get-Content Cargo.toml) {
+        if ($line -match '^\[workspace\.package\]') { $inWs = $true; continue }
+        if ($inWs -and $line -match '^\[') { break }
+        if ($inWs -and $line -match '^version\s*=\s*"([^"]+)"') { $ver = $Matches[1]; break }
+      }
+    }
+    if (-not $ver) { throw "无法从 Cargo.toml 解析版本号，请显式传入 VERSION（例如 just release v0.1.0）" }
+    $tag = if ($ver.StartsWith("v")) { $ver } else { "v$ver" }
+    $ref = "{{REF}}".Trim()
+    if (-not $ref) { $ref = (git rev-parse --abbrev-ref HEAD).Trim() }
+    $pre = if ($tag.Contains("-")) { "true" } else { "false" }
+    gh workflow run release.yml --ref $ref -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=false" -f "dry_run=false"
+
+# 触发草稿发布流水线（创建 Draft Release，供人工复核后再公开）
+[unix]
+release-draft VERSION="" REF="":
+    #!/usr/bin/env sh
+    set -eu
+    ver="{{VERSION}}"
+    if [ -z "$ver" ]; then
+      ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)"
+    fi
+    if [ -z "$ver" ]; then
+      echo "无法从 Cargo.toml 解析版本号，请显式传入 VERSION（例如 just release-draft v0.1.0）" >&2
+      exit 1
+    fi
+    case "$ver" in
+      v*) tag="$ver" ;;
+      *)  tag="v$ver" ;;
+    esac
+    ref="{{REF}}"
+    if [ -z "$ref" ]; then
+      ref="$(git rev-parse --abbrev-ref HEAD)"
+    fi
+    pre="false"
+    case "$tag" in
+      *-*) pre="true" ;;
+    esac
+    gh workflow run release.yml --ref "$ref" -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=true" -f "dry_run=false"
+
+[windows]
+release-draft VERSION="" REF="":
+    $ver = "{{VERSION}}".Trim()
+    if (-not $ver) {
+      $inWs = $false
+      foreach ($line in Get-Content Cargo.toml) {
+        if ($line -match '^\[workspace\.package\]') { $inWs = $true; continue }
+        if ($inWs -and $line -match '^\[') { break }
+        if ($inWs -and $line -match '^version\s*=\s*"([^"]+)"') { $ver = $Matches[1]; break }
+      }
+    }
+    if (-not $ver) { throw "无法从 Cargo.toml 解析版本号，请显式传入 VERSION（例如 just release-draft v0.1.0）" }
+    $tag = if ($ver.StartsWith("v")) { $ver } else { "v$ver" }
+    $ref = "{{REF}}".Trim()
+    if (-not $ref) { $ref = (git rev-parse --abbrev-ref HEAD).Trim() }
+    $pre = if ($tag.Contains("-")) { "true" } else { "false" }
+    gh workflow run release.yml --ref $ref -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=true" -f "dry_run=false"
+
+# 触发发布演练流水线（仅构建、冒烟校验并上传 Workflow Artifact，不创建 Tag 或 Release）
+[unix]
+release-dry VERSION="" REF="":
+    #!/usr/bin/env sh
+    set -eu
+    ver="{{VERSION}}"
+    if [ -z "$ver" ]; then
+      ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)"
+      ver="${ver:-0.0.0}-dry"
+    fi
+    case "$ver" in
+      v*) tag="$ver" ;;
+      *)  tag="v$ver" ;;
+    esac
+    ref="{{REF}}"
+    if [ -z "$ref" ]; then
+      ref="$(git rev-parse --abbrev-ref HEAD)"
+    fi
+    pre="false"
+    case "$tag" in
+      *-*) pre="true" ;;
+    esac
+    gh workflow run release.yml --ref "$ref" -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=false" -f "dry_run=true"
+
+[windows]
+release-dry VERSION="" REF="":
+    $ver = "{{VERSION}}".Trim()
+    if (-not $ver) {
+      $inWs = $false
+      foreach ($line in Get-Content Cargo.toml) {
+        if ($line -match '^\[workspace\.package\]') { $inWs = $true; continue }
+        if ($inWs -and $line -match '^\[') { break }
+        if ($inWs -and $line -match '^version\s*=\s*"([^"]+)"') { $ver = "$($Matches[1])-dry"; break }
+      }
+      if (-not $ver) { $ver = "0.0.0-dry" }
+    }
+    $tag = if ($ver.StartsWith("v")) { $ver } else { "v$ver" }
+    $ref = "{{REF}}".Trim()
+    if (-not $ref) { $ref = (git rev-parse --abbrev-ref HEAD).Trim() }
+    $pre = if ($tag.Contains("-")) { "true" } else { "false" }
+    gh workflow run release.yml --ref $ref -f "tag_name=$tag" -f "prerelease=$pre" -f "draft=false" -f "dry_run=true"
