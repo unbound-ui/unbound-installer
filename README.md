@@ -133,6 +133,73 @@ unbound-installer-cli verify ./myapp-setup.exe
 | `7` | `Cancelled` | 用户或外部取消信号中断操作 |
 | `8` | `AlreadyInstalled` | 相同版本已安装且未指定 `--force` |
 
+## 预编译发布产物与下游集成
+
+本仓库通过纯手动触发的 `.github/workflows/release.yml` 在 Windows (`x86_64-pc-windows-msvc`) 上构建并发布预编译工具与 Default Stub，供下游桌面应用打包脚本按锁定版本直接拉取，消除下游 CI 重复编译 Stub 的耗时。
+
+### 发布产物命名约定
+
+每次 GitHub Release 包含以下文件：
+
+| 文件名 | 说明 |
+| --- | --- |
+| `unbound-installer-cli.exe` | 预编译 Windows x64 打包命令行工具（`init` / `validate` / `pack` / `inspect` / `verify`） |
+| `unbound-installer.exe` | 预编译 Windows x64 Default Stub（内置 Win11 Fluent 向导与 `--silent` 静默运行时） |
+| `unbound-installer-windows-x64.zip` | 同时包含 `unbound-installer-cli.exe` 与 `unbound-installer.exe` 的便捷压缩包 |
+| `SHA256SUMS.txt` | 标准 GNU `sha256sum` 格式校验清单（`<64位小写SHA256>  <文件名>`，覆盖全部发布产物） |
+
+### 下游拉取与 SHA-256 校验示例（PowerShell）
+
+推荐下游打包脚本锁定具体版本标签（如 `v0.1.0`），下载后严格比对 `SHA256SUMS.txt` 再执行打包，并保留离线源码构建作为回退路径：
+
+```powershell
+$Tag = "v0.1.0"
+$BaseUrl = "https://github.com/unbound-ui/unbound-installer/releases/download/$Tag"
+$OutDir = ".\tools\unbound-installer\$Tag"
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# 1. 下载校验清单与预编译二进制
+foreach ($file in @("SHA256SUMS.txt", "unbound-installer-cli.exe", "unbound-installer.exe")) {
+    Invoke-WebRequest -Uri "$BaseUrl/$file" -OutFile (Join-Path $OutDir $file)
+}
+
+# 2. 按 SHA256SUMS.txt 逐文件校验完整性
+$expected = @{}
+foreach ($line in Get-Content (Join-Path $OutDir "SHA256SUMS.txt")) {
+    if ($line -match '^([0-9a-f]{64})\s+\*?(.+)$') {
+        $expected[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+    }
+}
+foreach ($bin in @("unbound-installer-cli.exe", "unbound-installer.exe")) {
+    $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir $bin)).Hash.ToLowerInvariant()
+    if ($actual -ne $expected[$bin]) {
+        throw "SHA-256 校验失败: $bin (expected=$($expected[$bin]), actual=$actual)"
+    }
+}
+
+# 3. 使用预编译 CLI 与 Default Stub 打包应用安装程序
+& (Join-Path $OutDir "unbound-installer-cli.exe") pack `
+    --manifest .\installer.toml `
+    --source .\dist `
+    --stub (Join-Path $OutDir "unbound-installer.exe") `
+    --output .\myapp-setup.exe
+```
+
+### 维护者手动发版入口
+
+仓库 `justfile` 提供与统一发版规范对齐的本地触发入口（底层调用 `gh workflow run release.yml`，支持 `tag_name`、`prerelease`、`draft`、`dry_run` 参数）：
+
+```bash
+# 演练构建与打包：完整编译 CLI + Default Stub、执行冒烟校验并上传 Workflow Artifact，不创建 Tag 或 Release
+just release-dry [VERSION] [REF]
+
+# 创建 Draft Release（草稿发布，供人工复核产物后再公开）
+just release-draft [VERSION] [REF]
+
+# 正式发布（自动创建或复用 Tag 与 GitHub Release；tag 含 '-' 时自动标记为 prerelease）
+just release [VERSION] [REF]
+```
+
 ## 本地构建与验证
 
 仓库采用 Rust Edition 2024 与声明式测试分区（`core`、`cli`、`ui`）：

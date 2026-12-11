@@ -1,0 +1,330 @@
+name: Release
+
+# 纯手动触发发版流程：按 tag_name 构建 Windows 预编译 unbound-installer-cli.exe 与 Default Stub unbound-installer.exe，
+# 生成 SHA256SUMS.txt 并发布至 GitHub Release；支持 prerelease、draft 与 dry_run（dry_run=true 时仅上传 Workflow Artifact，不建 Tag 或 Release）。
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "目标发布版本标签（如 v0.1.0 或 0.1.0，缺省前导 v 时自动补全）"
+        required: true
+        type: string
+      target_ref:
+        description: "创建新 Tag/Release 时指向的目标分支或提交（留空则使用当前触发分支）"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "是否强制标记为预发布（tag 含 '-' 时也会自动标记）"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "是否创建为 Draft Release（草稿发布，供人工复核后再公开）"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "演练模式：完整构建并校验产物，仅上传 Workflow Artifact，不创建 Git Tag 或 GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# 演练模式使用独立并发组，不阻塞正式发布；同一正式 tag 串行保护避免竞态上传。
+concurrency:
+  group: ${{ inputs.dry_run && format('release-dry-{0}', github.run_id) || format('release-{0}', inputs.tag_name) }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_PROGRESS_WHEN: never
+
+jobs:
+  # 阶段 1：规范化发布参数；非演练模式下确保目标 GitHub Release 就绪
+  prepare-release:
+    name: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      is_draft: ${{ steps.resolve.outputs.is_draft }}
+      is_dry_run: ${{ steps.resolve.outputs.is_dry_run }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      artifact_name: ${{ steps.resolve.outputs.artifact_name }}
+    steps:
+      - name: 解析并校验发版参数
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_TARGET_REF: ${{ inputs.target_ref }}
+          FORCE_PRERELEASE: ${{ inputs.prerelease }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          RAW_TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+          if [ -z "$RAW_TAG" ]; then
+            echo "::error::必须提供非空的 tag_name 参数（例如 v0.1.0）。"
+            exit 1
+          fi
+          case "$RAW_TAG" in
+            v*) TAG="$RAW_TAG" ;;
+            *)  TAG="v$RAW_TAG" ;;
+          esac
+
+          if ! printf '%s' "$TAG" | grep -qE '^v[0-9A-Za-z._-]+$'; then
+            echo "::error::tag_name 包含非法字符：$TAG"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          IS_PRE="false"
+          if [ "$FORCE_PRERELEASE" = "true" ] || printf '%s' "$TAG" | grep -q '-'; then
+            IS_PRE="true"
+          fi
+
+          if [ "$IS_DRY_RUN" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
+            CHECKOUT_REF="${INPUT_TARGET_REF:-$GITHUB_SHA}"
+          else
+            CHECKOUT_REF="$TAG"
+          fi
+
+          SAFE_TAG="$(printf '%s' "$TAG" | tr '/:' '--')"
+          ARTIFACT_NAME="unbound-installer-${SAFE_TAG}-windows-x64"
+
+          {
+            echo "tag_name=$TAG"
+            echo "version=$VERSION"
+            echo "is_prerelease=$IS_PRE"
+            echo "is_draft=$IS_DRAFT"
+            echo "is_dry_run=$IS_DRY_RUN"
+            echo "checkout_ref=$CHECKOUT_REF"
+            echo "artifact_name=$ARTIFACT_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "发版决策: tag_name=$TAG version=$VERSION is_prerelease=$IS_PRE is_draft=$IS_DRAFT is_dry_run=$IS_DRY_RUN checkout_ref=$CHECKOUT_REF"
+
+      - name: 确保目标 GitHub Release 已存在（非演练模式）
+        if: steps.resolve.outputs.is_dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag_name }}
+          TARGET_REF: ${{ inputs.target_ref || github.ref_name }}
+          IS_PRE: ${{ steps.resolve.outputs.is_prerelease }}
+          IS_DRAFT: ${{ steps.resolve.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            EXTRA_ARGS=()
+            if [ "$IS_PRE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              EXTRA_ARGS+=(--draft)
+            fi
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$TARGET_REF" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  # 阶段 2：在 Windows 上构建预编译 CLI 与 Default Stub，冒烟校验、生成 SHA256SUMS.txt 并归档/上传
+  build-windows:
+    name: build-windows (x86_64-pc-windows-msvc)
+    needs: prepare-release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare-release.outputs.checkout_ref }}
+
+      - name: 安装 Rust nightly 工具链与 Windows 目标
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 复用 Rust 发版编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: unbound-installer-release-windows-x64
+          cache-on-failure: true
+
+      - name: 注入发版版本号至工作区 Cargo.toml
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            python3 - "$VERSION" << 'EOF'
+          import re
+          import sys
+
+          ver = sys.argv[1]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              text = f.read()
+
+          def replace_workspace_version(match: re.Match[str]) -> str:
+              block = match.group(0)
+              updated, count = re.subn(
+                  r'(?m)^version\s*=\s*"[^"]+"',
+                  f'version = "{ver}"',
+                  block,
+                  count=1,
+              )
+              if count != 1:
+                  raise RuntimeError("未能在 [workspace.package] 中定位 version 字段")
+              return updated
+
+          new_text, section_count = re.subn(
+              r'(?ms)^\[workspace\.package\]\r?\n.*?(?=^\[|\Z)',
+              replace_workspace_version,
+              text,
+              count=1,
+          )
+          if section_count != 1:
+              raise RuntimeError("未能在 Cargo.toml 中定位 [workspace.package] 区块")
+
+          with open("Cargo.toml", "w", encoding="utf-8", newline="\n") as f:
+              f.write(new_text)
+          print(f"已注入工作区发布版本: {ver}")
+          EOF
+          else
+            echo "跳过版本注入（非 SemVer 标签版本：$VERSION）"
+          fi
+
+      - name: 构建预编译 unbound-installer-cli.exe
+        shell: bash
+        run: cargo build --release -p unbound-installer-cli --target "$RUST_TARGET"
+
+      - name: 构建 Default Stub（unbound-installer.exe）
+        shell: bash
+        run: cargo build --release -p unbound-installer --target "$RUST_TARGET"
+
+      - name: 归集产物、执行冒烟校验并生成 SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          REL_DIR="target/${RUST_TARGET}/release"
+          DIST_DIR="release-dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+
+          cp "${REL_DIR}/unbound-installer-cli.exe" "${DIST_DIR}/unbound-installer-cli.exe"
+          cp "${REL_DIR}/unbound-installer.exe" "${DIST_DIR}/unbound-installer.exe"
+
+          # 基础可执行与打包/验签闭环冒烟校验
+          "${DIST_DIR}/unbound-installer-cli.exe" --version
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          mkdir -p "${SMOKE_DIR}/payload/bin"
+          printf 'smoke-binary' > "${SMOKE_DIR}/payload/bin/smoke-app.exe"
+          "${DIST_DIR}/unbound-installer-cli.exe" init \
+            --output "${SMOKE_DIR}/installer.toml" \
+            --app-id com.example.smoke \
+            --name "Smoke App" \
+            --version 1.0.0
+          "${DIST_DIR}/unbound-installer-cli.exe" validate "${SMOKE_DIR}/installer.toml"
+          "${DIST_DIR}/unbound-installer-cli.exe" pack \
+            --manifest "${SMOKE_DIR}/installer.toml" \
+            --source "${SMOKE_DIR}/payload" \
+            --stub "${DIST_DIR}/unbound-installer.exe" \
+            --output "${SMOKE_DIR}/smoke-setup.exe"
+          "${DIST_DIR}/unbound-installer-cli.exe" inspect "${SMOKE_DIR}/smoke-setup.exe" --json
+          "${DIST_DIR}/unbound-installer-cli.exe" verify "${SMOKE_DIR}/smoke-setup.exe"
+
+          # 同步生成便携组合压缩包，便于一次性下载 CLI 与 Default Stub
+          python3 - << 'EOF'
+          import zipfile
+
+          with zipfile.ZipFile(
+              "release-dist/unbound-installer-windows-x64.zip",
+              "w",
+              compression=zipfile.ZIP_DEFLATED,
+          ) as zf:
+              zf.write("release-dist/unbound-installer-cli.exe", "unbound-installer-cli.exe")
+              zf.write("release-dist/unbound-installer.exe", "unbound-installer.exe")
+          EOF
+
+          # 生成标准 GNU sha256sum 格式清单（LF 换行、按文件名稳定排序）并回读校验
+          (
+            cd "$DIST_DIR"
+            sha256sum \
+              unbound-installer-cli.exe \
+              unbound-installer-windows-x64.zip \
+              unbound-installer.exe \
+              | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          echo "=== release-dist 产物列表 ==="
+          ls -lh "$DIST_DIR"
+          echo "=== SHA256SUMS.txt ==="
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: 上传 Workflow Artifact（演练与正式发版均留档）
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.prepare-release.outputs.artifact_name }}
+          path: release-dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: 上传产物与 SHA256SUMS.txt 至 GitHub Release（非演练模式）
+        if: needs.prepare-release.outputs.is_dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            release-dist/unbound-installer-cli.exe \
+            release-dist/unbound-installer.exe \
+            release-dist/unbound-installer-windows-x64.zip \
+            release-dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: 输出发版摘要
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          IS_DRY_RUN: ${{ needs.prepare-release.outputs.is_dry_run }}
+          IS_DRAFT: ${{ needs.prepare-release.outputs.is_draft }}
+          IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          ARTIFACT_NAME: ${{ needs.prepare-release.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          MODE="published"
+          if [ "$IS_DRY_RUN" = "true" ]; then
+            MODE="dry-run（仅 Workflow Artifact，未创建 Tag/Release）"
+          elif [ "$IS_DRAFT" = "true" ]; then
+            MODE="draft（草稿 Release）"
+          fi
+          {
+            echo "## unbound-installer 发版结果"
+            echo ""
+            echo "- **Tag**: \`${TAG}\`"
+            echo "- **模式**: ${MODE}"
+            echo "- **Prerelease**: \`${IS_PRE}\`"
+            echo "- **Workflow Artifact**: \`${ARTIFACT_NAME}\`"
+            echo ""
+            echo "### SHA256SUMS.txt"
+            echo ""
+            echo '```text'
+            cat release-dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
