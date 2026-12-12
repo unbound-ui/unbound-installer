@@ -91,11 +91,19 @@ struct MockState {
     files: BTreeMap<PathBuf, Vec<u8>>,
     dirs: BTreeSet<PathBuf>,
     permission_denied_paths: BTreeSet<PathBuf>,
+    locked_paths: BTreeSet<PathBuf>,
     symlinks: BTreeSet<PathBuf>,
     available_disk_space: u64,
     is_elevated: bool,
     current_executable: PathBuf,
     registry: BTreeMap<RegistryKey, RegistryValue>,
+    registry_keys: BTreeSet<(u8, String)>,
+    reboot_delete_paths: Vec<PathBuf>,
+    reboot_delete_access_denied: bool,
+    self_delete_calls: Vec<(PathBuf, PathBuf)>,
+    spawned_detached: Vec<ExecutedCommand>,
+    waited_pids: Vec<u32>,
+    orphan_cleanup_calls: Vec<PathBuf>,
     arp_entries: BTreeMap<(u8, String), ArpEntry>,
     shortcuts: BTreeMap<PathBuf, ShortcutRequest>,
     path_entries: HashMap<InstallScope, Vec<PathBuf>>,
@@ -150,11 +158,19 @@ impl MockState {
             files,
             dirs,
             permission_denied_paths: BTreeSet::new(),
+            locked_paths: BTreeSet::new(),
             symlinks: BTreeSet::new(),
             available_disk_space: DEFAULT_DISK_SPACE_BYTES,
             is_elevated: false,
             current_executable: current_exe,
             registry: BTreeMap::new(),
+            registry_keys: BTreeSet::new(),
+            reboot_delete_paths: Vec::new(),
+            reboot_delete_access_denied: false,
+            self_delete_calls: Vec::new(),
+            spawned_detached: Vec::new(),
+            waited_pids: Vec::new(),
+            orphan_cleanup_calls: Vec::new(),
             arp_entries: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             path_entries,
@@ -438,6 +454,66 @@ impl MockSystemAdapter {
     pub fn relaunch_calls(&self) -> Vec<Vec<String>> {
         self.lock().relaunch_calls.clone()
     }
+
+    /// 标记指定路径模拟被外部进程锁定（删除时返回 PermissionDenied）。
+    pub fn add_locked_path(&self, path: impl AsRef<Path>) {
+        let mut state = self.lock();
+        let norm = normalize_path(path.as_ref());
+        state.locked_paths.insert(norm);
+    }
+
+    /// 配置 `schedule_delete_on_reboot` 是否模拟非管理员 `ERROR_ACCESS_DENIED` 返回 `Ok(false)`。
+    pub fn set_reboot_delete_access_denied(&self, denied: bool) {
+        self.lock().reboot_delete_access_denied = denied;
+    }
+
+    /// 预置已存在的注册表子键（不含任何值，用于测试安装前已存在的父键不被误记为新建键）。
+    pub fn seed_registry_key(&self, hive: RegistryHive, scope: InstallScope, subkey: &str) {
+        let mut state = self.lock();
+        let hive_id = resolve_mock_hive_id(hive, scope);
+        for level in collect_mock_registry_chain(subkey) {
+            state.registry_keys.insert((hive_id, level));
+        }
+    }
+
+    /// 查询当前内存注册表中指定子键是否存在。
+    #[must_use]
+    pub fn has_registry_key(&self, hive: RegistryHive, scope: InstallScope, subkey: &str) -> bool {
+        let state = self.lock();
+        let hive_id = resolve_mock_hive_id(hive, scope);
+        let norm = normalize_registry_subkey(subkey).to_ascii_lowercase();
+        state.registry_keys.contains(&(hive_id, norm))
+    }
+
+    /// 返回所有登记为下次重启删除的路径列表。
+    #[must_use]
+    pub fn reboot_delete_paths(&self) -> Vec<PathBuf> {
+        self.lock().reboot_delete_paths.clone()
+    }
+
+    /// 返回所有 `schedule_self_delete` 调用记录 `(exe_path, install_dir)`。
+    #[must_use]
+    pub fn self_delete_calls(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.lock().self_delete_calls.clone()
+    }
+
+    /// 返回所有通过 `spawn_detached` 拉起的后台进程记录。
+    #[must_use]
+    pub fn spawned_detached(&self) -> Vec<ExecutedCommand> {
+        self.lock().spawned_detached.clone()
+    }
+
+    /// 返回所有通过 `wait_for_process_exit` 等待过的 PID 列表。
+    #[must_use]
+    pub fn waited_pids(&self) -> Vec<u32> {
+        self.lock().waited_pids.clone()
+    }
+
+    /// 返回所有通过 `schedule_orphan_self_cleanup` 登记自清理的路径列表。
+    #[must_use]
+    pub fn orphan_cleanup_calls(&self) -> Vec<PathBuf> {
+        self.lock().orphan_cleanup_calls.clone()
+    }
 }
 
 impl SystemAdapter for MockSystemAdapter {
@@ -521,6 +597,16 @@ impl SystemAdapter for MockSystemAdapter {
         let mut state = self.lock();
         state.check_operation_fault("remove_dir_all")?;
         let norm = normalize_path(path);
+        if state
+            .locked_paths
+            .iter()
+            .any(|locked| locked == &norm || path_is_strict_descendant(locked, &norm))
+        {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("directory contains locked entry: {}", norm.display()),
+            )));
+        }
         state
             .files
             .retain(|p, _| p != &norm && !path_is_strict_descendant(p, &norm));
@@ -607,6 +693,12 @@ impl SystemAdapter for MockSystemAdapter {
         let mut state = self.lock();
         state.check_operation_fault("remove_file")?;
         let norm = normalize_path(path);
+        if state.locked_paths.contains(&norm) {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("file is locked by another process: {}", norm.display()),
+            )));
+        }
         if state.files.remove(&norm).is_none() {
             return Err(InstallerError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -771,6 +863,10 @@ impl SystemAdapter for MockSystemAdapter {
             }
         }
 
+        let hive_id = resolve_mock_hive_id(hive, scope);
+        for level in collect_mock_registry_chain(subkey) {
+            state.registry_keys.insert((hive_id, level));
+        }
         let key = RegistryKey::new(hive, scope, subkey, value_name);
         state.registry.insert(key, value.clone());
         Ok(())
@@ -805,10 +901,53 @@ impl SystemAdapter for MockSystemAdapter {
         };
         let norm_subkey = normalize_registry_subkey(subkey);
         let prefix = format!("{norm_subkey}\\");
+        let norm_lower = norm_subkey.to_ascii_lowercase();
+        let prefix_lower = format!("{norm_lower}\\");
         state.registry.retain(|k, _| {
             !(k.hive == hive_id && (k.subkey == norm_subkey || k.subkey.starts_with(&prefix)))
         });
+        state.registry_keys.retain(|(h, k)| {
+            !(*h == hive_id && (k == &norm_lower || k.starts_with(&prefix_lower)))
+        });
         Ok(())
+    }
+
+    fn registry_key_exists(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("registry_key_exists")?;
+        let hive_id = resolve_mock_hive_id(hive, scope);
+        let norm = normalize_registry_subkey(subkey).to_ascii_lowercase();
+        Ok(state.registry_keys.contains(&(hive_id, norm)))
+    }
+
+    fn delete_registry_key_if_empty(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("delete_registry_key_if_empty")?;
+        let hive_id = resolve_mock_hive_id(hive, scope);
+        let norm = normalize_registry_subkey(subkey).to_ascii_lowercase();
+        let child_prefix = format!("{norm}\\");
+        let has_values = state
+            .registry
+            .keys()
+            .any(|k| k.hive == hive_id && k.subkey.to_ascii_lowercase() == norm);
+        let has_subkeys = state
+            .registry_keys
+            .iter()
+            .any(|(h, k)| *h == hive_id && k.starts_with(&child_prefix));
+        if has_values || has_subkeys {
+            return Ok(false);
+        }
+        Ok(state.registry_keys.remove(&(hive_id, norm)))
     }
 
     fn register_arp(&self, entry: &ArpEntry) -> Result<()> {
@@ -1017,6 +1156,50 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(removed)
     }
 
+    fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("schedule_self_delete")?;
+        state
+            .self_delete_calls
+            .push((normalize_path(exe_path), normalize_path(install_dir)));
+        Ok(())
+    }
+
+    fn schedule_delete_on_reboot(&self, path: &Path) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("schedule_delete_on_reboot")?;
+        if state.reboot_delete_access_denied {
+            return Ok(false);
+        }
+        state.reboot_delete_paths.push(normalize_path(path));
+        Ok(true)
+    }
+
+    fn wait_for_process_exit(&self, pid: u32, _timeout_ms: u32) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("wait_for_process_exit")?;
+        state.waited_pids.push(pid);
+        Ok(())
+    }
+
+    fn spawn_detached(&self, program: &Path, args: &[String], working_dir: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("spawn_detached")?;
+        state.spawned_detached.push(ExecutedCommand {
+            program: normalize_path(program).to_string_lossy().into_owned(),
+            args: args.to_vec(),
+            working_dir: Some(normalize_path(working_dir)),
+        });
+        Ok(())
+    }
+
+    fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("schedule_orphan_self_cleanup")?;
+        state.orphan_cleanup_calls.push(normalize_path(exe_path));
+        Ok(())
+    }
+
     fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
         Ok(self.scan_size_report(path, exclude).bytes)
     }
@@ -1154,4 +1337,29 @@ fn scope_id(scope: InstallScope) -> u8 {
         InstallScope::PerUser => 0,
         InstallScope::PerMachine => 1,
     }
+}
+
+/// 解析模拟注册表根键编号（0=HKCU，1=HKLM）。
+fn resolve_mock_hive_id(hive: RegistryHive, scope: InstallScope) -> u8 {
+    match hive.resolve(scope) {
+        RegistryHive::CurrentUser | RegistryHive::AutoScope => 0,
+        RegistryHive::LocalMachine => 1,
+    }
+}
+
+/// 将注册表子键拆分为由浅到深的小写祖先键集合。
+fn collect_mock_registry_chain(subkey: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = String::new();
+    for segment in normalize_registry_subkey(subkey)
+        .split('\\')
+        .filter(|s| !s.is_empty())
+    {
+        if !current.is_empty() {
+            current.push('\\');
+        }
+        current.push_str(&segment.to_ascii_lowercase());
+        chain.push(current.clone());
+    }
+    chain
 }

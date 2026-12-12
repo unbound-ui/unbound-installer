@@ -76,6 +76,12 @@ pub struct RuntimeCliArgs {
     pub help: bool,
     /// 打印版本信息并退出。
     pub version: bool,
+    /// 内部卸载接力参数（原卸载进程 PID 与原卸载器路径）。
+    pub uninstall_relay: Option<(u32, PathBuf)>,
+    /// 内部孤儿清理参数（原卸载进程 PID 与待删除孤儿文件路径）。
+    pub cleanup_orphan: Option<(u32, PathBuf)>,
+    /// 内部孤儿清理附带尝试删除的空安装目录路径（用于跨卷回退场景）。
+    pub cleanup_dir: Option<PathBuf>,
 }
 
 impl RuntimeCliArgs {
@@ -123,6 +129,22 @@ impl RuntimeCliArgs {
                     let val = next_value(&mut iter, "--package")?;
                     parsed.package = Some(PathBuf::from(val));
                 }
+                "--uninstall-relay" => {
+                    let pid_raw = next_value(&mut iter, "--uninstall-relay")?;
+                    let pid = parse_pid(&pid_raw.to_string_lossy(), "--uninstall-relay")?;
+                    let orig_exe = next_value(&mut iter, "--uninstall-relay")?;
+                    parsed.uninstall_relay = Some((pid, PathBuf::from(orig_exe)));
+                }
+                "--cleanup-orphan" => {
+                    let pid_raw = next_value(&mut iter, "--cleanup-orphan")?;
+                    let pid = parse_pid(&pid_raw.to_string_lossy(), "--cleanup-orphan")?;
+                    let target = next_value(&mut iter, "--cleanup-orphan")?;
+                    parsed.cleanup_orphan = Some((pid, PathBuf::from(target)));
+                }
+                "--cleanup-dir" => {
+                    let val = next_value(&mut iter, "--cleanup-dir")?;
+                    parsed.cleanup_dir = Some(PathBuf::from(val));
+                }
                 other => {
                     if let Some(val) = other.strip_prefix("--dir=") {
                         if val.is_empty() {
@@ -149,6 +171,13 @@ impl RuntimeCliArgs {
                             ));
                         }
                         parsed.package = Some(PathBuf::from(val));
+                    } else if let Some(val) = other.strip_prefix("--cleanup-dir=") {
+                        if val.is_empty() {
+                            return Err(InstallerError::InvalidArguments(
+                                "--cleanup-dir requires a non-empty path".to_owned(),
+                            ));
+                        }
+                        parsed.cleanup_dir = Some(PathBuf::from(val));
                     } else {
                         return Err(InstallerError::InvalidArguments(format!(
                             "unknown argument: {other}"
@@ -236,4 +265,13 @@ fn parse_components(value: &str) -> Result<Vec<String>> {
         ));
     }
     Ok(items)
+}
+
+/// 解析无符号进程 ID 参数。
+fn parse_pid(value: &str, flag: &str) -> Result<u32> {
+    value.trim().parse::<u32>().map_err(|_| {
+        InstallerError::InvalidArguments(format!(
+            "option {flag} requires a valid numeric process id, got '{value}'"
+        ))
+    })
 }

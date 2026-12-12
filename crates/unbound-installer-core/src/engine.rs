@@ -11,13 +11,14 @@ use crate::error::{InstallerError, Result};
 use crate::journal::{JournalEntry, TransactionJournal};
 use crate::manifest::{ComponentSpec, HookCommand, InstallScope, InstallerManifest, ScopePolicy};
 use crate::receipt::{
-    InstallReceipt, ReceiptFileAssociation, ReceiptManifestSnapshot, ReceiptRegistryEntry,
+    InstallReceipt, ReceiptCreatedRegistryKey, ReceiptFileAssociation, ReceiptManifestSnapshot,
+    ReceiptRegistryEntry,
 };
 use crate::step::{CustomStep, CustomStepPhase, StepContext};
 use crate::storage::{
-    CleanupPolicy, ResolvedStoragePath, StorageCategory, glob_matches, is_safe_cleanup_path,
-    is_scoped_match_glob, is_shared_namespace_path, load_storage_pointer_file, merge_storage_paths,
-    resolve_storage_paths,
+    CleanupPolicy, ResolvedStoragePath, StorageCategory, glob_matches, is_protected_registry_key,
+    is_safe_cleanup_path, is_scoped_match_glob, is_shared_namespace_path,
+    load_storage_pointer_file, merge_storage_paths, resolve_storage_paths,
 };
 use crate::traits::{
     ArpEntry, CancellationToken, FileAssociationRequest, InstallProgress, InstallStage,
@@ -702,10 +703,15 @@ impl<'a> InstallEngine<'a> {
         );
 
         match tx_result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 journal.cleanup_backups(self.sys);
-                if self.sys.is_dir(&backup_root) {
-                    let _ = self.sys.remove_dir_all(&backup_root);
+                if self.sys.is_dir(&backup_root)
+                    && let Err(err) = self.sys.remove_dir_all(&backup_root)
+                {
+                    outcome.warnings.push(format!(
+                        "failed to clean up backup directory '{}': {err}",
+                        backup_root.display()
+                    ));
                 }
                 progress.on_progress(InstallProgress::new(
                     InstallStage::Completed,
@@ -733,8 +739,18 @@ impl<'a> InstallEngine<'a> {
                 };
                 let _diagnostics =
                     journal.rollback_with_steps(self.sys, &self.custom_steps, Some(&rollback_ctx));
-                if self.sys.is_dir(&backup_root) {
-                    let _ = self.sys.remove_dir_all(&backup_root);
+                if self.sys.is_dir(&backup_root)
+                    && let Err(cleanup_err) = self.sys.remove_dir_all(&backup_root)
+                {
+                    progress.on_progress(InstallProgress::new(
+                        InstallStage::RollingBack,
+                        0,
+                        format!(
+                            "Failed to clean temporary rollback backup '{}': {cleanup_err}",
+                            backup_root.display()
+                        ),
+                        None,
+                    ));
                 }
                 Err(err)
             }
@@ -1081,8 +1097,16 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 7：写入自定义注册表条目。
+        // 阶段 7：写入自定义注册表条目并记录本次实际新建的子键链。
         let mut written_registry: Vec<ReceiptRegistryEntry> = Vec::new();
+        let mut created_registry_keys: Vec<ReceiptCreatedRegistryKey> = existing_receipt
+            .map(|r| r.created_registry_keys.clone())
+            .unwrap_or_default();
+        let mut recorded_reg_keys: HashSet<(crate::manifest::RegistryHive, String)> =
+            created_registry_keys
+                .iter()
+                .map(|k| (k.hive, normalize_registry_subkey_key(&k.subkey)))
+                .collect();
         if !manifest.registry_entries.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::WritingRegistry,
@@ -1097,6 +1121,25 @@ impl<'a> InstallEngine<'a> {
                 }
                 let resolved_hive = reg.hive.resolve(request.scope);
                 let subkey = expand_template(&reg.subkey, &var_ctx, self.sys);
+                for ancestor in collect_registry_subkey_chain(&subkey) {
+                    if is_protected_registry_key(&ancestor) {
+                        continue;
+                    }
+                    let key_id = (resolved_hive, normalize_registry_subkey_key(&ancestor));
+                    if recorded_reg_keys.contains(&key_id) {
+                        continue;
+                    }
+                    if !self
+                        .sys
+                        .registry_key_exists(resolved_hive, request.scope, &ancestor)?
+                    {
+                        recorded_reg_keys.insert(key_id);
+                        created_registry_keys.push(ReceiptCreatedRegistryKey {
+                            hive: resolved_hive,
+                            subkey: ancestor,
+                        });
+                    }
+                }
                 let previous = self.sys.read_registry(
                     resolved_hive,
                     request.scope,
@@ -1195,7 +1238,15 @@ impl<'a> InstallEngine<'a> {
                 } else if !backed_up_originals.contains(&target_uninstaller) {
                     journal.record(JournalEntry::CreatedFile(target_uninstaller.clone()));
                 }
-                self.sys.copy_file(&current_exe, &target_uninstaller)?;
+                if let Some(stub_len) = payload.stub_size_bytes()
+                    && stub_len > 0
+                    && self.sys.scan_size_report(&current_exe, &[]).bytes > stub_len
+                {
+                    self.sys
+                        .copy_file_prefix(&current_exe, &target_uninstaller, stub_len)?;
+                } else {
+                    self.sys.copy_file(&current_exe, &target_uninstaller)?;
+                }
             }
 
             // 通过 PathOwnershipBudget 去重计算安装目录（排除临时备份目录）+ 全部存储路径与指针路径的总占用字节。
@@ -1322,7 +1373,7 @@ impl<'a> InstallEngine<'a> {
             path_entries: added_path_entries,
             file_associations: registered_assocs,
             registry_entries: written_registry,
-            created_registry_keys: Vec::new(),
+            created_registry_keys,
             arp_registered,
             uninstaller_path,
             owns_install_dir,
@@ -1378,14 +1429,15 @@ impl<'a> InstallEngine<'a> {
         })
     }
 
-    /// 执行卸载流程：读取安装收据，依次清理快捷方式、PATH、文件关联、注册表、ARP、文件与空目录。
+    /// 执行卸载流程：读取安装收据与完整清单快照，依次清理快捷方式与空开始菜单子目录、
+    /// PATH、文件关联、注册表值与变空子键、主/跨作用域 ARP、已安装文件、通配符残留、
+    /// 8 类存储路径与运行期指针路径、`owns_install_dir` 安全清空及无吞错自删。
     fn execute_uninstall(
         &self,
         request: &InstallRequest,
         progress: &dyn ProgressSink,
         cancel: &CancellationToken,
     ) -> Result<InstallOutcome> {
-        let manifest = &request.manifest;
         progress.on_progress(InstallProgress::new(
             InstallStage::Preflight,
             5,
@@ -1394,11 +1446,17 @@ impl<'a> InstallEngine<'a> {
         ));
         cancel.check()?;
 
-        let install_dir =
-            self.resolve_install_dir(manifest, request.scope, request.install_dir.as_deref());
+        let install_dir = self.resolve_install_dir(
+            &request.manifest,
+            request.scope,
+            request.install_dir.as_deref(),
+        );
         let Some(receipt) = InstallReceipt::load_from_adapter(self.sys, &install_dir)? else {
             return Err(InstallerError::NotInstalled(install_dir));
         };
+
+        // 若收据内嵌完整清单快照，补齐进程检测与卸载钩子，确保纯 Stub 无载荷卸载行为与完整包一致。
+        let effective_manifest = merge_manifest_with_receipt_snapshot(&request.manifest, &receipt);
 
         self.check_elevation(
             receipt.scope,
@@ -1406,7 +1464,7 @@ impl<'a> InstallEngine<'a> {
             &request.elevation_args,
         )?;
         self.check_running_processes(
-            manifest,
+            &effective_manifest,
             request.force,
             request.close_running_processes,
             progress,
@@ -1432,12 +1490,12 @@ impl<'a> InstallEngine<'a> {
             });
         }
 
-        let var_ctx = VarContext::from_manifest(manifest, Some(install_dir.clone()));
+        let var_ctx = VarContext::from_manifest(&effective_manifest, Some(install_dir.clone()));
         let mut warnings = Vec::new();
         let mut removed_files = Vec::new();
 
         // Pre-uninstall hooks。
-        if !manifest.hooks.pre_uninstall.is_empty() {
+        if !effective_manifest.hooks.pre_uninstall.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPreHooks,
                 15,
@@ -1445,7 +1503,7 @@ impl<'a> InstallEngine<'a> {
                 None,
             ));
             self.run_hooks(
-                &manifest.hooks.pre_uninstall,
+                &effective_manifest.hooks.pre_uninstall,
                 &var_ctx,
                 cancel,
                 &mut warnings,
@@ -1469,10 +1527,46 @@ impl<'a> InstallEngine<'a> {
         ));
         cancel.check()?;
 
-        // 1. 删除快捷方式。
+        // 1. 删除快捷方式，并回收变空的开始菜单应用子目录。
+        let mut shortcut_parents: Vec<PathBuf> = Vec::new();
         for shortcut in &receipt.shortcuts {
-            if self.sys.path_exists(shortcut) {
-                self.sys.remove_shortcut(shortcut)?;
+            if self.sys.path_exists(shortcut)
+                && let Err(err) = self.sys.remove_shortcut(shortcut)
+            {
+                warnings.push(format!(
+                    "failed to remove shortcut '{}': {err}",
+                    shortcut.display()
+                ));
+            }
+            if let Some(parent) = shortcut.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                shortcut_parents.push(parent.to_path_buf());
+            }
+        }
+        shortcut_parents.sort();
+        shortcut_parents.dedup();
+        for parent in shortcut_parents {
+            if is_start_menu_app_subfolder(&parent)
+                && is_safe_cleanup_path(&parent, self.sys)
+                && !is_shared_namespace_path(&parent)
+                && self.sys.is_dir(&parent)
+            {
+                match self.sys.list_dir_entries(&parent) {
+                    Ok(entries) if entries.is_empty() => {
+                        if let Err(err) = self.sys.remove_dir(&parent) {
+                            warnings.push(format!(
+                                "failed to prune empty Start Menu folder '{}': {err}",
+                                parent.display()
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => warnings.push(format!(
+                        "failed to inspect Start Menu folder '{}': {err}",
+                        parent.display()
+                    )),
+                }
             }
         }
 
@@ -1494,35 +1588,81 @@ impl<'a> InstallEngine<'a> {
             env_changed = true;
         }
 
-        // 4. 删除自定义注册表值。
+        // 4. 删除自定义注册表值，并按由深到浅逆序删除变空的 created_registry_keys（受系统公共键边界保护）。
         for reg in &receipt.registry_entries {
-            self.sys.delete_registry_value(
+            if let Err(err) = self.sys.delete_registry_value(
                 reg.hive,
                 receipt.scope,
                 &reg.subkey,
                 &reg.value_name,
-            )?;
+            ) {
+                warnings.push(format!(
+                    "failed to delete registry value '{}\\{}': {err}",
+                    reg.subkey, reg.value_name
+                ));
+            }
+        }
+        let mut created_keys = receipt.created_registry_keys.clone();
+        created_keys.sort_by(|a, b| {
+            let depth_a = a
+                .subkey
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .count();
+            let depth_b = b
+                .subkey
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .count();
+            depth_b.cmp(&depth_a).then_with(|| a.subkey.cmp(&b.subkey))
+        });
+        let mut visited_reg_keys: HashSet<(crate::manifest::RegistryHive, String)> = HashSet::new();
+        for key in created_keys {
+            if is_protected_registry_key(&key.subkey) {
+                continue;
+            }
+            let dedup_id = (key.hive, normalize_registry_subkey_key(&key.subkey));
+            if !visited_reg_keys.insert(dedup_id) {
+                continue;
+            }
+            if let Err(err) =
+                self.sys
+                    .delete_registry_key_if_empty(key.hive, receipt.scope, &key.subkey)
+            {
+                warnings.push(format!(
+                    "failed to prune empty registry key '{}': {err}",
+                    key.subkey
+                ));
+            }
         }
 
-        // 5. 注销 ARP 入口。
+        // 5. 注销主作用域 ARP 入口，并清理另一作用域同安装目录的历史残留 ARP 条目。
         if receipt.arp_registered {
             self.sys.unregister_arp(&receipt.app_id, receipt.scope)?;
         }
-
-        // 6. 删除已安装业务文件与收据文件。
-        for file_path in &receipt.installed_files {
-            cancel.check()?;
-            if self.sys.path_exists(file_path) {
-                self.sys.remove_file(file_path)?;
-                removed_files.push(file_path.clone());
+        let alt_scope = match receipt.scope {
+            InstallScope::PerUser => InstallScope::PerMachine,
+            InstallScope::PerMachine => InstallScope::PerUser,
+        };
+        match self.sys.find_installed_location(&receipt.app_id, alt_scope) {
+            Ok(Some(alt_location))
+                if paths_equivalent_case_insensitive(&alt_location, &install_dir) =>
+            {
+                if let Err(err) = self.sys.unregister_arp(&receipt.app_id, alt_scope) {
+                    warnings.push(format!(
+                        "failed to clean up stale cross-scope ARP entry ({alt_scope:?}) for '{}': {err}",
+                        receipt.app_id
+                    ));
+                }
             }
-        }
-        let receipt_path = InstallReceipt::receipt_path(&install_dir);
-        if self.sys.path_exists(&receipt_path) {
-            self.sys.remove_file(&receipt_path)?;
+            Ok(_) => {}
+            Err(err) => warnings.push(format!(
+                "failed to probe cross-scope ARP entry ({alt_scope:?}) for '{}': {err}",
+                receipt.app_id
+            )),
         }
 
-        // 7. 合并静态收据存储路径与运行期指针文件发现的自定义路径，按两档开关与策略安全清理。
+        // 6. 合并静态收据存储路径与运行期指针文件发现的自定义路径，并识别需要保留的嵌套目录。
         let merged_storage = if let Some(ptr_path) = &receipt.storage_pointer_file {
             let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
             warnings.extend(loaded.warnings);
@@ -1530,6 +1670,85 @@ impl<'a> InstallEngine<'a> {
         } else {
             receipt.storage_paths.clone()
         };
+        let to_preserve = collect_preserved_storage_dirs(
+            &merged_storage,
+            request.remove_cache,
+            request.remove_data,
+        );
+
+        // 7. 删除已安装业务文件与收据文件（遇外部锁降级 MoveFileExW 重启删除并上报 warnings）。
+        for file_path in &receipt.installed_files {
+            cancel.check()?;
+            if self.sys.path_exists(file_path)
+                && remove_file_with_reboot_fallback(self.sys, file_path, &mut warnings)?
+            {
+                removed_files.push(file_path.clone());
+            }
+        }
+        let receipt_path = InstallReceipt::receipt_path(&install_dir);
+        if self.sys.path_exists(&receipt_path) {
+            let _removed =
+                remove_file_with_reboot_fallback(self.sys, &receipt_path, &mut warnings)?;
+        }
+
+        // 8. 清理匹配 install_dir_cleanup_globs 的安装目录更新器/运行期残留。
+        let mut cleanup_globs: Vec<String> = receipt.install_dir_cleanup_globs.clone();
+        for glob in &effective_manifest.install.install_dir_cleanup_globs {
+            if !cleanup_globs.iter().any(|g| g.eq_ignore_ascii_case(glob)) {
+                cleanup_globs.push(glob.clone());
+            }
+        }
+        if !cleanup_globs.is_empty() && self.sys.is_dir(&install_dir) {
+            match self.sys.list_dir_entries(&install_dir) {
+                Ok(entries) => {
+                    for entry_path in entries {
+                        cancel.check()?;
+                        if receipt
+                            .uninstaller_path
+                            .as_ref()
+                            .is_some_and(|u| paths_equivalent_case_insensitive(&entry_path, u))
+                        {
+                            continue;
+                        }
+                        if to_preserve
+                            .iter()
+                            .any(|p| crate::traits::path_is_within(&entry_path, p))
+                        {
+                            continue;
+                        }
+                        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let matched = cleanup_globs
+                            .iter()
+                            .any(|pat| is_scoped_match_glob(pat) && glob_matches(pat, name));
+                        if !matched {
+                            continue;
+                        }
+                        if self.sys.is_dir(&entry_path) {
+                            remove_dir_all_with_reboot_fallback(
+                                self.sys,
+                                &entry_path,
+                                cancel,
+                                &mut warnings,
+                            )?;
+                        } else if remove_file_with_reboot_fallback(
+                            self.sys,
+                            &entry_path,
+                            &mut warnings,
+                        )? {
+                            removed_files.push(entry_path);
+                        }
+                    }
+                }
+                Err(err) => warnings.push(format!(
+                    "failed to list install directory '{}' for cleanup globs: {err}",
+                    install_dir.display()
+                )),
+            }
+        }
+
+        // 9. 按两档开关与策略安全清理 8 类存储路径及运行期指针路径。
         remove_storage_paths(
             self.sys,
             &merged_storage,
@@ -1539,64 +1758,129 @@ impl<'a> InstallEngine<'a> {
             &mut warnings,
         )?;
 
-        // 8. 尝试删除自包含卸载器副本；若当前进程即该卸载器导致文件被锁则安排退出后延迟自删。
+        // 10. 尝试删除自包含卸载器副本；若当前进程即该卸载器则延迟至收尾执行同卷重命名自删。
         let mut deferred_self_uninstaller: Option<PathBuf> = None;
         if let Some(uninstaller) = &receipt.uninstaller_path
             && self.sys.path_exists(uninstaller)
         {
-            match self.sys.remove_file(uninstaller) {
-                Ok(()) => removed_files.push(uninstaller.clone()),
-                Err(err) => {
-                    let is_self_exe =
-                        self.sys.current_executable().ok().is_some_and(|cur| {
-                            paths_equivalent_case_insensitive(uninstaller, &cur)
-                        });
-                    if is_self_exe {
-                        deferred_self_uninstaller = Some(uninstaller.clone());
-                        warnings.push(format!(
-                            "deferred removal of running uninstaller '{}': {err}",
-                            uninstaller.display()
-                        ));
-                    } else {
-                        return Err(err);
+            let is_self_exe = self
+                .sys
+                .current_executable()
+                .ok()
+                .is_some_and(|cur| paths_equivalent_case_insensitive(uninstaller, &cur));
+            if is_self_exe {
+                deferred_self_uninstaller = Some(uninstaller.clone());
+            } else if remove_file_with_reboot_fallback(self.sys, uninstaller, &mut warnings)? {
+                removed_files.push(uninstaller.clone());
+            }
+        }
+
+        // 11. 按 owns_install_dir 策略安全清理安装目录内剩余文件与空目录（零吞错）。
+        let mut preserve_in_install_dir = to_preserve.clone();
+        if let Some(self_exe) = &deferred_self_uninstaller {
+            preserve_in_install_dir.push(self_exe.clone());
+        }
+
+        if receipt.owns_install_dir {
+            if is_safe_cleanup_path(&install_dir, self.sys)
+                && !is_shared_namespace_path(&install_dir)
+            {
+                if self.sys.is_dir(&install_dir) {
+                    remove_entries_preserving_nested(
+                        self.sys,
+                        &install_dir,
+                        &preserve_in_install_dir,
+                        cancel,
+                        &mut warnings,
+                    )?;
+                }
+            } else {
+                warnings.push(format!(
+                    "blocked unsafe recursive cleanup of install directory '{}'",
+                    install_dir.display()
+                ));
+            }
+        } else {
+            // 非独占安装目录：仅按由深到浅保守清理已安装文件的空父目录，并上报非空残留告警。
+            let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+            for file_path in &receipt.installed_files {
+                let mut cur = file_path.parent();
+                while let Some(dir) = cur {
+                    if !dir.starts_with(&install_dir) || dir == install_dir {
+                        break;
+                    }
+                    candidate_dirs.push(dir.to_path_buf());
+                    cur = dir.parent();
+                }
+            }
+            candidate_dirs.sort_by(|a, b| {
+                b.components()
+                    .count()
+                    .cmp(&a.components().count())
+                    .then_with(|| a.cmp(b))
+            });
+            candidate_dirs.dedup();
+            for dir in candidate_dirs {
+                if self.sys.is_dir(&dir) {
+                    match self.sys.list_dir_entries(&dir) {
+                        Ok(entries) if entries.is_empty() => {
+                            if let Err(err) = self.sys.remove_dir(&dir) {
+                                warnings.push(format!(
+                                    "failed to remove empty directory '{}': {err}",
+                                    dir.display()
+                                ));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => warnings.push(format!(
+                            "failed to inspect directory '{}': {err}",
+                            dir.display()
+                        )),
                     }
                 }
             }
-        }
-
-        // 9. 沿全部祖先目录（含 runtime/ 等中间空目录直至安装根目录）按由深到浅顺序清理空目录。
-        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-        for file_path in &receipt.installed_files {
-            let mut cur = file_path.parent();
-            while let Some(dir) = cur {
-                if !dir.starts_with(&install_dir) {
-                    break;
+            if self.sys.is_dir(&install_dir)
+                && let Ok(remaining) = self.sys.list_dir_entries(&install_dir)
+            {
+                let unmanaged: Vec<PathBuf> = remaining
+                    .into_iter()
+                    .filter(|p| {
+                        !preserve_in_install_dir
+                            .iter()
+                            .any(|keep| crate::traits::path_is_within(p, keep))
+                    })
+                    .collect();
+                if !unmanaged.is_empty() {
+                    warnings.push(format!(
+                        "retained {} unmanaged item(s) in shared install directory '{}' (owns_install_dir=false)",
+                        unmanaged.len(),
+                        install_dir.display()
+                    ));
                 }
-                candidate_dirs.push(dir.to_path_buf());
-                if dir == install_dir {
-                    break;
-                }
-                cur = dir.parent();
-            }
-        }
-        candidate_dirs.push(install_dir.clone());
-        candidate_dirs.sort_by(|a, b| {
-            b.components()
-                .count()
-                .cmp(&a.components().count())
-                .then_with(|| a.cmp(b))
-        });
-        candidate_dirs.dedup();
-        for dir in candidate_dirs {
-            if dir.starts_with(&install_dir) && self.sys.is_dir(&dir) {
-                let _ = self.sys.remove_dir(&dir);
             }
         }
 
-        if let Some(uninstaller_exe) = deferred_self_uninstaller {
-            let _ = self
-                .sys
-                .schedule_self_delete(&uninstaller_exe, &install_dir);
+        // 若安装目录自身已空且无待保留目录/自删程序，同步删除安装根目录。
+        if deferred_self_uninstaller.is_none()
+            && self.sys.is_dir(&install_dir)
+            && is_safe_cleanup_path(&install_dir, self.sys)
+            && !is_shared_namespace_path(&install_dir)
+        {
+            match self.sys.list_dir_entries(&install_dir) {
+                Ok(entries) if entries.is_empty() => {
+                    if let Err(err) = self.sys.remove_dir(&install_dir) {
+                        warnings.push(format!(
+                            "failed to remove empty install directory '{}': {err}",
+                            install_dir.display()
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => warnings.push(format!(
+                    "failed to inspect install directory '{}': {err}",
+                    install_dir.display()
+                )),
+            }
         }
 
         if env_changed {
@@ -1604,7 +1888,7 @@ impl<'a> InstallEngine<'a> {
         }
 
         // Post-uninstall hooks。
-        if !manifest.hooks.post_uninstall.is_empty() {
+        if !effective_manifest.hooks.post_uninstall.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPostHooks,
                 90,
@@ -1612,7 +1896,7 @@ impl<'a> InstallEngine<'a> {
                 None,
             ));
             self.run_hooks(
-                &manifest.hooks.post_uninstall,
+                &effective_manifest.hooks.post_uninstall,
                 &var_ctx,
                 cancel,
                 &mut warnings,
@@ -1627,6 +1911,18 @@ impl<'a> InstallEngine<'a> {
             progress,
             cancel,
         )?;
+
+        // 12. 收尾阶段执行同卷重命名自删与同步删空目录（绝不静默吞错）。
+        if let Some(uninstaller_exe) = deferred_self_uninstaller
+            && let Err(err) = self
+                .sys
+                .schedule_self_delete(&uninstaller_exe, &install_dir)
+        {
+            warnings.push(format!(
+                "failed to schedule self-delete for '{}': {err}",
+                uninstaller_exe.display()
+            ));
+        }
 
         progress.on_progress(InstallProgress::new(
             InstallStage::Completed,
@@ -1746,7 +2042,7 @@ impl<'a> InstallEngine<'a> {
                 "Closing running applications",
                 Some(running.join(", ")),
             ));
-            let _ = self.sys.terminate_processes(&running)?;
+            let _terminated = self.sys.terminate_processes(&running)?;
             let still_running = self.sys.find_running_processes(&targets)?;
             if still_running.is_empty() || force {
                 return Ok(());
@@ -1845,6 +2141,234 @@ fn should_remove_storage_entry(
     }
 }
 
+/// 收集当前卸载勾选状态下需要保留的存储目录路径（用于嵌套保留与安装目录清空保护）。
+fn collect_preserved_storage_dirs(
+    entries: &[ResolvedStoragePath],
+    remove_cache: bool,
+    remove_data: bool,
+) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| {
+            !should_remove_storage_entry(entry, remove_cache, remove_data)
+                && entry.match_glob.is_none()
+                && !entry.path.as_os_str().is_empty()
+        })
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+/// 合并请求清单与收据内嵌的完整卸载快照，确保无载荷纯 Stub 卸载时进程检测、钩子与通配符规则不丢失。
+fn merge_manifest_with_receipt_snapshot(
+    manifest: &InstallerManifest,
+    receipt: &InstallReceipt,
+) -> InstallerManifest {
+    let mut merged = manifest.clone();
+    if let Some(snapshot) = &receipt.manifest_snapshot {
+        if !snapshot.publisher.trim().is_empty()
+            && (merged.app.publisher.trim().is_empty()
+                || merged.app.publisher == "Unknown Publisher")
+        {
+            merged.app.publisher = snapshot.publisher.clone();
+        }
+        if !snapshot.executable.trim().is_empty() {
+            merged.app.executable = snapshot.executable.clone();
+        }
+        for proc_name in &snapshot.running_processes {
+            if !merged
+                .install
+                .running_processes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(proc_name))
+            {
+                merged.install.running_processes.push(proc_name.clone());
+            }
+        }
+        if merged.hooks.pre_uninstall.is_empty() && !snapshot.hooks.pre_uninstall.is_empty() {
+            merged.hooks.pre_uninstall = snapshot.hooks.pre_uninstall.clone();
+        }
+        if merged.hooks.post_uninstall.is_empty() && !snapshot.hooks.post_uninstall.is_empty() {
+            merged.hooks.post_uninstall = snapshot.hooks.post_uninstall.clone();
+        }
+        for glob in &snapshot.install_dir_cleanup_globs {
+            if !merged
+                .install
+                .install_dir_cleanup_globs
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(glob))
+            {
+                merged.install.install_dir_cleanup_globs.push(glob.clone());
+            }
+        }
+    }
+    merged
+}
+
+/// 将注册表子键路径按从浅到深拆分为各级祖先链（不含空段）。
+fn collect_registry_subkey_chain(subkey: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = String::new();
+    for segment in subkey.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        if !current.is_empty() {
+            current.push('\\');
+        }
+        current.push_str(segment);
+        chain.push(current.clone());
+    }
+    chain
+}
+
+/// 规范化注册表子键字符串用于大小写不敏感去重比较。
+fn normalize_registry_subkey_key(subkey: &str) -> String {
+    subkey
+        .trim()
+        .replace('/', "\\")
+        .trim_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// 判断快捷方式父目录是否为开始菜单下的应用专属子目录（排除桌面与开始菜单根本身）。
+fn is_start_menu_app_subfolder(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if let Some(pos) = norm.find("/start menu/programs/") {
+        let rest = &norm[pos + "/start menu/programs/".len()..];
+        return !rest.is_empty();
+    }
+    if let Some(pos) = norm.find("/start_menu/") {
+        let rest = &norm[pos + "/start_menu/".len()..];
+        return !rest.is_empty();
+    }
+    false
+}
+
+/// 判断错误是否源于外部进程占用/共享违例/只读拒绝访问等文件锁场景。
+fn is_file_locked_error(err: &InstallerError) -> bool {
+    match err {
+        InstallerError::Io(io_err) => {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+            ) || matches!(io_err.raw_os_error(), Some(5 | 32 | 33))
+        }
+        InstallerError::System { detail, .. } => {
+            let lower = detail.to_ascii_lowercase();
+            lower.contains("sharing violation")
+                || lower.contains("access denied")
+                || lower.contains("being used by another process")
+                || lower.contains("locked")
+        }
+        _ => false,
+    }
+}
+
+/// 删除单个文件；遇外部进程占用时降级登记 `MOVEFILE_DELAY_UNTIL_REBOOT` 并将告警写入 `warnings`。
+fn remove_file_with_reboot_fallback(
+    sys: &dyn SystemAdapter,
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<bool> {
+    match sys.remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(InstallerError::Io(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(false)
+        }
+        Err(err) if is_file_locked_error(&err) => {
+            match sys.schedule_delete_on_reboot(path) {
+                Ok(true) => warnings.push(format!(
+                    "file '{}' is locked by another process; scheduled deletion on reboot ({err})",
+                    path.display()
+                )),
+                Ok(false) => warnings.push(format!(
+                    "file '{}' is locked by another process and could not be scheduled for reboot deletion without elevation ({err})",
+                    path.display()
+                )),
+                Err(reboot_err) => warnings.push(format!(
+                    "file '{}' is locked ({err}) and scheduling reboot deletion failed: {reboot_err}",
+                    path.display()
+                )),
+            }
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 经由 SystemAdapter 递归删除目录；遇外部锁时尽量删除其余条目并对被锁项登记重启删除兜底。
+fn remove_dir_all_with_reboot_fallback(
+    sys: &dyn SystemAdapter,
+    dir: &Path,
+    cancel: &CancellationToken,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if !sys.path_exists(dir) {
+        return Ok(());
+    }
+    match sys.remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if is_file_locked_error(&err) => {
+            // 整树删除遇到文件锁时降级为逐项清理，确保未锁定的兄弟文件被最大程度删净。
+            let entries = match sys.list_dir_entries(dir) {
+                Ok(list) => list,
+                Err(list_err) => {
+                    match sys.schedule_delete_on_reboot(dir) {
+                        Ok(true) => warnings.push(format!(
+                            "failed to list locked directory '{}' ({list_err}); scheduled deletion on reboot",
+                            dir.display()
+                        )),
+                        Ok(false) => warnings.push(format!(
+                            "failed to list locked directory '{}' ({list_err})",
+                            dir.display()
+                        )),
+                        Err(reboot_err) => warnings.push(format!(
+                            "failed to list locked directory '{}' ({list_err}) and reboot cleanup failed: {reboot_err}",
+                            dir.display()
+                        )),
+                    }
+                    return Ok(());
+                }
+            };
+            for child in entries {
+                cancel.check()?;
+                if sys.is_dir(&child) {
+                    remove_dir_all_with_reboot_fallback(sys, &child, cancel, warnings)?;
+                } else {
+                    let _removed = remove_file_with_reboot_fallback(sys, &child, warnings)?;
+                }
+            }
+            if sys.is_dir(dir)
+                && let Err(dir_err) = sys.remove_dir(dir)
+            {
+                match sys.schedule_delete_on_reboot(dir) {
+                    Ok(true) => warnings.push(format!(
+                        "directory '{}' could not be removed immediately; scheduled deletion on reboot ({dir_err})",
+                        dir.display()
+                    )),
+                    Ok(false) => warnings.push(format!(
+                        "directory '{}' could not be removed immediately ({dir_err})",
+                        dir.display()
+                    )),
+                    Err(reboot_err) => warnings.push(format!(
+                        "directory '{}' could not be removed ({dir_err}) and reboot cleanup failed: {reboot_err}",
+                        dir.display()
+                    )),
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "failed to remove directory '{}': {err}",
+                dir.display()
+            ));
+            Ok(())
+        }
+    }
+}
+
 /// 按策略安全清理强类型存储路径列表（100% 经由 SystemAdapter，支持嵌套保留、glob 定向删除与空父目录回收）。
 fn remove_storage_paths(
     sys: &dyn SystemAdapter,
@@ -1855,13 +2379,11 @@ fn remove_storage_paths(
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let mut to_remove: Vec<&ResolvedStoragePath> = Vec::new();
-    let mut to_preserve: Vec<PathBuf> = Vec::new();
+    let to_preserve = collect_preserved_storage_dirs(entries, remove_cache, remove_data);
 
     for entry in entries {
         if should_remove_storage_entry(entry, remove_cache, remove_data) {
             to_remove.push(entry);
-        } else if entry.match_glob.is_none() && !entry.path.as_os_str().is_empty() {
-            to_preserve.push(entry.path.clone());
         }
     }
 
@@ -1898,16 +2420,11 @@ fn remove_storage_paths(
                             {
                                 continue;
                             }
-                            let res = if sys.is_dir(&child) {
-                                sys.remove_dir_all(&child)
+                            if sys.is_dir(&child) {
+                                remove_dir_all_with_reboot_fallback(sys, &child, cancel, warnings)?;
                             } else {
-                                sys.remove_file(&child)
-                            };
-                            if let Err(err) = res {
-                                warnings.push(format!(
-                                    "failed to remove matched entry '{}': {err}",
-                                    child.display()
-                                ));
+                                let _removed =
+                                    remove_file_with_reboot_fallback(sys, &child, warnings)?;
                             }
                         }
                     }
@@ -1934,9 +2451,9 @@ fn remove_storage_paths(
             .any(|p| crate::traits::path_is_within(p, &entry.path));
         if !has_nested_preserve {
             if sys.is_dir(&entry.path) {
-                sys.remove_dir_all(&entry.path)?;
+                remove_dir_all_with_reboot_fallback(sys, &entry.path, cancel, warnings)?;
             } else {
-                sys.remove_file(&entry.path)?;
+                let _removed = remove_file_with_reboot_fallback(sys, &entry.path, warnings)?;
             }
         } else {
             remove_entries_preserving_nested(sys, &entry.path, &to_preserve, cancel, warnings)?;
@@ -1995,14 +2512,9 @@ fn remove_entries_preserving_nested(
         if is_ancestor_of_preserve && sys.is_dir(&path) {
             remove_entries_preserving_nested(sys, &path, preserve, cancel, warnings)?;
         } else if sys.is_dir(&path) {
-            if let Err(err) = sys.remove_dir_all(&path) {
-                warnings.push(format!(
-                    "failed to remove directory '{}': {err}",
-                    path.display()
-                ));
-            }
-        } else if let Err(err) = sys.remove_file(&path) {
-            warnings.push(format!("failed to remove file '{}': {err}", path.display()));
+            remove_dir_all_with_reboot_fallback(sys, &path, cancel, warnings)?;
+        } else {
+            let _removed = remove_file_with_reboot_fallback(sys, &path, warnings)?;
         }
     }
     Ok(())

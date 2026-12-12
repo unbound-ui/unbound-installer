@@ -173,55 +173,90 @@ impl InstallerRuntime {
         args: &RuntimeCliArgs,
         sys: Arc<dyn SystemAdapter>,
     ) -> Result<ExitCode> {
+        // 内部轻量孤儿清理模式：无需加载 UPKG 载荷或收据，等待原进程退出后直接删净目标文件与空目录。
+        if let Some((parent_pid, target_file)) = &args.cleanup_orphan {
+            return run_cleanup_orphan(
+                sys.as_ref(),
+                *parent_pid,
+                target_file,
+                args.cleanup_dir.as_deref(),
+            );
+        }
+
+        // 若当前为 GUI 卸载接力子进程，先等待原安装目录内的卸载进程退出释放文件句柄。
+        let relay_self_exe = if let Some((parent_pid, _original_exe)) = &args.uninstall_relay {
+            let _ = sys.wait_for_process_exit(*parent_pid, 15_000);
+            sys.current_executable().ok()
+        } else {
+            None
+        };
+
+        // GUI 模式从安装目录内直接启动卸载时，复制到 %TEMP% 拉起 UninstallRelay 接力进程并立即退出，
+        // 彻底避免运行中自身锁定 <install_dir>\uninstall.exe 与 <install_dir>。
+        if !args.silent
+            && args.uninstall_relay.is_none()
+            && let Some(install_dir) = detect_uninstall_launch(args, sys.as_ref())
+            && let Ok(current_exe) = sys.current_executable()
+            && unbound_installer_core::traits::path_is_within(&current_exe, &install_dir)
+        {
+            spawn_gui_uninstall_relay(args, sys.as_ref(), &current_exe, &install_dir)?;
+            return Ok(ExitCode::Success);
+        }
+
         let package_path = resolve_package_path(args, sys.as_ref())?;
         let (manifest, payload, fallback_dir) =
             load_runtime_context(package_path.as_deref(), args, sys.as_ref())?;
 
-        if args.silent {
-            return run_silent(
+        let result = if args.silent {
+            run_silent(
                 args,
                 sys.as_ref(),
                 manifest,
                 payload.as_deref(),
                 fallback_dir,
                 &self.custom_steps,
-            );
-        }
-
-        if let Some(custom_runner) = &self.gui_runner {
+            )
+        } else if let Some(custom_runner) = &self.gui_runner {
             let launch_ctx = build_launch_context(
                 args,
-                sys,
+                Arc::clone(&sys),
                 manifest,
                 payload,
                 fallback_dir,
                 self.custom_steps.clone(),
             )?;
-            return custom_runner(launch_ctx);
+            custom_runner(launch_ctx)
+        } else {
+            #[cfg(feature = "gui")]
+            {
+                let config = prepare_gui_launch_config_with_options(
+                    args,
+                    Arc::clone(&sys),
+                    manifest,
+                    payload,
+                    fallback_dir,
+                    self.custom_steps.clone(),
+                    self.wizard_extension.clone(),
+                    self.splash.clone(),
+                )?;
+                run_installer_gui(config)
+            }
+
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = (manifest, payload, fallback_dir);
+                Err(InstallerError::InvalidArguments(
+                    "GUI support is disabled (enable feature `gui`, register a custom GUI runner, or pass --silent)".to_owned(),
+                ))
+            }
+        };
+
+        // 接力子进程退出前安排自身 %TEMP% 临时副本清理（无论用户确认卸载还是取消）。
+        if let Some(self_exe) = relay_self_exe {
+            let _ = sys.schedule_orphan_self_cleanup(&self_exe);
         }
 
-        #[cfg(feature = "gui")]
-        {
-            let config = prepare_gui_launch_config_with_options(
-                args,
-                sys,
-                manifest,
-                payload,
-                fallback_dir,
-                self.custom_steps.clone(),
-                self.wizard_extension.clone(),
-                self.splash.clone(),
-            )?;
-            run_installer_gui(config)
-        }
-
-        #[cfg(not(feature = "gui"))]
-        {
-            let _ = (sys, manifest, payload, fallback_dir);
-            Err(InstallerError::InvalidArguments(
-                "GUI support is disabled (enable feature `gui`, register a custom GUI runner, or pass --silent)".to_owned(),
-            ))
-        }
+        result
     }
 }
 
@@ -396,7 +431,8 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
     let executable = snapshot
         .map(|s| s.executable.clone())
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "app.exe".to_owned());
+        .or_else(|| infer_executable_from_receipt(receipt))
+        .unwrap_or_else(|| format!("{}.exe", receipt.app_id));
     let running_processes = snapshot
         .map(|s| s.running_processes.clone())
         .unwrap_or_default();
@@ -457,6 +493,156 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         hooks,
         theme: ThemeSpec::default(),
     }
+}
+
+/// 仅对缺少 `manifest_snapshot` 的旧版 v1 收据，从 `installed_files` 推断主可执行文件相对路径。
+fn infer_executable_from_receipt(receipt: &InstallReceipt) -> Option<String> {
+    for path in &receipt.installed_files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("uninstall.exe") || name.eq_ignore_ascii_case("uninstall") {
+            continue;
+        }
+        if name.to_ascii_lowercase().ends_with(".exe") {
+            if let Ok(rel) = path.strip_prefix(&receipt.install_dir) {
+                return Some(rel.to_string_lossy().into_owned());
+            }
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// 将应用标识符规范化为安全的临时文件名片段。
+fn sanitize_relay_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "app".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 复制位于安装目录内的卸载程序至 `%TEMP%` 并拉起 `UninstallRelay` 接力进程。
+fn spawn_gui_uninstall_relay(
+    args: &RuntimeCliArgs,
+    sys: &dyn SystemAdapter,
+    current_exe: &Path,
+    install_dir: &Path,
+) -> Result<PathBuf> {
+    let temp_dir = sys
+        .env_var("TEMP")
+        .or_else(|| sys.env_var("TMP"))
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    let app_token = InstallReceipt::load_from_adapter(sys, install_dir)
+        .ok()
+        .flatten()
+        .map(|r| sanitize_relay_token(&r.app_id))
+        .unwrap_or_else(|| "app".to_owned());
+    let pid = std::process::id();
+    let ext = current_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let relay_filename = match ext {
+        Some(e) => format!("unbound-uninstall-{app_token}-{pid}.{e}"),
+        None => format!("unbound-uninstall-{app_token}-{pid}"),
+    };
+    let relay_exe = temp_dir.join(relay_filename);
+    sys.copy_file(current_exe, &relay_exe)?;
+
+    let mut relay_args = vec![
+        "--uninstall-relay".to_owned(),
+        pid.to_string(),
+        current_exe.to_string_lossy().into_owned(),
+        "--uninstall".to_owned(),
+        "--dir".to_owned(),
+        install_dir.to_string_lossy().into_owned(),
+    ];
+    if let Some(scope) = args.scope {
+        relay_args.push("--scope".to_owned());
+        relay_args.push(match scope {
+            InstallScope::PerUser => "user".to_owned(),
+            InstallScope::PerMachine => "machine".to_owned(),
+        });
+    }
+    if args.dry_run {
+        relay_args.push("--dry-run".to_owned());
+    }
+    if args.force {
+        relay_args.push("--force".to_owned());
+    }
+    if args.close_running {
+        relay_args.push("--close-running".to_owned());
+    }
+    if let Some(log_path) = &args.log {
+        relay_args.push("--log".to_owned());
+        relay_args.push(log_path.to_string_lossy().into_owned());
+    }
+    if let Some(pkg) = &args.package {
+        relay_args.push("--package".to_owned());
+        relay_args.push(pkg.to_string_lossy().into_owned());
+    }
+
+    sys.spawn_detached(&relay_exe, &relay_args, &temp_dir)?;
+    Ok(relay_exe)
+}
+
+/// 执行轻量孤儿清理模式：等待原进程退出后删净目标孤儿文件与可选空安装目录，并安排自身清理。
+fn run_cleanup_orphan(
+    sys: &dyn SystemAdapter,
+    parent_pid: u32,
+    target_file: &Path,
+    cleanup_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let _ = sys.wait_for_process_exit(parent_pid, 30_000);
+
+    // 应对防病毒扫描或文件系统释放句柄的极短延迟，做有界重试。
+    for attempt in 0..10 {
+        if !sys.path_exists(target_file) {
+            break;
+        }
+        match sys.remove_file(target_file) {
+            Ok(()) => break,
+            Err(InstallerError::Io(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(_) if attempt + 1 < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = sys.schedule_delete_on_reboot(target_file);
+                break;
+            }
+        }
+    }
+
+    if let Some(dir) = cleanup_dir
+        && sys.is_dir(dir)
+        && unbound_installer_core::is_safe_cleanup_path(dir, sys)
+        && let Ok(entries) = sys.list_dir_entries(dir)
+        && entries.is_empty()
+    {
+        let _ = sys.remove_dir(dir);
+    }
+
+    if let Ok(self_exe) = sys.current_executable() {
+        let _ = sys.schedule_orphan_self_cleanup(&self_exe);
+    }
+
+    Ok(ExitCode::Success)
 }
 
 /// 静默无头模式执行：构造请求、挂载日志进度接收器并驱动 `InstallEngine`。
@@ -1112,5 +1298,256 @@ mod tests {
                 .as_ref(),
             Some(&custom_dir)
         );
+    }
+
+    #[test]
+    fn gui_uninstall_from_install_dir_spawns_temp_relay_and_exits() {
+        use super::InstallerRuntime;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use unbound_installer_core::{
+            CURRENT_SCHEMA_VERSION, InstallReceipt, InstallScope, ReceiptManifestSnapshot,
+            SystemAdapter,
+        };
+
+        let install_dir =
+            PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/com.unbound.relay");
+        let uninstaller = install_dir.join("uninstall.exe");
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.set_current_executable(&uninstaller, b"PURE_STUB_BYTES".to_vec());
+        mock.seed_file(install_dir.join("app-real.exe"), b"APP".to_vec());
+
+        let receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: "com.unbound.relay".to_owned(),
+            app_name: "Relay Demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: install_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("app-real.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(uninstaller.clone()),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: Some(ReceiptManifestSnapshot {
+                publisher: "Unbound".to_owned(),
+                executable: "app-real.exe".to_owned(),
+                running_processes: vec!["worker.exe".to_owned()],
+                hooks: Default::default(),
+                storage_paths: Vec::new(),
+                storage_pointer_file: None,
+                install_dir_cleanup_globs: Vec::new(),
+            }),
+        };
+        receipt
+            .save_to_adapter(mock.as_ref())
+            .expect("save receipt");
+
+        let gui_called = Arc::new(AtomicBool::new(false));
+        let gui_called_clone = Arc::clone(&gui_called);
+        let runtime = InstallerRuntime::builder()
+            .with_gui_runner(Arc::new(move |_ctx| {
+                gui_called_clone.store(true, Ordering::SeqCst);
+                Ok(ExitCode::Success)
+            }))
+            .build();
+
+        // 非静默（GUI）双击 install_dir\uninstall.exe 时应派生 %TEMP% 中继副本并立即退出。
+        let args = RuntimeCliArgs::default();
+        let code = runtime.run_with_adapter(&args, mock.clone());
+        assert_eq!(code, ExitCode::Success);
+        assert!(
+            !gui_called.load(Ordering::SeqCst),
+            "original process inside install_dir should delegate GUI to temp relay"
+        );
+
+        let spawned = mock.spawned_detached();
+        assert_eq!(spawned.len(), 1, "expected exactly one spawned relay");
+        let relay_exe = PathBuf::from(&spawned[0].program);
+        let relay_args = &spawned[0].args;
+        assert!(
+            !relay_exe.starts_with(&install_dir),
+            "relay executable must be outside install_dir, got {}",
+            relay_exe.display()
+        );
+        assert!(mock.path_exists(&relay_exe));
+        assert!(relay_args.iter().any(|a| a == "--uninstall-relay"));
+        assert!(relay_args.iter().any(|a| a == "--uninstall"));
+    }
+
+    #[test]
+    fn uninstall_relay_waits_for_parent_and_cleans_self_on_exit() {
+        use super::InstallerRuntime;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use unbound_installer_core::{
+            CURRENT_SCHEMA_VERSION, InstallReceipt, InstallScope, ReceiptManifestSnapshot,
+        };
+
+        let install_dir =
+            PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/com.unbound.relay2");
+        let orig_exe = install_dir.join("uninstall.exe");
+        let relay_exe =
+            PathBuf::from("C:/Users/TestUser/AppData/Local/Temp/unbound-uninstall-relay.exe");
+
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.set_current_executable(&relay_exe, b"RELAY_STUB".to_vec());
+        mock.seed_file(&orig_exe, b"ORIG_STUB".to_vec());
+
+        let receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: "com.unbound.relay2".to_owned(),
+            app_name: "Relay Demo 2".to_owned(),
+            version: "1.0.0".to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: install_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("bin/demo.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(orig_exe.clone()),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: Some(ReceiptManifestSnapshot {
+                publisher: "Unbound".to_owned(),
+                executable: "bin/demo.exe".to_owned(),
+                running_processes: Vec::new(),
+                hooks: Default::default(),
+                storage_paths: Vec::new(),
+                storage_pointer_file: None,
+                install_dir_cleanup_globs: Vec::new(),
+            }),
+        };
+        receipt
+            .save_to_adapter(mock.as_ref())
+            .expect("save receipt");
+
+        let gui_seen = Arc::new(AtomicBool::new(false));
+        let gui_seen_clone = Arc::clone(&gui_seen);
+        let runtime = InstallerRuntime::builder()
+            .with_gui_runner(Arc::new(move |ctx| {
+                gui_seen_clone.store(true, Ordering::SeqCst);
+                assert_eq!(ctx.manifest.app.executable, "bin/demo.exe");
+                Ok(ExitCode::Success)
+            }))
+            .build();
+
+        let args = RuntimeCliArgs {
+            action: Some(InstallAction::Uninstall),
+            dir: Some(install_dir),
+            uninstall_relay: Some((7777, orig_exe)),
+            ..RuntimeCliArgs::default()
+        };
+        let code = runtime.run_with_adapter(&args, mock.clone());
+        assert_eq!(code, ExitCode::Success);
+        assert!(gui_seen.load(Ordering::SeqCst));
+        assert!(mock.waited_pids().contains(&7777));
+        assert!(mock.orphan_cleanup_calls().contains(&relay_exe));
+    }
+
+    #[test]
+    fn cleanup_orphan_mode_waits_for_parent_removes_target_and_empty_dir() {
+        use std::path::PathBuf;
+        use unbound_installer_core::SystemAdapter;
+
+        let target = PathBuf::from("C:/Users/TestUser/AppData/Local/Temp/orphan-uninstaller.exe");
+        let empty_dir =
+            PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/com.unbound.orphan");
+        let self_exe = PathBuf::from("C:/Users/TestUser/AppData/Local/Temp/cleanup-helper.exe");
+
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.set_current_executable(&self_exe, b"HELPER".to_vec());
+        mock.seed_file(&target, b"ORPHAN".to_vec());
+        mock.create_dir_all(&empty_dir).expect("create empty dir");
+
+        let args = RuntimeCliArgs {
+            cleanup_orphan: Some((8888, target.clone())),
+            cleanup_dir: Some(empty_dir.clone()),
+            ..RuntimeCliArgs::default()
+        };
+        let code = run_with_adapter(&args, mock.clone());
+        assert_eq!(code, ExitCode::Success);
+        assert!(mock.waited_pids().contains(&8888));
+        assert!(!mock.path_exists(&target));
+        assert!(!mock.path_exists(&empty_dir));
+        assert!(mock.orphan_cleanup_calls().contains(&self_exe));
+    }
+
+    #[test]
+    fn manifest_from_receipt_restores_snapshot_or_infers_executable() {
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            CURRENT_SCHEMA_VERSION, HookCommand, HooksSpec, InstallReceipt, InstallScope,
+            ReceiptManifestSnapshot,
+        };
+
+        use super::manifest_from_receipt;
+
+        let install_dir = PathBuf::from("C:/Apps/MyProduct");
+        let with_snapshot = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: "com.unbound.myproduct".to_owned(),
+            app_name: "My Product".to_owned(),
+            version: "2.1.0".to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: install_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("bin/myproduct.exe")],
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(install_dir.join("uninstall.exe")),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: vec!["*.old".to_owned()],
+            manifest_snapshot: Some(ReceiptManifestSnapshot {
+                publisher: "Unbound Labs".to_owned(),
+                executable: "bin/myproduct.exe".to_owned(),
+                running_processes: vec!["helper.exe".to_owned()],
+                hooks: HooksSpec {
+                    pre_uninstall: vec![HookCommand {
+                        program: "cmd.exe".to_owned(),
+                        args: vec!["/C".to_owned(), "echo".to_owned()],
+                        working_dir: None,
+                        ignore_failure: true,
+                    }],
+                    ..HooksSpec::default()
+                },
+                storage_paths: Vec::new(),
+                storage_pointer_file: None,
+                install_dir_cleanup_globs: vec!["*.old".to_owned()],
+            }),
+        };
+
+        let restored = manifest_from_receipt(&with_snapshot);
+        assert_eq!(restored.app.publisher, "Unbound Labs");
+        assert_eq!(restored.app.executable, "bin/myproduct.exe");
+        assert_eq!(restored.install.running_processes, vec!["helper.exe"]);
+        assert_eq!(restored.hooks.pre_uninstall.len(), 1);
+        assert_eq!(restored.install.install_dir_cleanup_globs, vec!["*.old"]);
+
+        // 无快照（v1 历史收据）时从 installed_files 推断，不硬编码 app.exe。
+        let mut legacy = with_snapshot;
+        legacy.manifest_snapshot = None;
+        let inferred = manifest_from_receipt(&legacy);
+        assert_eq!(inferred.app.executable, "bin/myproduct.exe");
     }
 }

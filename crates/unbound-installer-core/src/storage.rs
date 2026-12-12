@@ -340,6 +340,15 @@ pub fn is_safe_cleanup_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
             {
                 return false;
             }
+            if var == "PROGRAMDATA"
+                && (norm == format!("{env_norm}/microsoft/windows/start menu")
+                    || norm == format!("{env_norm}/microsoft/windows/start menu/programs"))
+            {
+                return false;
+            }
+            if var == "PUBLIC" && norm == format!("{env_norm}/desktop") {
+                return false;
+            }
         }
     }
 
@@ -646,6 +655,51 @@ fn is_shared_namespace_normalized(norm: &str) -> bool {
         || norm.ends_with("/unbound-ui")
         || norm == "unbound-ui/instances"
         || norm.ends_with("/unbound-ui/instances")
+}
+
+/// 判断注册表子键是否命中系统公共键停止边界（卸载回收空子键时绝不允许删除）。
+#[must_use]
+pub fn is_protected_registry_key(subkey: &str) -> bool {
+    let norm = subkey
+        .trim()
+        .replace('/', "\\")
+        .trim_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+
+    matches!(
+        norm.as_str(),
+        "software"
+            | "software\\classes"
+            | "software\\classes\\*"
+            | "software\\classes\\directory"
+            | "software\\classes\\folder"
+            | "software\\classes\\allfilesystemobjects"
+            | "software\\classes\\applications"
+            | "software\\classes\\systemfileassociations"
+            | "software\\microsoft"
+            | "software\\microsoft\\windows"
+            | "software\\microsoft\\windows\\currentversion"
+            | "software\\microsoft\\windows\\currentversion\\uninstall"
+            | "software\\microsoft\\windows\\currentversion\\run"
+            | "software\\microsoft\\windows\\currentversion\\explorer"
+            | "software\\registeredapplications"
+            | "software\\policies"
+            | "software\\wow6432node"
+            | "software\\wow6432node\\microsoft"
+            | "software\\wow6432node\\microsoft\\windows"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall"
+            | "system"
+            | "system\\currentcontrolset"
+            | "system\\currentcontrolset\\control"
+            | "system\\currentcontrolset\\control\\session manager"
+            | "system\\currentcontrolset\\control\\session manager\\environment"
+            | "environment"
+            | "control panel"
+    )
 }
 
 /// 返回运行期存储指针文件的默认模式版本号。

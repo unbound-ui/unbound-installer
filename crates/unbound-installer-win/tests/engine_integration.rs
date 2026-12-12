@@ -18,6 +18,7 @@ struct InMemoryPayload<'a> {
     manifest: InstallerManifest,
     files_by_prefix: BTreeMap<String, Vec<(String, Vec<u8>)>>,
     sys: &'a dyn SystemAdapter,
+    stub_size: Option<u64>,
 }
 
 impl<'a> InMemoryPayload<'a> {
@@ -31,11 +32,22 @@ impl<'a> InMemoryPayload<'a> {
             manifest,
             files_by_prefix,
             sys,
+            stub_size: None,
         }
+    }
+
+    /// 设定虚拟内嵌载荷前的纯 Stub 字节长度。
+    fn with_stub_size(mut self, stub_size: u64) -> Self {
+        self.stub_size = Some(stub_size);
+        self
     }
 }
 
 impl PayloadSource for InMemoryPayload<'_> {
+    fn stub_size_bytes(&self) -> Option<u64> {
+        self.stub_size
+    }
+
     fn manifest(&self) -> Result<InstallerManifest> {
         Ok(self.manifest.clone())
     }
@@ -1168,6 +1180,9 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
         ) -> Result<unbound_installer_core::CommandOutput> {
             self.inner.run_command(program, args, working_dir)
         }
+        fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+            self.inner.schedule_self_delete(exe_path, install_dir)
+        }
     }
 
     let wrapped = LockedSelfUninstallerAdapter {
@@ -1184,15 +1199,17 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
             &NoopProgressSink,
             &CancellationToken::new(),
         )
-        .expect("uninstall should succeed with warning when self uninstaller is locked");
+        .expect("uninstall should succeed and defer running uninstaller via schedule_self_delete");
 
     assert!(!sys.path_exists(&receipt_path));
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
     assert!(
-        outcome
-            .warnings
+        sys.self_delete_calls()
             .iter()
-            .any(|w| w.contains("deferred removal of running uninstaller")),
-        "expected self-delete warning, got: {:?}",
+            .any(|(exe, dir)| norm(exe) == norm(&uninstaller_path)
+                && norm(dir) == norm(&installed.install_dir)),
+        "expected schedule_self_delete to be invoked for running uninstaller, got: {:?}, warnings: {:?}",
+        sys.self_delete_calls(),
         outcome.warnings
     );
 }
@@ -1313,4 +1330,447 @@ fn mock_adapter_budget_dedup_symlink_and_partial_permission_denied() {
     assert!(sys.path_exists(&shared_instances.join("other-app.json")));
     assert!(!sys.path_exists(&install_out.install_dir.join("data/cache")));
     assert!(sys.path_exists(&install_out.install_dir.join("data/state.db")));
+}
+
+/// 构造单组件精简测试清单（便于按需定制卸载策略、注册表、快捷方式与钩子）。
+fn make_minimal_manifest(app_id: &str, version: &str) -> InstallerManifest {
+    let mut manifest = build_sample_manifest(version);
+    manifest.app.id = app_id.to_owned();
+    manifest.app.name = app_id.to_owned();
+    manifest.components = vec![ComponentSpec {
+        id: "core".to_owned(),
+        name: "Core".to_owned(),
+        description: None,
+        required: true,
+        default_selected: true,
+        size_bytes: 1024,
+        depends_on: Vec::new(),
+        payload_prefix: String::new(),
+        parent: None,
+    }];
+    manifest.storage_paths.clear();
+    manifest.shortcuts.clear();
+    manifest.path_entries.clear();
+    manifest.file_associations.clear();
+    manifest.registry_entries.clear();
+    manifest.hooks = HooksSpec::default();
+    manifest
+}
+
+#[test]
+fn uninstall_uses_receipt_manifest_snapshot_for_processes_and_hooks_without_payload() {
+    let mut manifest = make_minimal_manifest("com.unbound.snapshot", "1.0.0");
+    manifest.app.executable = "real-editor.exe".to_owned();
+    manifest.install.running_processes = vec!["real-helper.exe".to_owned()];
+    manifest.hooks = HooksSpec {
+        pre_uninstall: vec![HookCommand {
+            program: "hook-pre.exe".to_owned(),
+            args: vec!["--phase".to_owned(), "pre".to_owned()],
+            working_dir: None,
+            ignore_failure: false,
+        }],
+        post_uninstall: vec![HookCommand {
+            program: "hook-post.exe".to_owned(),
+            args: vec!["--phase".to_owned(), "post".to_owned()],
+            working_dir: None,
+            ignore_failure: false,
+        }],
+        ..HooksSpec::default()
+    };
+
+    let sys = MockSystemAdapter::new();
+    let installer_exe = PathBuf::from("C:/Downloads/snapshot-setup.exe");
+    let mut bundled = b"STUB_PURE".to_vec();
+    bundled.extend_from_slice(&[0xEEu8; 128]);
+    sys.set_current_executable(&installer_exe, bundled);
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::new(),
+        vec![("real-editor.exe".to_owned(), b"EDITOR_BIN".to_vec())],
+    );
+    let payload = InMemoryPayload::new(manifest.clone(), files, &sys).with_stub_size(9);
+
+    let engine = InstallEngine::new(&sys);
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install with snapshot");
+
+    // 校验安装期生成的 uninstall.exe 已被截断为纯 Stub，不包含载荷。
+    let uninstaller_bytes = sys
+        .read_file(&installed.install_dir.join("uninstall.exe"))
+        .expect("read truncated uninstall.exe");
+    assert_eq!(uninstaller_bytes, b"STUB_PURE");
+
+    // 模拟残留的真实进程仍在运行，且无载荷卸载时仅传入极简占位 manifest（依赖 receipt.manifest_snapshot）。
+    sys.set_running_processes(vec!["real-helper.exe".to_owned()]);
+    let minimal_manifest = make_minimal_manifest("com.unbound.snapshot", "1.0.0");
+    let mut blocked_req =
+        InstallRequest::for_manifest(minimal_manifest.clone(), InstallAction::Uninstall);
+    blocked_req.install_dir = Some(installed.install_dir.clone());
+    let err = engine
+        .execute(
+            blocked_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("snapshot running_processes must block uninstall when active");
+    assert!(matches!(
+        err,
+        InstallerError::ProcessRunning(ref procs) if procs.iter().any(|p| p == "real-helper.exe")
+    ));
+
+    // 进程退出后无载荷卸载应成功执行快照中的 pre_uninstall 与 post_uninstall hooks。
+    sys.set_running_processes(Vec::new());
+    let mut ok_req = InstallRequest::for_manifest(minimal_manifest, InstallAction::Uninstall);
+    ok_req.install_dir = Some(installed.install_dir.clone());
+    let outcome = engine
+        .execute(ok_req, None, &NoopProgressSink, &CancellationToken::new())
+        .expect("payload-less uninstall using snapshot");
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        outcome.warnings
+    );
+
+    let cmds = sys.executed_commands();
+    assert!(cmds.iter().any(|c| c.program == "hook-pre.exe"));
+    assert!(cmds.iter().any(|c| c.program == "hook-post.exe"));
+}
+
+#[test]
+fn uninstall_owns_install_dir_and_globs_preserves_kept_nested_user_data() {
+    use unbound_installer_core::{CleanupPolicy, StorageCategory, StoragePathSpec};
+
+    let mut manifest = make_minimal_manifest("com.unbound.owns", "1.0.0");
+    manifest.install.install_dir_cleanup_globs = vec!["*.old".to_owned(), "*.bak".to_owned()];
+    manifest.storage_paths.push(StoragePathSpec {
+        path: "{install_dir}/user_data".to_owned(),
+        category: StorageCategory::UserData,
+        cleanup_policy: CleanupPolicy::KeepByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    });
+
+    let sys = MockSystemAdapter::new();
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::new(),
+        vec![("bin/demo.exe".to_owned(), b"DEMO".to_vec())],
+    );
+    let payload = InMemoryPayload::new(manifest.clone(), files, &sys);
+    let engine = InstallEngine::new(&sys);
+
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install owns");
+
+    // 模拟运行期动态写入：更新器产生的未登记脏文件、glob 备份文件、以及嵌套 user_data 目录。
+    let runtime_dirty = installed.install_dir.join("updater/staging.tmp");
+    let glob_old = installed.install_dir.join("demo.exe.old");
+    let kept_user_file = installed.install_dir.join("user_data/profile.json");
+    sys.seed_file(&runtime_dirty, b"DIRTY".to_vec());
+    sys.seed_file(&glob_old, b"OLD".to_vec());
+    sys.seed_file(&kept_user_file, b"USER_PROFILE".to_vec());
+
+    // 默认卸载（不勾选删除用户数据）：应清光脏文件与 glob 文件，但保留嵌套 user_data/profile.json。
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(installed.install_dir.clone());
+    uninstall_req.remove_data = false;
+    let outcome = engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall owns_install_dir");
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        outcome.warnings
+    );
+    assert!(
+        !sys.path_exists(&runtime_dirty),
+        "dirty runtime file should be removed"
+    );
+    assert!(
+        !sys.path_exists(&glob_old),
+        "glob-matched file should be removed"
+    );
+    assert!(
+        sys.path_exists(&kept_user_file),
+        "kept nested user_data must be preserved"
+    );
+}
+
+#[test]
+fn uninstall_prunes_created_registry_keys_and_respects_system_boundaries() {
+    let mut manifest = make_minimal_manifest("com.unbound.reg", "1.0.0");
+    manifest.registry_entries = vec![
+        RegistryEntrySpec {
+            hive: RegistryHive::CurrentUser,
+            subkey: "Software\\Unbound\\RegTest\\Settings".to_owned(),
+            value_name: "Mode".to_owned(),
+            value: RegistryValue::String("fast".to_owned()),
+            component: None,
+        },
+        RegistryEntrySpec {
+            hive: RegistryHive::CurrentUser,
+            subkey: "Software\\RegisteredApplications".to_owned(),
+            value_name: "RegTest".to_owned(),
+            value: RegistryValue::String("Software\\Unbound\\RegTest".to_owned()),
+            component: None,
+        },
+    ];
+
+    let sys = MockSystemAdapter::new();
+    // 预设系统公共键与既有父键（Software\Unbound 下已有其他应用的键）。
+    sys.seed_registry_key(RegistryHive::CurrentUser, InstallScope::PerUser, "Software");
+    sys.seed_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\RegisteredApplications",
+    );
+    sys.seed_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound",
+    );
+    sys.seed_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound\\OtherApp",
+    );
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::new(),
+        vec![("bin/demo.exe".to_owned(), b"DEMO".to_vec())],
+    );
+    let payload = InMemoryPayload::new(manifest.clone(), files, &sys);
+    let engine = InstallEngine::new(&sys);
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install reg");
+
+    let receipt = InstallReceipt::load_from_adapter(&sys, &installed.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    assert!(
+        receipt.created_registry_keys.iter().any(|k| k
+            .subkey
+            .eq_ignore_ascii_case("Software\\Unbound\\RegTest\\Settings")),
+        "expected created_registry_keys to record new Settings key, got: {:?}",
+        receipt.created_registry_keys
+    );
+    assert!(
+        !receipt.created_registry_keys.iter().any(|k| k
+            .subkey
+            .eq_ignore_ascii_case("Software\\RegisteredApplications")),
+        "protected system key must never be recorded as created_registry_keys"
+    );
+
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(installed.install_dir.clone());
+    engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall reg");
+
+    assert!(!sys.has_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound\\RegTest\\Settings"
+    ));
+    assert!(!sys.has_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound\\RegTest"
+    ));
+    // 既有父键与系统公共键必须完好保留。
+    assert!(sys.has_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound"
+    ));
+    assert!(sys.has_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\Unbound\\OtherApp"
+    ));
+    assert!(sys.has_registry_key(
+        RegistryHive::CurrentUser,
+        InstallScope::PerUser,
+        "Software\\RegisteredApplications"
+    ));
+    assert!(sys.has_registry_key(RegistryHive::CurrentUser, InstallScope::PerUser, "Software"));
+}
+
+#[test]
+fn uninstall_cleans_stale_cross_scope_arp_and_prunes_empty_start_menu_subfolder() {
+    use unbound_installer_core::ArpEntry;
+
+    let mut manifest = make_minimal_manifest("com.unbound.arpsm", "1.0.0");
+    manifest.shortcuts = vec![ShortcutSpec {
+        name: "ArpSm Suite/ArpSm App".to_owned(),
+        target: "bin/demo.exe".to_owned(),
+        arguments: None,
+        description: None,
+        icon: None,
+        location: ShortcutLocation::StartMenu,
+        optional: false,
+        default_enabled: true,
+        component: None,
+    }];
+
+    let sys = MockSystemAdapter::new();
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::new(),
+        vec![("bin/demo.exe".to_owned(), b"DEMO".to_vec())],
+    );
+    let payload = InMemoryPayload::new(manifest.clone(), files, &sys);
+    let engine = InstallEngine::new(&sys);
+
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install arp_sm");
+
+    // 额外在 PerMachine 作用域注入一条指向同一 install_dir 的旧 ARP 记录。
+    sys.register_arp(&ArpEntry {
+        app_id: manifest.app.id.clone(),
+        display_name: manifest.app.name.clone(),
+        display_version: "0.9.0".to_owned(),
+        publisher: manifest.app.publisher.clone(),
+        install_location: installed.install_dir.clone(),
+        uninstall_string: String::new(),
+        quiet_uninstall_string: None,
+        display_icon: None,
+        url_info_about: None,
+        help_link: None,
+        estimated_size_kb: 1,
+        scope: InstallScope::PerMachine,
+    })
+    .expect("seed stale cross-scope ARP");
+
+    let receipt = InstallReceipt::load_from_adapter(&sys, &installed.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    let start_menu_subfolder = receipt.shortcuts[0]
+        .parent()
+        .expect("start menu shortcut has parent subfolder")
+        .to_path_buf();
+    assert!(sys.is_dir(&start_menu_subfolder));
+
+    let mut uninstall_req =
+        InstallRequest::for_manifest(manifest.clone(), InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(installed.install_dir.clone());
+    engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall arp_sm");
+
+    assert!(
+        sys.arp_entry(InstallScope::PerUser, &manifest.app.id)
+            .is_none()
+    );
+    assert!(
+        sys.arp_entry(InstallScope::PerMachine, &manifest.app.id)
+            .is_none(),
+        "stale cross-scope ARP pointing to same install_dir must be removed"
+    );
+    assert!(
+        !sys.path_exists(&start_menu_subfolder),
+        "empty Start Menu subfolder should be pruned"
+    );
+    assert!(
+        sys.is_dir(start_menu_subfolder.parent().expect("Programs root")),
+        "Start Menu/Programs root must never be deleted"
+    );
+}
+
+#[test]
+fn uninstall_downgrades_locked_files_to_reboot_delete_and_reports_warnings() {
+    let manifest = make_minimal_manifest("com.unbound.locked", "1.0.0");
+    let sys = MockSystemAdapter::new();
+    let mut files = BTreeMap::new();
+    files.insert(
+        String::new(),
+        vec![
+            ("bin/demo.exe".to_owned(), b"DEMO".to_vec()),
+            ("locked.dll".to_owned(), b"DLL".to_vec()),
+        ],
+    );
+    let payload = InMemoryPayload::new(manifest.clone(), files, &sys);
+    let engine = InstallEngine::new(&sys);
+
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install locked");
+
+    let locked_dll = installed.install_dir.join("locked.dll");
+    sys.add_locked_path(&locked_dll);
+
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(installed.install_dir.clone());
+    let outcome = engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall with locked file should succeed with reboot fallback warning");
+
+    let locked_norm = locked_dll.to_string_lossy().replace('\\', "/");
+    assert!(
+        sys.reboot_delete_paths()
+            .iter()
+            .any(|p| p.to_string_lossy().replace('\\', "/") == locked_norm),
+        "locked file should be scheduled for delete on reboot, got: {:?}",
+        sys.reboot_delete_paths()
+    );
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("locked.dll") && w.contains("reboot")),
+        "expected reboot warning for locked.dll, got: {:?}",
+        outcome.warnings
+    );
 }

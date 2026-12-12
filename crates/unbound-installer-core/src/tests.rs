@@ -501,6 +501,7 @@ struct StubPayload<'a> {
     files_by_component: HashMap<String, Vec<(String, Vec<u8>)>>,
     fail_integrity: bool,
     cancel_after_component: Option<(String, CancellationToken)>,
+    stub_size: Option<u64>,
 }
 
 impl<'a> StubPayload<'a> {
@@ -541,11 +542,16 @@ impl<'a> StubPayload<'a> {
             files_by_component,
             fail_integrity: false,
             cancel_after_component: None,
+            stub_size: None,
         }
     }
 }
 
 impl PayloadSource for StubPayload<'_> {
+    fn stub_size_bytes(&self) -> Option<u64> {
+        self.stub_size
+    }
+
     fn manifest(&self) -> Result<InstallerManifest> {
         Ok(self.manifest.clone())
     }
@@ -1853,4 +1859,126 @@ fn path_ownership_budget_handles_bidirectional_nesting_and_storage_pointer_disco
         .calculate_uninstall_sizes(&outcome.install_dir)
         .expect("calculate sizes with pointer file");
     assert_eq!(breakdown.cache_bytes, 4000 + 5000);
+}
+
+#[test]
+fn protected_registry_key_guards_system_roots_and_allows_app_subkeys() {
+    // 系统公共根键与受保护共享容器必须被拦截，绝不可删除。
+    for protected in [
+        "",
+        "Software",
+        "SOFTWARE\\",
+        "Software\\Microsoft",
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        "Software\\Classes",
+        "Software\\Classes\\*",
+        "Software\\Classes\\Directory",
+        "Software\\Classes\\Folder",
+        "Software\\Classes\\Applications",
+        "Software\\RegisteredApplications",
+        "System\\CurrentControlSet\\Control\\Session Manager\\Environment",
+    ] {
+        assert!(
+            crate::is_protected_registry_key(protected),
+            "expected registry key '{protected}' to be protected"
+        );
+    }
+
+    // 应用专属子键允许在变空后安全回收。
+    for allowed in [
+        "Software\\Unbound",
+        "Software\\Unbound\\DemoApp",
+        "Software\\Classes\\.demo",
+        "Software\\Classes\\Demo.Document\\shell\\open\\command",
+    ] {
+        assert!(
+            !crate::is_protected_registry_key(allowed),
+            "expected registry key '{allowed}' to be removable when empty"
+        );
+    }
+}
+
+#[test]
+fn runtime_cli_parses_uninstall_relay_and_cleanup_orphan_flags() {
+    let relay = RuntimeCliArgs::parse_args([
+        "--uninstall-relay",
+        "4242",
+        "C:\\Apps\\Demo\\uninstall.exe",
+        "--uninstall",
+        "--dir",
+        "C:\\Apps\\Demo",
+    ])
+    .expect("parse --uninstall-relay");
+    assert_eq!(
+        relay.uninstall_relay,
+        Some((4242, PathBuf::from("C:\\Apps\\Demo\\uninstall.exe")))
+    );
+    assert_eq!(relay.action, Some(InstallAction::Uninstall));
+    assert_eq!(relay.dir, Some(PathBuf::from("C:\\Apps\\Demo")));
+
+    let orphan = RuntimeCliArgs::parse_args([
+        "--cleanup-orphan",
+        "9001",
+        "C:\\Temp\\orphan.exe",
+        "--cleanup-dir",
+        "C:\\Apps\\Demo",
+    ])
+    .expect("parse --cleanup-orphan");
+    assert_eq!(
+        orphan.cleanup_orphan,
+        Some((9001, PathBuf::from("C:\\Temp\\orphan.exe")))
+    );
+    assert_eq!(orphan.cleanup_dir, Some(PathBuf::from("C:\\Apps\\Demo")));
+
+    // 非法 PID 必须返回参数错误。
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["--uninstall-relay", "not-a-pid", "x.exe"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["--cleanup-orphan", "42"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+}
+
+#[test]
+fn install_writes_pure_stub_uninstaller_when_payload_reports_stub_size() {
+    let sys = StubSystem::new();
+    let current_exe = sys.current_executable().expect("current exe");
+    // 模拟带内嵌 UPKG 载荷的安装包：前 16 字节为纯 Stub，后 64 字节为打包载荷。
+    let mut bundled = b"PURE_STUB_HEADER".to_vec();
+    bundled.extend_from_slice(&[0xABu8; 64]);
+    sys.write_file(&current_exe, &bundled)
+        .expect("seed bundled installer exe");
+
+    let manifest = sample_manifest("1.0.0");
+    let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    payload.stub_size = Some(16);
+
+    let engine = InstallEngine::new(&sys);
+    let outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install with pure stub truncation");
+
+    let installed_uninstaller = outcome.install_dir.join("uninstall.exe");
+    let written = sys
+        .read_file(&installed_uninstaller)
+        .expect("read truncated uninstaller");
+    assert_eq!(written, b"PURE_STUB_HEADER");
+
+    // 校验收据同步落盘了完整的 manifest_snapshot。
+    let receipt = InstallReceipt::load_from_adapter(&sys, &outcome.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    let snapshot = receipt
+        .manifest_snapshot
+        .expect("manifest_snapshot populated");
+    assert_eq!(snapshot.executable, "bin/demo.exe");
+    assert_eq!(snapshot.publisher, "Unbound Labs");
 }
