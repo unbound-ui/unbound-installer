@@ -44,9 +44,10 @@ pub use crate::receipt::{
 pub use crate::step::{CustomStep, CustomStepPhase, StepContext};
 pub use crate::storage::{
     CleanupPolicy, LoadedStoragePointers, ResolvedStoragePath, STORAGE_POINTER_SCHEMA_VERSION,
-    StorageCategory, StoragePathSpec, StoragePointerFile, glob_matches, is_safe_cleanup_path,
-    is_scoped_match_glob, is_shared_namespace_path, load_storage_pointer_file, merge_storage_paths,
-    resolve_storage_paths, validate_match_glob, validate_storage_path_spec,
+    StorageCategory, StoragePathSpec, StoragePointerFile, glob_matches, is_protected_registry_key,
+    is_safe_cleanup_path, is_scoped_match_glob, is_shared_namespace_path,
+    load_storage_pointer_file, merge_storage_paths, resolve_storage_paths, validate_match_glob,
+    validate_storage_path_spec,
 };
 pub use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,

@@ -128,6 +128,15 @@ pub trait SystemAdapter: Send + Sync {
     /// 复制文件。
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()>;
 
+    /// 复制源文件的前 `max_bytes` 字节到目标文件（用于截断 UPKG 载荷仅写入纯 Stub 卸载器）。
+    fn copy_file_prefix(&self, from: &Path, to: &Path, max_bytes: u64) -> Result<()> {
+        let bytes = self.read_file(from)?;
+        let limit = usize::try_from(max_bytes)
+            .unwrap_or(bytes.len())
+            .min(bytes.len());
+        self.write_file(to, &bytes[..limit])
+    }
+
     /// 删除单个文件。
     fn remove_file(&self, path: &Path) -> Result<()>;
 
@@ -185,6 +194,26 @@ pub trait SystemAdapter: Send + Sync {
         subkey: &str,
     ) -> Result<()>;
 
+    /// 检查指定注册表子键是否存在（用于安装期记录实际新建的子键链）。
+    fn registry_key_exists(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// 仅当指定注册表子键既无值也无子键时删除该键；返回是否实际执行了删除。
+    fn delete_registry_key_if_empty(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// 注册 Windows 应用和功能（ARP）卸载入口。
     fn register_arp(&self, entry: &ArpEntry) -> Result<()>;
 
@@ -229,6 +258,32 @@ pub trait SystemAdapter: Send + Sync {
     /// 当自包含卸载器因自身正在运行而无法当场删除时，安排进程退出后的延迟自删与空根目录清理。
     fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
         let _ = (exe_path, install_dir);
+        Ok(())
+    }
+
+    /// 登记文件或目录在下次系统重启时删除（Windows 下为 `MOVEFILE_DELAY_UNTIL_REBOOT`）。
+    ///
+    /// 返回 `Ok(true)` 表示登记成功；非管理员权限遇 `ERROR_ACCESS_DENIED` 时返回 `Ok(false)`。
+    fn schedule_delete_on_reboot(&self, path: &Path) -> Result<bool> {
+        let _ = path;
+        Ok(false)
+    }
+
+    /// 等待指定 PID 的进程退出（超时单位毫秒）；若进程已不存在则立即返回 `Ok(())`。
+    fn wait_for_process_exit(&self, pid: u32, timeout_ms: u32) -> Result<()> {
+        let _ = (pid, timeout_ms);
+        Ok(())
+    }
+
+    /// 脱离当前进程拉起后台子进程（Windows 下不弹控制台窗口，供卸载接力与孤儿清理使用）。
+    fn spawn_detached(&self, program: &Path, args: &[String], working_dir: &Path) -> Result<()> {
+        let _ = (program, args, working_dir);
+        Ok(())
+    }
+
+    /// 安排当前位于临时目录中的接力/孤儿卸载器进程在自身退出后彻底自删。
+    fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
+        let _ = exe_path;
         Ok(())
     }
 

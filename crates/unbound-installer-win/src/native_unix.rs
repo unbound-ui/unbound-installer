@@ -3,8 +3,9 @@
 //! 文件系统与外部命令直接操作真实本地环境，Windows 专属系统状态（注册表、ARP、PATH、
 //! 快捷方式与文件关联）持久化在本地状态目录的 JSON 文件中，用于 Linux/macOS 端到端静默测试。
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -85,6 +86,8 @@ impl From<&FileAssociationRequest> for StoredFileAssociation {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalSystemState {
     registry: BTreeMap<String, RegistryValue>,
+    #[serde(default)]
+    registry_keys: BTreeSet<String>,
     arp_entries: BTreeMap<String, StoredArpEntry>,
     path_user: Vec<PathBuf>,
     path_machine: Vec<PathBuf>,
@@ -260,6 +263,31 @@ impl SystemAdapter for NativeSystemAdapter {
         Ok(())
     }
 
+    fn copy_file_prefix(&self, from: &Path, to: &Path, max_bytes: u64) -> Result<()> {
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let src_perms = fs::metadata(from).ok().map(|m| m.permissions());
+        let mut reader = File::open(from)?.take(max_bytes);
+        let mut writer = File::create(to)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        drop(writer);
+        if let Some(perms) = src_perms {
+            fs::set_permissions(to, perms)?;
+        }
+        Ok(())
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
         fs::remove_file(path)?;
         Ok(())
@@ -294,7 +322,12 @@ impl SystemAdapter for NativeSystemAdapter {
         value: &RegistryValue,
     ) -> Result<()> {
         let key = format_registry_key(hive, scope, subkey, value_name);
+        let prefix = format_registry_subkey_prefix(hive, scope, subkey);
+        let chain = collect_unix_registry_key_chain(&prefix);
         self.with_state_mut(|state| {
+            for ancestor in chain {
+                state.registry_keys.insert(ancestor);
+            }
             state.registry.insert(key, value.clone());
             Ok(())
         })
@@ -327,7 +360,54 @@ impl SystemAdapter for NativeSystemAdapter {
             state
                 .registry
                 .retain(|k, _| !(k.starts_with(&value_prefix) || k.starts_with(&child_prefix)));
+            state
+                .registry_keys
+                .retain(|k| !(k == &prefix || k.starts_with(&child_prefix)));
             Ok(())
+        })
+    }
+
+    fn registry_key_exists(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let _guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.load_state()?;
+        let prefix = format_registry_subkey_prefix(hive, scope, subkey);
+        let value_prefix = format!("{prefix}::");
+        let child_prefix = format!("{prefix}\\");
+        Ok(state.registry_keys.contains(&prefix)
+            || state
+                .registry
+                .keys()
+                .any(|k| k.starts_with(&value_prefix) || k.starts_with(&child_prefix)))
+    }
+
+    fn delete_registry_key_if_empty(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let prefix = format_registry_subkey_prefix(hive, scope, subkey);
+        let child_prefix = format!("{prefix}\\");
+        let value_prefix = format!("{prefix}::");
+        self.with_state_mut(|state| {
+            let has_values = state.registry.keys().any(|k| k.starts_with(&value_prefix));
+            let has_subkeys = state
+                .registry_keys
+                .iter()
+                .any(|k| k.starts_with(&child_prefix))
+                || state.registry.keys().any(|k| k.starts_with(&child_prefix));
+            if has_values || has_subkeys {
+                return Ok(false);
+            }
+            Ok(state.registry_keys.remove(&prefix))
         })
     }
 
@@ -528,6 +608,35 @@ impl SystemAdapter for NativeSystemAdapter {
         Ok(terminated)
     }
 
+    fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        if exe_path.exists() {
+            fs::remove_file(exe_path)?;
+        }
+        if install_dir.is_dir() {
+            let _ = fs::remove_dir(install_dir);
+        }
+        Ok(())
+    }
+
+    fn spawn_detached(&self, program: &Path, args: &[String], working_dir: &Path) -> Result<()> {
+        Command::new(program)
+            .args(args)
+            .current_dir(working_dir)
+            .spawn()
+            .map_err(|err| InstallerError::System {
+                operation: "spawn_detached".to_owned(),
+                detail: format!("failed to spawn '{}': {err}", program.display()),
+            })?;
+        Ok(())
+    }
+
+    fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
+        if exe_path.exists() {
+            fs::remove_file(exe_path)?;
+        }
+        Ok(())
+    }
+
     fn run_command(
         &self,
         program: &str,
@@ -583,6 +692,25 @@ fn format_registry_subkey_prefix(hive: RegistryHive, scope: InstallScope, subkey
     };
     let normalized = subkey.replace('/', "\\").trim_matches('\\').to_owned();
     format!("{hive_label}\\{normalized}")
+}
+
+/// 将 Unix 模拟注册表子键前缀拆分为所有祖先键（不含根键本身）。
+fn collect_unix_registry_key_chain(prefix: &str) -> Vec<String> {
+    let mut parts = prefix.split('\\');
+    let Some(hive) = parts.next() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = hive.to_owned();
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push('\\');
+        cur.push_str(seg);
+        out.push(cur.clone());
+    }
+    out
 }
 
 /// 构造注册表键值的扁平存储键。

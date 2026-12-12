@@ -4,23 +4,32 @@
 //! PATH 广播、文件关联通知与 ToolHelp 进程快照 API。
 
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use unbound_installer_core::{
     ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
+    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter, is_safe_cleanup_path,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-    HANDLE, LPARAM, RPC_E_CHANGED_MODE, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NOT_SAME_DEVICE,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, RPC_E_CHANGED_MODE,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FileDispositionInfo, FileRenameInfo, GetDiskFreeSpaceExW, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    OPEN_EXISTING, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW, SetFileInformationByHandle,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -28,11 +37,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Environment::SetCurrentDirectoryW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD,
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -226,14 +236,16 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
+        clear_readonly_attribute(path);
         fs::remove_dir(path)?;
         Ok(())
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            fs::remove_dir_all(path)?;
+        if !path.exists() {
+            return Ok(());
         }
+        remove_dir_all_clearing_readonly(path)?;
         Ok(())
     }
 
@@ -269,7 +281,28 @@ impl SystemAdapter for WindowsSystemAdapter {
         Ok(())
     }
 
+    fn copy_file_prefix(&self, from: &Path, to: &Path, max_bytes: u64) -> Result<()> {
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut reader = File::open(from)?.take(max_bytes);
+        let mut writer = File::create(to)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
+        clear_readonly_attribute(path);
         fs::remove_file(path)?;
         Ok(())
     }
@@ -479,6 +512,96 @@ impl SystemAdapter for WindowsSystemAdapter {
             return Ok(());
         }
         check_win32("delete_registry_key", del_err)
+    }
+
+    fn registry_key_exists(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let root = resolve_hkey(hive, scope);
+        let subkey_wide = to_wide_null(subkey);
+        let mut raw_key = HKEY::default();
+
+        // SAFETY: `subkey_wide` 以 NUL 结尾，`raw_key` 为有效输出槽位。
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut raw_key,
+            )
+        };
+        if is_not_found(open_err) {
+            return Ok(false);
+        }
+        check_win32("registry_key_exists", open_err)?;
+        let _key = OwnedHkey(raw_key);
+        Ok(true)
+    }
+
+    fn delete_registry_key_if_empty(
+        &self,
+        hive: RegistryHive,
+        scope: InstallScope,
+        subkey: &str,
+    ) -> Result<bool> {
+        let root = resolve_hkey(hive, scope);
+        let subkey_wide = to_wide_null(subkey);
+        let mut raw_key = HKEY::default();
+
+        // SAFETY: `subkey_wide` 以 NUL 结尾，`raw_key` 为有效输出槽位。
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut raw_key,
+            )
+        };
+        if is_not_found(open_err) {
+            return Ok(false);
+        }
+        check_win32("delete_registry_key_if_empty", open_err)?;
+
+        let mut subkey_count: u32 = 0;
+        let mut value_count: u32 = 0;
+        {
+            let key = OwnedHkey(raw_key);
+            // SAFETY: `key.0` 为有效键句柄，仅查询子键数与值数。
+            let query_err = unsafe {
+                RegQueryInfoKeyW(
+                    key.0,
+                    None,
+                    None,
+                    None,
+                    Some(&mut subkey_count),
+                    None,
+                    None,
+                    Some(&mut value_count),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            check_win32("delete_registry_key_if_empty", query_err)?;
+        }
+
+        if subkey_count > 0 || value_count > 0 {
+            return Ok(false);
+        }
+
+        // SAFETY: 已释放查询句柄且确认子键为空，非递归调用 RegDeleteKeyW 删除空键。
+        let del_err = unsafe { RegDeleteKeyW(root, PCWSTR(subkey_wide.as_ptr())) };
+        if is_not_found(del_err) {
+            return Ok(false);
+        }
+        check_win32("delete_registry_key_if_empty", del_err)?;
+        Ok(true)
     }
 
     fn register_arp(&self, entry: &ArpEntry) -> Result<()> {
@@ -946,18 +1069,163 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn schedule_self_delete(&self, exe_path: &Path, install_dir: &Path) -> Result<()> {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 硬性前置步骤：必须先将当前进程工作目录切离安装目录至 %TEMP%，
+        // 否则即使自身 EXE 已移出，RemoveDirectoryW 仍会返回 ERROR_SHARING_VIOLATION (32)。
+        let temp_wide = path_to_wide_null(&temp_dir);
+        // SAFETY: `temp_wide` 为以 NUL 结尾的有效 UTF-16 路径指针。
+        unsafe { SetCurrentDirectoryW(PCWSTR(temp_wide.as_ptr())) }
+            .ok()
+            .map_err(|err| {
+                sys_err(
+                    "schedule_self_delete",
+                    format!(
+                        "SetCurrentDirectoryW('{}') failed: {err}",
+                        temp_dir.display()
+                    ),
+                )
+            })?;
+
+        let exe_wide = path_to_wide_null(exe_path);
+        let temp_orphan = temp_dir.join(format!("unbound-orphan-{pid}.exe"));
+        let temp_orphan_wide = path_to_wide_null(&temp_orphan);
+
+        // 优先尝试不带 MOVEFILE_COPY_ALLOWED 的同卷重命名，将运行中的自身直接移出安装目录。
+        // SAFETY: 源与目标均为以 NUL 结尾的有效 UTF-16 路径。
+        let move_res = unsafe {
+            MoveFileExW(
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR(temp_orphan_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+
+        if move_res.is_ok() {
+            sync_remove_empty_dir(install_dir)?;
+            let _ = self.schedule_orphan_self_cleanup(&temp_orphan);
+            return Ok(());
+        }
+
+        // SAFETY: 紧随 MoveFileExW 失败后读取当前线程 Win32 错误码。
+        let move_err = unsafe { GetLastError() };
+        if move_err == ERROR_NOT_SAME_DEVICE {
+            // 跨卷场景优先尝试同卷非受保护父目录下的兄弟临时名，保持退出瞬间安装目录同步归零。
+            if let Some(parent) = install_dir.parent()
+                && is_safe_cleanup_path(parent, self)
+            {
+                let sibling_orphan = parent.join(format!(".unbound-orphan-{pid}.exe"));
+                let sibling_wide = path_to_wide_null(&sibling_orphan);
+                // SAFETY: 源与目标均为以 NUL 结尾的有效 UTF-16 路径。
+                let sibling_res = unsafe {
+                    MoveFileExW(
+                        PCWSTR(exe_wide.as_ptr()),
+                        PCWSTR(sibling_wide.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING,
+                    )
+                };
+                if sibling_res.is_ok() {
+                    sync_remove_empty_dir(install_dir)?;
+                    let _ = self.schedule_orphan_self_cleanup(&sibling_orphan);
+                    return Ok(());
+                }
+            }
+
+            // 父目录受保护或不可写时，平滑回退至 %TEMP% 轻量孤儿清理接力进程（零 cmd.exe）。
+            let cleanup_exe = temp_dir.join(format!("unbound-cleanup-{pid}.exe"));
+            self.copy_file(exe_path, &cleanup_exe)?;
+            let cleanup_args = vec![
+                "--cleanup-orphan".to_owned(),
+                pid.to_string(),
+                exe_path.to_string_lossy().into_owned(),
+                "--cleanup-dir".to_owned(),
+                install_dir.to_string_lossy().into_owned(),
+            ];
+            self.spawn_detached(&cleanup_exe, &cleanup_args, &temp_dir)?;
+            let _ = self.schedule_delete_on_reboot(exe_path);
+            let _ = self.schedule_delete_on_reboot(install_dir);
+            return Ok(());
+        }
+
+        Err(sys_err(
+            "schedule_self_delete",
+            format!(
+                "MoveFileExW('{}' -> '{}') failed with Win32 error {}: {}",
+                exe_path.display(),
+                temp_orphan.display(),
+                move_err.0,
+                windows::core::Error::from(move_err)
+            ),
+        ))
+    }
+
+    fn schedule_delete_on_reboot(&self, path: &Path) -> Result<bool> {
+        let wide = path_to_wide_null(path);
+        // SAFETY: `wide` 以 NUL 结尾，目标为 None 表示在下次重启时删除。
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            )
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                // SAFETY: 紧随失败调用读取线程错误码。
+                let code = unsafe { GetLastError() };
+                // Per-User 非管理员场景下写 PendingFileRenameOperations 返回 ERROR_ACCESS_DENIED (5)，按 best-effort 返回 Ok(false)。
+                if code == ERROR_ACCESS_DENIED {
+                    Ok(false)
+                } else {
+                    Err(sys_err(
+                        "schedule_delete_on_reboot",
+                        format!(
+                            "MoveFileExW(DELAY_UNTIL_REBOOT) failed for '{}' with Win32 error {}",
+                            path.display(),
+                            code.0
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn wait_for_process_exit(&self, pid: u32, timeout_ms: u32) -> Result<()> {
+        // SAFETY: 仅申请 SYNCHRONIZE 权限以等待目标进程退出；若进程已退出 OpenProcess 失败直接返回。
+        let Ok(raw_handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+            return Ok(());
+        };
+        let handle = OwnedHandle(raw_handle);
+        // SAFETY: `handle.0` 为有效进程同步句柄。
+        let _ = unsafe { WaitForSingleObject(handle.0, timeout_ms) };
+        Ok(())
+    }
+
+    fn spawn_detached(&self, program: &Path, args: &[String], working_dir: &Path) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let exe_str = exe_path.display().to_string().replace('"', "");
-        let dir_str = install_dir.display().to_string().replace('"', "");
-        // 使用重试循环等待当前卸载进程（含 GUI 完成页停留期间）真正退出后立即删除自身与空安装目录，最长等待约 10 分钟。
-        let raw = format!(
-            r#"/C "for /L %i in (1,1,600) do (del /F /Q "{exe_str}" >NUL 2>&1 & if not exist "{exe_str}" (rmdir "{dir_str}" >NUL 2>&1 & exit /b 0) & ping 127.0.0.1 -n 2 >NUL)""#
-        );
-        let _ = Command::new("cmd.exe")
-            .raw_arg(&raw)
-            .current_dir(std::env::temp_dir())
+        Command::new(program)
+            .args(args)
+            .current_dir(working_dir)
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            .spawn()
+            .map_err(|err| {
+                sys_err(
+                    "spawn_detached",
+                    format!("failed to spawn '{}': {err}", program.display()),
+                )
+            })?;
+        Ok(())
+    }
+
+    fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
+        // 先尝试 NTFS ADS 重命名 + FileDispositionInfo 自删（无需管理员权限，进程退出瞬间归零）。
+        if try_ntfs_self_delete_via_ads(exe_path) {
+            return Ok(());
+        }
+        // 回退 best-effort 重启删除（非管理员遇 ERROR_ACCESS_DENIED 返回 Ok(false) 不报错）。
+        let _ = self.schedule_delete_on_reboot(exe_path)?;
         Ok(())
     }
 
@@ -1117,4 +1385,143 @@ fn normalize_path_segment(segment: &str) -> String {
         .trim()
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
+}
+
+/// 清除 Windows 文件或目录的只读属性（`FILE_ATTRIBUTE_READONLY`），防止卸载删除被只读标记阻断。
+fn clear_readonly_attribute(path: &Path) {
+    let wide = path_to_wide_null(path);
+    // SAFETY: `wide` 为以 NUL 结尾的有效 UTF-16 路径指针。
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return;
+    }
+    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+        // SAFETY: 仅清除只读位，其余文件属性保持不变。
+        let _ = unsafe {
+            SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared))
+        };
+    }
+}
+
+/// 递归清除只读属性并删除目录树（遇重解析点/符号链接仅移除链接本身，不递归进入目标目录）。
+fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    clear_readonly_attribute(path);
+    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    if meta.file_type().is_symlink() || is_reparse {
+        if meta.file_type().is_dir() {
+            return fs::remove_dir(path);
+        }
+        return fs::remove_file(path);
+    }
+    if !meta.file_type().is_dir() {
+        return fs::remove_file(path);
+    }
+
+    for entry_res in fs::read_dir(path)? {
+        let entry = entry_res?;
+        let child = entry.path();
+        remove_dir_all_clearing_readonly(&child)?;
+    }
+    clear_readonly_attribute(path);
+    fs::remove_dir(path)
+}
+
+/// 同步删除已清空的安装目录（清除只读属性后直接调用 `RemoveDirectoryW`）。
+fn sync_remove_empty_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    clear_readonly_attribute(dir);
+    let dir_wide = path_to_wide_null(dir);
+    // SAFETY: `dir_wide` 为以 NUL 结尾的有效 UTF-16 目录路径。
+    unsafe { RemoveDirectoryW(PCWSTR(dir_wide.as_ptr())) }.map_err(|err| {
+        sys_err(
+            "schedule_self_delete",
+            format!("RemoveDirectoryW('{}') failed: {err}", dir.display()),
+        )
+    })
+}
+
+/// 在 NTFS 卷上通过重命名主数据流至备用数据流（ADS）并标记 `FileDispositionInfo` 实现运行中 EXE 退出瞬间自删。
+///
+/// 该技术无需管理员权限、不依赖 `cmd.exe` 且不依赖重启；非 NTFS 卷（如 FAT32/exFAT）不支持时返回 `false`。
+fn try_ntfs_self_delete_via_ads(exe_path: &Path) -> bool {
+    let wide = path_to_wide_null(exe_path);
+
+    // 1. 以 DELETE 权限打开自身并将默认数据流重命名为备用数据流 `:unbound_del`。
+    // SAFETY: `wide` 为有效 UTF-16 路径指针，句柄由 OwnedHandle 管理关闭。
+    let Ok(raw_h1) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (DELETE | SYNCHRONIZE).0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }) else {
+        return false;
+    };
+    {
+        let h1 = OwnedHandle(raw_h1);
+        let stream_name: Vec<u16> = ":unbound_del".encode_utf16().collect();
+        let name_bytes_len = stream_name.len() * size_of::<u16>();
+        let header_size = size_of::<FILE_RENAME_INFO>();
+        let total_size = header_size + name_bytes_len;
+        let mut buf = vec![0u8; total_size];
+
+        // SAFETY: `buf` 大小覆盖完整 FILE_RENAME_INFO 结构体与柔性 UTF-16 流名尾部。
+        unsafe {
+            let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            (*info).FileNameLength = u32::try_from(name_bytes_len).unwrap_or(0);
+            let dst = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+            std::ptr::copy_nonoverlapping(stream_name.as_ptr(), dst, stream_name.len());
+
+            if SetFileInformationByHandle(
+                h1.0,
+                FileRenameInfo,
+                buf.as_ptr().cast::<c_void>(),
+                u32::try_from(total_size).unwrap_or(0),
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    // 2. 重新打开文件并设置 FileDispositionInfo { DeleteFile: true }，进程退出释放镜像后立即 unlink。
+    // SAFETY: `wide` 为有效 UTF-16 路径指针，句柄由 OwnedHandle 管理关闭。
+    let Ok(raw_h2) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (DELETE | SYNCHRONIZE).0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }) else {
+        return false;
+    };
+    let h2 = OwnedHandle(raw_h2);
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `disp` 指向有效栈上 FILE_DISPOSITION_INFO 结构体，长度匹配。
+    unsafe {
+        SetFileInformationByHandle(
+            h2.0,
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast::<c_void>(),
+            u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+        )
+        .is_ok()
+    }
 }
