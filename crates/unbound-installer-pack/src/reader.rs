@@ -575,4 +575,8 @@ impl PayloadSource for UpkgPayloadSource {
         self.reader
             .preview_component_entries(component_id, payload_prefix)
     }
+
+    fn stub_size_bytes(&self) -> Option<u64> {
+        Some(self.reader.layout().stub_len)
+    }
 }

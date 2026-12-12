@@ -1,21 +1,29 @@
 //! 核心事务安装引擎（InstallEngine），支持安装、升级、修复、修改、卸载与自动 LIFO 回滚。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use semver::Version;
 
+use crate::budget::{OwnershipBucket, PathOwnershipBudget};
 use crate::error::{InstallerError, Result};
 use crate::journal::{JournalEntry, TransactionJournal};
 use crate::manifest::{ComponentSpec, HookCommand, InstallScope, InstallerManifest, ScopePolicy};
-use crate::receipt::{InstallReceipt, ReceiptFileAssociation, ReceiptRegistryEntry};
+use crate::receipt::{
+    InstallReceipt, ReceiptFileAssociation, ReceiptManifestSnapshot, ReceiptRegistryEntry,
+};
 use crate::step::{CustomStep, CustomStepPhase, StepContext};
+use crate::storage::{
+    CleanupPolicy, ResolvedStoragePath, StorageCategory, glob_matches, is_safe_cleanup_path,
+    is_scoped_match_glob, is_shared_namespace_path, load_storage_pointer_file, merge_storage_paths,
+    resolve_storage_paths,
+};
 use crate::traits::{
     ArpEntry, CancellationToken, FileAssociationRequest, InstallProgress, InstallStage,
     PayloadSource, ProgressSink, ShortcutRequest, SystemAdapter,
 };
-use crate::vars::{VarContext, expand_path, expand_template};
+use crate::vars::{VarContext, expand_path, expand_template, find_unexpanded_env_vars};
 
 /// 升级或修改期间存放覆盖备份文件的内部子目录名。
 const BACKUP_DIR_NAME: &str = ".unbound-backup";
@@ -160,21 +168,27 @@ impl InstallRequest {
     }
 }
 
-/// 卸载前的分类磁盘体积明细（应用本体 / 缓存目录 / 用户数据目录）。
+/// 卸载前的分类磁盘体积明细（应用本体 / 可再生资产 / 用户数据与配置 / 8 类明细及局部跳过计数）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UninstallSizeBreakdown {
-    /// 应用安装目录实际占用字节数。
+    /// 应用安装目录实际占用字节数（与勾选后实际删除口径严格一致）。
     pub app_bytes: u64,
-    /// 缓存目录合计实际占用字节数。
+    /// 可再生资产（缓存/日志/崩溃转储/更新暂存/运行态/临时文件）合计实际占用字节数。
     pub cache_bytes: u64,
-    /// 用户数据目录合计实际占用字节数。
+    /// 用户数据与配置合计实际占用字节数。
     pub data_bytes: u64,
     /// 应用安装根目录路径。
     pub app_dir: PathBuf,
-    /// 已解析的缓存目录路径列表。
+    /// 已解析的可再生资产目录路径列表。
     pub cache_dirs: Vec<PathBuf>,
-    /// 已解析的用户数据目录路径列表。
+    /// 已解析的用户数据与配置目录路径列表。
     pub data_dirs: Vec<PathBuf>,
+    /// 按 8 类 `StorageCategory` 细分的去重占用字节数。
+    pub category_bytes: BTreeMap<StorageCategory, u64>,
+    /// 扫描过程中因权限拒绝或条目消失而跳过的条目数（局部容错，不退化为未知）。
+    pub skipped_entries: u64,
+    /// 扫描与指针文件加载过程中产生的非致命诊断警告。
+    pub warnings: Vec<String>,
 }
 
 impl UninstallSizeBreakdown {
@@ -361,7 +375,7 @@ impl<'a> InstallEngine<'a> {
         }
     }
 
-    /// 读取目标安装目录的收据并递归统计应用本体、缓存目录与用户数据目录的实际磁盘占用。
+    /// 读取目标安装目录的收据并经 `PathOwnershipBudget` 去重统计应用本体与 8 类存储路径的实际磁盘占用。
     pub fn calculate_uninstall_sizes(&self, install_dir: &Path) -> Result<UninstallSizeBreakdown> {
         let Some(receipt) = InstallReceipt::load_from_adapter(self.sys, install_dir)? else {
             return Err(InstallerError::NotInstalled(install_dir.to_path_buf()));
@@ -372,22 +386,74 @@ impl<'a> InstallEngine<'a> {
         } else {
             receipt.install_dir.clone()
         };
-        let mut app_excludes =
-            Vec::with_capacity(receipt.data_dirs.len() + receipt.cache_dirs.len());
-        app_excludes.extend(receipt.data_dirs.iter().cloned());
-        app_excludes.extend(receipt.cache_dirs.iter().cloned());
-        let app_bytes = self.sys.dir_size_bytes_excluding(&app_dir, &app_excludes)?;
-        let cache_bytes = sum_dirs_size_bytes_excluding(self.sys, &receipt.cache_dirs, &[])?;
-        let data_bytes =
-            sum_dirs_size_bytes_excluding(self.sys, &receipt.data_dirs, &receipt.cache_dirs)?;
+
+        let var_ctx = VarContext {
+            app_id: receipt.app_id.clone(),
+            app_name: receipt.app_name.clone(),
+            app_version: receipt.version.clone(),
+            publisher: receipt
+                .manifest_snapshot
+                .as_ref()
+                .map(|s| s.publisher.clone())
+                .unwrap_or_default(),
+            install_dir: Some(app_dir.clone()),
+        };
+
+        // 合并静态收据存储路径与运行期指针文件声明的自定义路径。
+        let mut warnings = Vec::new();
+        let merged_storage_paths = if let Some(pointer_path) = &receipt.storage_pointer_file {
+            let loaded = load_storage_pointer_file(self.sys, pointer_path, &var_ctx);
+            warnings.extend(loaded.warnings);
+            merge_storage_paths(&receipt.storage_paths, &loaded.paths)
+        } else {
+            receipt.storage_paths.clone()
+        };
+
+        let mut budget = PathOwnershipBudget::new();
+        budget.add_storage_paths(&merged_storage_paths);
+        if receipt.owns_install_dir {
+            budget.add_path(&app_dir, OwnershipBucket::App);
+        }
+
+        let mut summary = budget.compute(self.sys);
+        if !receipt.owns_install_dir {
+            let mut explicit_files = receipt.installed_files.clone();
+            if let Some(uninstaller) = &receipt.uninstaller_path {
+                explicit_files.push(uninstaller.clone());
+            }
+            explicit_files.push(InstallReceipt::receipt_path(&app_dir));
+            let conservative_app = budget.compute_conservative_app_bytes(
+                self.sys,
+                &explicit_files,
+                &app_dir,
+                &receipt.install_dir_cleanup_globs,
+            );
+            summary.app.merge(conservative_app);
+        }
+
+        warnings.extend(summary.all_warnings());
+
+        let cache_dirs = merged_storage_paths
+            .iter()
+            .filter(|entry| entry.category.is_regenerable())
+            .map(|entry| entry.path.clone())
+            .collect();
+        let data_dirs = merged_storage_paths
+            .iter()
+            .filter(|entry| entry.category.is_user_data_tier())
+            .map(|entry| entry.path.clone())
+            .collect();
 
         Ok(UninstallSizeBreakdown {
-            app_bytes,
-            cache_bytes,
-            data_bytes,
+            app_bytes: summary.app.bytes,
+            cache_bytes: summary.regenerable_bytes(),
+            data_bytes: summary.user_data_bytes(),
             app_dir,
-            cache_dirs: receipt.cache_dirs,
-            data_dirs: receipt.data_dirs,
+            cache_dirs,
+            data_dirs,
+            category_bytes: summary.category_bytes_map(),
+            skipped_entries: summary.skipped_entries(),
+            warnings,
         })
     }
 
@@ -565,7 +631,22 @@ impl<'a> InstallEngine<'a> {
             .filter(|c| selected_set.contains(c.id.as_str()))
             .map(|c| c.size_bytes)
             .fold(0u64, u64::saturating_add);
-        let required_bytes = manifest.install.min_disk_space_bytes.max(components_size);
+        // 若需注册自包含卸载器，则将纯 Stub 二进制体积计入安装磁盘空间预检。
+        let stub_bytes = if manifest.install.register_uninstaller {
+            payload.stub_size_bytes().unwrap_or_else(|| {
+                self.sys
+                    .current_executable()
+                    .ok()
+                    .map_or(0, |exe| self.sys.scan_size_report(&exe, &[]).bytes)
+            })
+        } else {
+            0
+        };
+        let estimated_payload_bytes = components_size.saturating_add(stub_bytes);
+        let required_bytes = manifest
+            .install
+            .min_disk_space_bytes
+            .max(estimated_payload_bytes);
         let available_bytes = self.sys.available_disk_space(&install_dir)?;
         if available_bytes < required_bytes {
             return Err(InstallerError::InsufficientDiskSpace {
@@ -695,6 +776,20 @@ impl<'a> InstallEngine<'a> {
         }
 
         cancel.check()?;
+
+        // 在创建目录前判定本次安装是否独占安装目录（升级继承既有标记；全新安装时新建或空目录为 true）。
+        let owns_install_dir = if let Some(old_receipt) = existing_receipt {
+            old_receipt.owns_install_dir
+        } else if !self.sys.path_exists(install_dir) {
+            true
+        } else if self.sys.is_dir(install_dir) {
+            self.sys
+                .list_dir_entries(install_dir)
+                .map(|entries| entries.is_empty())
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         // 确保安装根目录存在。
         if !self.sys.path_exists(install_dir) {
@@ -1045,11 +1140,28 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 展开清单声明的数据目录与缓存目录模板，供 ARP 实际体积计算与收据持久化使用。
-        let expanded_data_dirs =
-            expand_unique_dirs(&manifest.install.data_dirs, &var_ctx, self.sys);
-        let expanded_cache_dirs =
-            expand_unique_dirs(&manifest.install.cache_dirs, &var_ctx, self.sys);
+        // 展开清单声明的强类型存储路径与可选运行期指针文件路径，供 ARP 去重体积统计与收据持久化使用。
+        let (expanded_storage_paths, storage_warnings) =
+            resolve_storage_paths(&manifest.storage_paths, &var_ctx, self.sys);
+        warnings.extend(storage_warnings);
+
+        let expanded_pointer_file = manifest
+            .install
+            .storage_pointer_file
+            .as_deref()
+            .and_then(|tpl| {
+                let expanded = expand_path(tpl.trim(), &var_ctx, self.sys);
+                let unexpanded = find_unexpanded_env_vars(&expanded.to_string_lossy());
+                if !unexpanded.is_empty() {
+                    warnings.push(format!(
+                        "ignored storage_pointer_file '{tpl}' due to unexpanded environment variable(s): {}",
+                        unexpanded.join(", ")
+                    ));
+                    None
+                } else {
+                    Some(expanded)
+                }
+            });
 
         // 阶段 8：复制自包含卸载器并注册 ARP 卸载入口。
         let mut arp_registered = false;
@@ -1086,31 +1198,29 @@ impl<'a> InstallEngine<'a> {
                 self.sys.copy_file(&current_exe, &target_uninstaller)?;
             }
 
-            // 实时统计安装目录已写入文件（扣除临时备份目录）+ 既有缓存/数据目录大小，并与清单声明取最大值兜底。
+            // 通过 PathOwnershipBudget 去重计算安装目录（排除临时备份目录）+ 全部存储路径与指针路径的总占用字节。
             let declared_bytes: u64 = manifest
                 .components
                 .iter()
                 .filter(|c| selected_set.contains(c.id.as_str()))
                 .map(|c| c.size_bytes)
                 .fold(0u64, u64::saturating_add);
-            let backup_bytes = if self.sys.is_dir(backup_root) {
-                self.sys.dir_size_bytes(backup_root).unwrap_or(0)
+            let merged_arp_storage = if let Some(ptr_path) = &expanded_pointer_file {
+                let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
+                warnings.extend(loaded.warnings);
+                merge_storage_paths(&expanded_storage_paths, &loaded.paths)
             } else {
-                0
+                expanded_storage_paths.clone()
             };
-            let actual_install_bytes = self
-                .sys
-                .dir_size_bytes(install_dir)
-                .unwrap_or(0)
-                .saturating_sub(backup_bytes);
-            let actual_cache_bytes =
-                sum_dirs_size_bytes(self.sys, &expanded_cache_dirs).unwrap_or(0);
-            let actual_data_bytes = sum_dirs_size_bytes(self.sys, &expanded_data_dirs).unwrap_or(0);
-            let estimated_size_kb = actual_install_bytes
-                .saturating_add(actual_cache_bytes)
-                .saturating_add(actual_data_bytes)
-                .max(declared_bytes)
-                .div_ceil(1024);
+            let mut arp_budget = PathOwnershipBudget::new();
+            arp_budget.add_path(install_dir, OwnershipBucket::App);
+            if self.sys.is_dir(backup_root) {
+                arp_budget.add_excluded(backup_root);
+            }
+            arp_budget.add_storage_paths(&merged_arp_storage);
+            let arp_summary = arp_budget.compute(self.sys);
+            warnings.extend(arp_summary.all_warnings());
+            let estimated_size_kb = arp_summary.total_bytes().max(declared_bytes).div_ceil(1024);
 
             let uninstall_cmd = format!(
                 "\"{}\" --uninstall --dir \"{}\"",
@@ -1190,6 +1300,15 @@ impl<'a> InstallEngine<'a> {
             None,
         ));
         cancel.check()?;
+        let manifest_snapshot = ReceiptManifestSnapshot {
+            publisher: manifest.app.publisher.clone(),
+            executable: manifest.app.executable.clone(),
+            running_processes: manifest.install.running_processes.clone(),
+            hooks: manifest.hooks.clone(),
+            storage_paths: expanded_storage_paths.clone(),
+            storage_pointer_file: expanded_pointer_file.clone(),
+            install_dir_cleanup_globs: manifest.install.install_dir_cleanup_globs.clone(),
+        };
         let receipt = InstallReceipt {
             schema_version: crate::manifest::CURRENT_SCHEMA_VERSION,
             app_id: manifest.app.id.clone(),
@@ -1203,10 +1322,14 @@ impl<'a> InstallEngine<'a> {
             path_entries: added_path_entries,
             file_associations: registered_assocs,
             registry_entries: written_registry,
+            created_registry_keys: Vec::new(),
             arp_registered,
             uninstaller_path,
-            data_dirs: expanded_data_dirs,
-            cache_dirs: expanded_cache_dirs,
+            owns_install_dir,
+            storage_paths: expanded_storage_paths,
+            storage_pointer_file: expanded_pointer_file,
+            install_dir_cleanup_globs: manifest.install.install_dir_cleanup_globs.clone(),
+            manifest_snapshot: Some(manifest_snapshot),
         };
         let receipt_path = receipt.save_to_adapter(self.sys)?;
         if !backed_up_originals.contains(&receipt_path) {
@@ -1399,22 +1522,22 @@ impl<'a> InstallEngine<'a> {
             self.sys.remove_file(&receipt_path)?;
         }
 
-        // 7. 按请求开关分别清理缓存目录（默认删）与用户数据目录（默认保留），正确处理缓存嵌套在数据目录内的场景。
-        if request.remove_cache {
-            remove_extra_dirs(self.sys, &receipt.cache_dirs, cancel)?;
-        }
-        if request.remove_data {
-            if request.remove_cache {
-                remove_extra_dirs(self.sys, &receipt.data_dirs, cancel)?;
-            } else {
-                remove_dirs_preserving_nested(
-                    self.sys,
-                    &receipt.data_dirs,
-                    &receipt.cache_dirs,
-                    cancel,
-                )?;
-            }
-        }
+        // 7. 合并静态收据存储路径与运行期指针文件发现的自定义路径，按两档开关与策略安全清理。
+        let merged_storage = if let Some(ptr_path) = &receipt.storage_pointer_file {
+            let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
+            warnings.extend(loaded.warnings);
+            merge_storage_paths(&receipt.storage_paths, &loaded.paths)
+        } else {
+            receipt.storage_paths.clone()
+        };
+        remove_storage_paths(
+            self.sys,
+            &merged_storage,
+            request.remove_cache,
+            request.remove_data,
+            cancel,
+            &mut warnings,
+        )?;
 
         // 8. 尝试删除自包含卸载器副本；若当前进程即该卸载器导致文件被锁则安排退出后延迟自删。
         let mut deferred_self_uninstaller: Option<PathBuf> = None;
@@ -1708,100 +1831,158 @@ fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
     normalize(lhs) == normalize(rhs)
 }
 
-/// 展开路径模板列表，过滤空白项并按原始顺序去重。
-fn expand_unique_dirs(
-    templates: &[String],
-    var_ctx: &VarContext,
-    sys: &dyn SystemAdapter,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
-    for template in templates {
-        let trimmed = template.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let expanded = expand_path(trimmed, var_ctx, sys);
-        if !expanded.as_os_str().is_empty() && seen.insert(expanded.clone()) {
-            dirs.push(expanded);
-        }
+/// 判断单条存储路径在当前卸载勾选状态下是否应当被清理。
+fn should_remove_storage_entry(
+    entry: &ResolvedStoragePath,
+    remove_cache: bool,
+    remove_data: bool,
+) -> bool {
+    match entry.cleanup_policy {
+        CleanupPolicy::AlwaysRemove => true,
+        CleanupPolicy::NeverRemove => false,
+        CleanupPolicy::RemoveByDefault => remove_cache,
+        CleanupPolicy::KeepByDefault => remove_data,
     }
-    dirs
 }
 
-/// 统计一组目录的总磁盘占用字节数（去重、跳过嵌套在同组更外层目录中的子路径以及 `exclude` 子树）。
-fn sum_dirs_size_bytes_excluding(
+/// 按策略安全清理强类型存储路径列表（100% 经由 SystemAdapter，支持嵌套保留、glob 定向删除与空父目录回收）。
+fn remove_storage_paths(
     sys: &dyn SystemAdapter,
-    dirs: &[PathBuf],
-    exclude: &[PathBuf],
-) -> Result<u64> {
-    let mut normalized: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        if normalized
-            .iter()
-            .any(|existing| crate::traits::path_is_within(dir, existing))
-        {
-            continue;
-        }
-        normalized.retain(|existing| !crate::traits::path_is_within(existing, dir));
-        normalized.push(dir.clone());
-    }
-    let mut total = 0u64;
-    for dir in normalized {
-        total = total.saturating_add(sys.dir_size_bytes_excluding(&dir, exclude)?);
-    }
-    Ok(total)
-}
-
-/// 删除 `dirs` 中的目录，但完整保留嵌套在其内部的 `preserve` 子树（例如删除 data 但保留 data/cache）。
-fn remove_dirs_preserving_nested(
-    sys: &dyn SystemAdapter,
-    dirs: &[PathBuf],
-    preserve: &[PathBuf],
+    entries: &[ResolvedStoragePath],
+    remove_cache: bool,
+    remove_data: bool,
     cancel: &CancellationToken,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
-    for dir in dirs {
+    let mut to_remove: Vec<&ResolvedStoragePath> = Vec::new();
+    let mut to_preserve: Vec<PathBuf> = Vec::new();
+
+    for entry in entries {
+        if should_remove_storage_entry(entry, remove_cache, remove_data) {
+            to_remove.push(entry);
+        } else if entry.match_glob.is_none() && !entry.path.as_os_str().is_empty() {
+            to_preserve.push(entry.path.clone());
+        }
+    }
+
+    for entry in to_remove {
         cancel.check()?;
-        if dir.as_os_str().is_empty() || !sys.path_exists(dir) {
+        if entry.path.as_os_str().is_empty() || !sys.path_exists(&entry.path) {
             continue;
         }
-        let has_nested_preserve = preserve
-            .iter()
-            .any(|p| !p.as_os_str().is_empty() && crate::traits::path_is_within(p, dir));
-        if !has_nested_preserve {
-            if sys.is_dir(dir) {
-                sys.remove_dir_all(dir)?;
-            } else {
-                sys.remove_file(dir)?;
+
+        // 若配置了 match_glob，仅定向删除匹配通配符的直接子项（保护跨应用共享目录）。
+        if let Some(pattern) = entry.match_glob.as_deref() {
+            if !is_scoped_match_glob(pattern) {
+                warnings.push(format!(
+                    "skipped unsafe broad glob '{}' under '{}'",
+                    pattern,
+                    entry.path.display()
+                ));
+                continue;
+            }
+            if sys.is_dir(&entry.path) {
+                match sys.list_dir_entries(&entry.path) {
+                    Ok(children) => {
+                        for child in children {
+                            cancel.check()?;
+                            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if !glob_matches(pattern, name) {
+                                continue;
+                            }
+                            if to_preserve
+                                .iter()
+                                .any(|p| crate::traits::path_is_within(&child, p))
+                            {
+                                continue;
+                            }
+                            let res = if sys.is_dir(&child) {
+                                sys.remove_dir_all(&child)
+                            } else {
+                                sys.remove_file(&child)
+                            };
+                            if let Err(err) = res {
+                                warnings.push(format!(
+                                    "failed to remove matched entry '{}': {err}",
+                                    child.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => warnings.push(format!(
+                        "failed to list directory '{}' for glob cleanup: {err}",
+                        entry.path.display()
+                    )),
+                }
             }
             continue;
         }
-        remove_fs_entries_except(dir, preserve, cancel)?;
+
+        // 整目录删除必须通过跨应用共享目录与安全根路径守卫。
+        if is_shared_namespace_path(&entry.path) || !is_safe_cleanup_path(&entry.path, sys) {
+            warnings.push(format!(
+                "blocked unsafe whole-directory removal for '{}'",
+                entry.path.display()
+            ));
+            continue;
+        }
+
+        let has_nested_preserve = to_preserve
+            .iter()
+            .any(|p| crate::traits::path_is_within(p, &entry.path));
+        if !has_nested_preserve {
+            if sys.is_dir(&entry.path) {
+                sys.remove_dir_all(&entry.path)?;
+            } else {
+                sys.remove_file(&entry.path)?;
+            }
+        } else {
+            remove_entries_preserving_nested(sys, &entry.path, &to_preserve, cancel, warnings)?;
+        }
+
+        // 若声明了 prune_empty_parent 且父目录通过安全根守卫，则尝试回收变空的直接父目录。
+        if entry.prune_empty_parent
+            && let Some(parent) = entry.path.parent()
+            && is_safe_cleanup_path(parent, sys)
+            && !is_shared_namespace_path(parent)
+            && sys.is_dir(parent)
+            && let Ok(remaining) = sys.list_dir_entries(parent)
+            && remaining.is_empty()
+            && let Err(err) = sys.remove_dir(parent)
+        {
+            warnings.push(format!(
+                "failed to prune empty parent directory '{}': {err}",
+                parent.display()
+            ));
+        }
     }
+
     Ok(())
 }
 
-/// 递归删除目录中不属于 `preserve` 子树及其祖先链的条目。
-fn remove_fs_entries_except(
+/// 经由 SystemAdapter 递归删除目录中不属于 `preserve` 子树及其祖先链的条目（零 std::fs 旁路）。
+fn remove_entries_preserving_nested(
+    sys: &dyn SystemAdapter,
     dir: &Path,
     preserve: &[PathBuf],
     cancel: &CancellationToken,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+    let entries = match sys.list_dir_entries(dir) {
+        Ok(list) => list,
+        Err(err) => {
+            warnings.push(format!(
+                "failed to list directory '{}' during preserved cleanup: {err}",
+                dir.display()
+            ));
+            return Ok(());
+        }
     };
-    for entry_res in entries {
+
+    for path in entries {
         cancel.check()?;
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
         if preserve
             .iter()
             .any(|p| crate::traits::path_is_within(&path, p))
@@ -1811,48 +1992,17 @@ fn remove_fs_entries_except(
         let is_ancestor_of_preserve = preserve
             .iter()
             .any(|p| crate::traits::path_is_within(p, &path));
-        if is_ancestor_of_preserve && path.is_dir() {
-            remove_fs_entries_except(&path, preserve, cancel)?;
-        } else if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-    Ok(())
-}
-
-/// 累计多个目录路径的实际磁盘占用总字节数（自动去重）。
-fn sum_dirs_size_bytes(sys: &dyn SystemAdapter, dirs: &[PathBuf]) -> Result<u64> {
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    for dir in dirs {
-        if seen.insert(dir) {
-            total = total.saturating_add(sys.dir_size_bytes(dir)?);
-        }
-    }
-    Ok(total)
-}
-
-/// 递归删除缓存或用户数据目录列表（跳过不存在路径并禁止误删根目录）。
-fn remove_extra_dirs(
-    sys: &dyn SystemAdapter,
-    dirs: &[PathBuf],
-    cancel: &CancellationToken,
-) -> Result<()> {
-    for dir in dirs {
-        cancel.check()?;
-        // 防御性校验：禁止递归删除根目录或空路径。
-        if dir.as_os_str().is_empty() || dir.parent().is_none() {
-            continue;
-        }
-        if !sys.path_exists(dir) {
-            continue;
-        }
-        if sys.is_dir(dir) {
-            sys.remove_dir_all(dir)?;
-        } else {
-            sys.remove_file(dir)?;
+        if is_ancestor_of_preserve && sys.is_dir(&path) {
+            remove_entries_preserving_nested(sys, &path, preserve, cancel, warnings)?;
+        } else if sys.is_dir(&path) {
+            if let Err(err) = sys.remove_dir_all(&path) {
+                warnings.push(format!(
+                    "failed to remove directory '{}': {err}",
+                    path.display()
+                ));
+            }
+        } else if let Err(err) = sys.remove_file(&path) {
+            warnings.push(format!("failed to remove file '{}': {err}", path.display()));
         }
     }
     Ok(())

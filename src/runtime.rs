@@ -388,32 +388,73 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         InstallScope::PerMachine => ScopePolicy::PerMachine,
     };
 
+    let snapshot = receipt.manifest_snapshot.as_ref();
+    let publisher = snapshot
+        .map(|s| s.publisher.clone())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "Unknown Publisher".to_owned());
+    let executable = snapshot
+        .map(|s| s.executable.clone())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "app.exe".to_owned());
+    let running_processes = snapshot
+        .map(|s| s.running_processes.clone())
+        .unwrap_or_default();
+    let hooks = snapshot.map(|s| s.hooks.clone()).unwrap_or_default();
+    let install_dir_cleanup_globs = if !receipt.install_dir_cleanup_globs.is_empty() {
+        receipt.install_dir_cleanup_globs.clone()
+    } else {
+        snapshot
+            .map(|s| s.install_dir_cleanup_globs.clone())
+            .unwrap_or_default()
+    };
+    let storage_pointer_file = receipt
+        .storage_pointer_file
+        .as_ref()
+        .or_else(|| snapshot.and_then(|s| s.storage_pointer_file.as_ref()))
+        .map(|p| p.to_string_lossy().into_owned());
+    let storage_paths = receipt
+        .storage_paths
+        .iter()
+        .map(|item| unbound_installer_core::StoragePathSpec {
+            path: item.path.to_string_lossy().into_owned(),
+            category: item.category,
+            cleanup_policy: item.cleanup_policy,
+            prune_empty_parent: item.prune_empty_parent,
+            match_glob: item.match_glob.clone(),
+        })
+        .collect();
+
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
         app: AppMetadata {
             id: receipt.app_id.clone(),
             name: receipt.app_name.clone(),
             version: receipt.version.clone(),
-            publisher: "Unknown Publisher".to_owned(),
+            publisher,
             description: None,
             homepage: None,
             support_url: None,
             license_file: None,
             license_text: None,
-            executable: "app.exe".to_owned(),
+            executable,
             icon: None,
         },
         install: InstallConfig {
             scope: scope_policy,
             default_scope: receipt.scope,
+            running_processes,
+            storage_pointer_file,
+            install_dir_cleanup_globs,
             ..InstallConfig::default()
         },
         components,
+        storage_paths,
         shortcuts: Vec::new(),
         path_entries: Vec::new(),
         file_associations: Vec::new(),
         registry_entries: Vec::new(),
-        hooks: Default::default(),
+        hooks,
         theme: ThemeSpec::default(),
     }
 }
@@ -836,6 +877,7 @@ mod tests {
                 payload_prefix: String::new(),
                 parent: None,
             }],
+            storage_paths: Vec::new(),
             shortcuts: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
@@ -869,10 +911,29 @@ mod tests {
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
             arp_registered: true,
             uninstaller_path: Some(embedded_uninstaller.clone()),
-            data_dirs: vec![data_dir.clone()],
-            cache_dirs: vec![cache_dir.clone()],
+            owns_install_dir: true,
+            storage_paths: vec![
+                unbound_installer_core::ResolvedStoragePath {
+                    path: data_dir.clone(),
+                    category: unbound_installer_core::StorageCategory::UserData,
+                    cleanup_policy: unbound_installer_core::CleanupPolicy::KeepByDefault,
+                    prune_empty_parent: false,
+                    match_glob: None,
+                },
+                unbound_installer_core::ResolvedStoragePath {
+                    path: cache_dir.clone(),
+                    category: unbound_installer_core::StorageCategory::Cache,
+                    cleanup_policy: unbound_installer_core::CleanupPolicy::RemoveByDefault,
+                    prune_empty_parent: false,
+                    match_glob: None,
+                },
+            ],
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: None,
         };
         receipt
             .save_to_adapter(mock.as_ref())
@@ -970,6 +1031,7 @@ mod tests {
                 payload_prefix: String::new(),
                 parent: None,
             }],
+            storage_paths: Vec::new(),
             shortcuts: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
@@ -998,10 +1060,14 @@ mod tests {
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
             arp_registered: true,
             uninstaller_path: None,
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: None,
         };
         receipt
             .save_to_adapter(mock.as_ref())

@@ -181,7 +181,7 @@ pub fn render_manifest_template(app_id: &str, name: &str, version: &str) -> Resu
         .unwrap_or("app");
     let template = format!(
         r#"# Unbound Installer declarative manifest
-schema_version = 1
+schema_version = 2
 
 [app]
 id = "{app_id}"

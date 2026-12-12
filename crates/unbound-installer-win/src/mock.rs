@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use unbound_installer_core::{
     ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
+    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SizeScanReport, SystemAdapter,
 };
 
 /// 默认模拟可用磁盘空间（10 GiB）。
@@ -90,6 +90,8 @@ struct MockState {
     env_vars: HashMap<String, String>,
     files: BTreeMap<PathBuf, Vec<u8>>,
     dirs: BTreeSet<PathBuf>,
+    permission_denied_paths: BTreeSet<PathBuf>,
+    symlinks: BTreeSet<PathBuf>,
     available_disk_space: u64,
     is_elevated: bool,
     current_executable: PathBuf,
@@ -147,6 +149,8 @@ impl MockState {
             env_vars,
             files,
             dirs,
+            permission_denied_paths: BTreeSet::new(),
+            symlinks: BTreeSet::new(),
             available_disk_space: DEFAULT_DISK_SPACE_BYTES,
             is_elevated: false,
             current_executable: current_exe,
@@ -242,6 +246,37 @@ impl MockSystemAdapter {
     }
 
     /// 预置内存文件（不计入故障注入的写入计数器）。
+    /// 标记指定路径在扫描体积或列举目录时模拟 `PermissionDenied`（链式构造）。
+    #[must_use]
+    pub fn with_permission_denied(self, path: impl AsRef<Path>) -> Self {
+        self.add_permission_denied(path);
+        self
+    }
+
+    /// 标记指定路径在扫描体积或列举目录时模拟 `PermissionDenied`。
+    pub fn add_permission_denied(&self, path: impl AsRef<Path>) {
+        let mut state = self.lock();
+        let norm = normalize_path(path.as_ref());
+        state.ensure_parent_dirs(&norm);
+        state.dirs.insert(norm.clone());
+        state.permission_denied_paths.insert(norm);
+    }
+
+    /// 标记指定路径为符号链接或目录联接，体积扫描时自动跳过以防循环（链式构造）。
+    #[must_use]
+    pub fn with_symlink(self, path: impl AsRef<Path>) -> Self {
+        self.add_symlink(path);
+        self
+    }
+
+    /// 标记指定路径为符号链接或目录联接，体积扫描时自动跳过以防循环。
+    pub fn add_symlink(&self, path: impl AsRef<Path>) {
+        let mut state = self.lock();
+        let norm = normalize_path(path.as_ref());
+        state.ensure_parent_dirs(&norm);
+        state.symlinks.insert(norm);
+    }
+
     pub fn seed_file(&self, path: impl AsRef<Path>, content: impl Into<Vec<u8>>) {
         let mut state = self.lock();
         let norm = normalize_path(path.as_ref());
@@ -587,19 +622,113 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(state.current_executable.clone())
     }
 
-    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+    fn list_dir_entries(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         let mut state = self.lock();
-        state.check_operation_fault("dir_size_bytes")?;
+        state.check_operation_fault("list_dir_entries")?;
+        let norm = normalize_path(dir);
+        if state.permission_denied_paths.contains(&norm) {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("permission denied listing directory: {}", norm.display()),
+            )));
+        }
+        if !state.dirs.contains(&norm) {
+            return Ok(Vec::new());
+        }
+        let mut children = BTreeSet::new();
+        for file_path in state.files.keys() {
+            if file_path.parent() == Some(norm.as_path()) {
+                children.insert(file_path.clone());
+            }
+        }
+        for sub_dir in &state.dirs {
+            if sub_dir.parent() == Some(norm.as_path()) {
+                children.insert(sub_dir.clone());
+            }
+        }
+        for link in &state.symlinks {
+            if link.parent() == Some(norm.as_path()) {
+                children.insert(link.clone());
+            }
+        }
+        Ok(children.into_iter().collect())
+    }
+
+    fn scan_size_report(&self, path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
+        let state = self.lock();
         let norm = normalize_path(path);
-        let total = state
-            .files
+        let norm_excludes: Vec<PathBuf> = exclude.iter().map(|p| normalize_path(p)).collect();
+        let mut report = SizeScanReport::default();
+
+        if norm_excludes
             .iter()
-            .filter(|(file_path, _)| {
-                file_path.as_path() == norm.as_path() || file_path.starts_with(&norm)
-            })
-            .map(|(_, data)| data.len() as u64)
-            .fold(0u64, u64::saturating_add);
-        Ok(total)
+            .any(|ex| unbound_installer_core::traits::path_is_within(&norm, ex))
+        {
+            return report;
+        }
+        if state
+            .symlinks
+            .iter()
+            .any(|link| unbound_installer_core::traits::path_is_within(&norm, link))
+        {
+            return report;
+        }
+
+        // 记录命中当前扫描范围且未被排除的权限拒绝路径。
+        for denied in &state.permission_denied_paths {
+            if unbound_installer_core::traits::path_is_within(denied, &norm)
+                && !norm_excludes
+                    .iter()
+                    .any(|ex| unbound_installer_core::traits::path_is_within(denied, ex))
+                && !state
+                    .symlinks
+                    .iter()
+                    .any(|link| unbound_installer_core::traits::path_is_within(denied, link))
+            {
+                report.skipped_entries += 1;
+                report.warnings.push(format!(
+                    "skipped '{}' due to simulated permission denied",
+                    denied.display()
+                ));
+            }
+        }
+
+        for (file_path, data) in &state.files {
+            if !unbound_installer_core::traits::path_is_within(file_path, &norm) {
+                continue;
+            }
+            if norm_excludes
+                .iter()
+                .any(|ex| unbound_installer_core::traits::path_is_within(file_path, ex))
+            {
+                continue;
+            }
+            if state
+                .symlinks
+                .iter()
+                .any(|link| unbound_installer_core::traits::path_is_within(file_path, link))
+            {
+                continue;
+            }
+            if state
+                .permission_denied_paths
+                .iter()
+                .any(|denied| unbound_installer_core::traits::path_is_within(file_path, denied))
+            {
+                continue;
+            }
+            report.bytes = report.bytes.saturating_add(data.len() as u64);
+        }
+
+        report
+    }
+
+    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+        {
+            let mut state = self.lock();
+            state.check_operation_fault("dir_size_bytes")?;
+        }
+        Ok(self.scan_size_report(path, &[]).bytes)
     }
 
     fn read_registry(
@@ -889,18 +1018,7 @@ impl SystemAdapter for MockSystemAdapter {
     }
 
     fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
-        let state = self.lock();
-        let mut total = 0u64;
-        for (file_path, bytes) in &state.files {
-            if unbound_installer_core::traits::path_is_within(file_path, path)
-                && !exclude
-                    .iter()
-                    .any(|ex| unbound_installer_core::traits::path_is_within(file_path, ex))
-            {
-                total = total.saturating_add(bytes.len() as u64);
-            }
-        }
-        Ok(total)
+        Ok(self.scan_size_report(path, exclude).bytes)
     }
 
     fn run_command(

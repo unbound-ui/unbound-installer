@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::budget::SizeScanReport;
 use crate::error::{InstallerError, Result};
 use crate::manifest::{
     InstallScope, InstallerManifest, RegistryHive, RegistryValue, ShortcutLocation,
@@ -133,6 +134,21 @@ pub trait SystemAdapter: Send + Sync {
     /// 返回当前运行的可执行文件路径（用于复制自包含卸载器）。
     fn current_executable(&self) -> Result<PathBuf>;
 
+    /// 列出指定目录下的直接子项路径（不递归）；目录不存在时返回空列表。
+    fn list_dir_entries(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut out = Vec::new();
+        for entry_res in entries {
+            let entry = entry_res?;
+            out.push(entry.path());
+        }
+        Ok(out)
+    }
+
     /// 读取注册表值，不存在时返回 `Ok(None)`。
     fn read_registry(
         &self,
@@ -224,17 +240,21 @@ pub trait SystemAdapter: Send + Sync {
         working_dir: Option<&Path>,
     ) -> Result<CommandOutput>;
 
-    /// 递归计算指定目录或单个文件的实际磁盘占用字节数；路径不存在时返回 `0`。
-    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
-        compute_fs_size_bytes(path)
+    /// 递归扫描指定目录或单个文件的磁盘占用，跳过 `exclude` 子树与符号链接/重解析点。
+    ///
+    /// 遇单条目 `PermissionDenied` 或 `NotFound` 时仅跳过并记录统计与警告，绝不因局部错误导致整份退化。
+    fn scan_size_report(&self, path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
+        scan_fs_size_report(path, exclude)
     }
 
-    /// 递归计算指定目录或单个文件的实际磁盘占用字节数，跳过 `exclude` 中的子树（防止嵌套数据/缓存目录重复计费）。
+    /// 递归计算指定目录或单个文件的实际磁盘占用字节数；路径不存在时返回 `0`。
+    fn dir_size_bytes(&self, path: &Path) -> Result<u64> {
+        Ok(self.scan_size_report(path, &[]).bytes)
+    }
+
+    /// 递归计算指定目录或单个文件的实际磁盘占用字节数，跳过 `exclude` 中的子树（防止嵌套目录重复计费）。
     fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
-        if exclude.is_empty() {
-            return self.dir_size_bytes(path);
-        }
-        compute_fs_size_bytes_excluding(path, exclude)
+        Ok(self.scan_size_report(path, exclude).bytes)
     }
 
     /// 查询操作系统应用注册表（如 Windows ARP）中记录的既有安装根目录。
@@ -278,28 +298,54 @@ pub fn path_is_within(candidate: &Path, root: &Path) -> bool {
     c == r || c.starts_with(&format!("{r}/"))
 }
 
-/// 默认基于本地文件系统的递归磁盘体积统计实现（支持跳过指定排除子树，路径不存在时返回 0）。
-fn compute_fs_size_bytes_excluding(path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+/// 判断元数据是否代表符号链接或 Windows 目录联接（Junction / Reparse Point），用于防递归循环。
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// 默认基于本地文件系统的局部容错递归磁盘体积扫描实现（跳过符号链接与排除子树）。
+#[must_use]
+pub fn scan_fs_size_report(path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
+    let mut report = SizeScanReport::default();
     if exclude.iter().any(|ex| path_is_within(path, ex)) {
-        return Ok(0);
-    }
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err.into()),
-    };
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        return Ok(0);
-    }
-    if file_type.is_file() {
-        return Ok(meta.len());
-    }
-    if !file_type.is_dir() {
-        return Ok(0);
+        return report;
     }
 
-    let mut total = 0u64;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return report,
+        Err(err) => {
+            report.skipped_entries += 1;
+            report.warnings.push(format!(
+                "skipped '{}' while scanning size: {err}",
+                path.display()
+            ));
+            return report;
+        }
+    };
+
+    if is_symlink_or_reparse_point(&meta) {
+        return report;
+    }
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        report.bytes = meta.len();
+        return report;
+    }
+    if !file_type.is_dir() {
+        return report;
+    }
+
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if exclude.iter().any(|ex| path_is_within(&dir, ex)) {
@@ -308,12 +354,26 @@ fn compute_fs_size_bytes_excluding(path: &Path, exclude: &[PathBuf]) -> Result<u
         let entries = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                report.skipped_entries += 1;
+                report.warnings.push(format!(
+                    "skipped directory '{}' while scanning size: {err}",
+                    dir.display()
+                ));
+                continue;
+            }
         };
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(err) => {
+                    report.skipped_entries += 1;
+                    report.warnings.push(format!(
+                        "skipped unreadable entry under '{}': {err}",
+                        dir.display()
+                    ));
+                    continue;
+                }
             };
             let entry_path = entry.path();
             if exclude.iter().any(|ex| path_is_within(&entry_path, ex)) {
@@ -321,70 +381,29 @@ fn compute_fs_size_bytes_excluding(path: &Path, exclude: &[PathBuf]) -> Result<u
             }
             let entry_meta = match std::fs::symlink_metadata(&entry_path) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    report.skipped_entries += 1;
+                    report.warnings.push(format!(
+                        "skipped '{}' while reading metadata: {err}",
+                        entry_path.display()
+                    ));
+                    continue;
+                }
             };
-            let ft = entry_meta.file_type();
-            if ft.is_symlink() {
+            if is_symlink_or_reparse_point(&entry_meta) {
                 continue;
             }
+            let ft = entry_meta.file_type();
             if ft.is_dir() {
                 stack.push(entry_path);
             } else if ft.is_file() {
-                total = total.saturating_add(entry_meta.len());
+                report.bytes = report.bytes.saturating_add(entry_meta.len());
             }
         }
     }
-    Ok(total)
-}
 
-/// 默认基于本地文件系统的递归磁盘体积统计实现（跳过符号链接，路径不存在时返回 0）。
-fn compute_fs_size_bytes(path: &Path) -> Result<u64> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err.into()),
-    };
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        return Ok(0);
-    }
-    if file_type.is_file() {
-        return Ok(meta.len());
-    }
-    if !file_type.is_dir() {
-        return Ok(0);
-    }
-
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let entry_path = entry.path();
-            let entry_meta = match std::fs::symlink_metadata(&entry_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let ft = entry_meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                stack.push(entry_path);
-            } else if ft.is_file() {
-                total = total.saturating_add(entry_meta.len());
-            }
-        }
-    }
-    Ok(total)
+    report
 }
 
 /// 文件解压进度回调类型别名。
@@ -417,6 +436,11 @@ pub trait PayloadSource: Send + Sync {
         _payload_prefix: &str,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         Ok((Vec::new(), Vec::new()))
+    }
+
+    /// 返回纯 Stub 卸载器二进制字节数（用于安装磁盘空间预检）；未知时返回 `None`。
+    fn stub_size_bytes(&self) -> Option<u64> {
+        None
     }
 }
 

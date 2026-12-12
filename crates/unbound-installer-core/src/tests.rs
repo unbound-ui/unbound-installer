@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::budget::{OwnershipBucket, PathOwnershipBudget, SizeScanReport};
 use crate::cli::{ExitCode, RuntimeCliArgs};
 use crate::engine::{ExistingInstallState, InstallAction, InstallEngine, InstallRequest};
 use crate::error::{InstallerError, Result};
@@ -15,6 +16,10 @@ use crate::manifest::{
 };
 use crate::receipt::InstallReceipt;
 use crate::step::{CustomStep, CustomStepPhase, StepContext};
+use crate::storage::{
+    CleanupPolicy, ResolvedStoragePath, STORAGE_POINTER_SCHEMA_VERSION, StorageCategory,
+    StoragePathSpec, StoragePointerFile,
+};
 use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
     FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource,
@@ -413,8 +418,25 @@ impl SystemAdapter for StubSystem {
         Ok(())
     }
 
-    fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+    fn list_dir_entries(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         Ok(self.with_state(|s| {
+            let mut out = std::collections::BTreeSet::new();
+            for p in s.files.keys() {
+                if p.parent() == Some(dir) {
+                    out.insert(p.clone());
+                }
+            }
+            for d in &s.dirs {
+                if d.parent() == Some(dir) {
+                    out.insert(d.clone());
+                }
+            }
+            out.into_iter().collect()
+        }))
+    }
+
+    fn scan_size_report(&self, path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
+        let bytes = self.with_state(|s| {
             s.files
                 .iter()
                 .filter(|(p, _)| {
@@ -425,7 +447,16 @@ impl SystemAdapter for StubSystem {
                 })
                 .map(|(_, bytes)| bytes.len() as u64)
                 .fold(0u64, u64::saturating_add)
-        }))
+        });
+        SizeScanReport {
+            bytes,
+            skipped_entries: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn dir_size_bytes_excluding(&self, path: &Path, exclude: &[PathBuf]) -> Result<u64> {
+        Ok(self.scan_size_report(path, exclude).bytes)
     }
 
     fn run_command(
@@ -582,8 +613,8 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 1024,
             register_uninstaller: true,
             running_processes: vec!["demo.exe".to_owned()],
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
         },
         components: vec![
             ComponentSpec {
@@ -620,6 +651,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
                 parent: None,
             },
         ],
+        storage_paths: Vec::new(),
         shortcuts: vec![ShortcutSpec {
             name: "Demo App".to_owned(),
             target: "bin/demo.exe".to_owned(),
@@ -628,6 +660,8 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             icon: Some("bin/demo.exe".to_owned()),
             location: ShortcutLocation::Desktop,
             component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
         }],
         path_entries: vec![PathEntrySpec {
             relative_dir: "bin".to_owned(),
@@ -1132,8 +1166,11 @@ fn legacy_receipt_without_data_and_cache_dirs_deserializes() {
     }"#;
     let receipt: InstallReceipt =
         serde_json::from_str(legacy_json).expect("deserialize legacy receipt");
-    assert!(receipt.data_dirs.is_empty());
-    assert!(receipt.cache_dirs.is_empty());
+    assert_eq!(receipt.schema_version, 1);
+    assert!(!receipt.owns_install_dir);
+    assert!(receipt.storage_paths.is_empty());
+    assert!(receipt.user_data_dirs().is_empty());
+    assert!(receipt.regenerable_dirs().is_empty());
 }
 
 #[test]
@@ -1143,8 +1180,22 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
     let cancel = CancellationToken::new();
 
     let mut manifest = sample_manifest("1.0.0");
-    manifest.install.data_dirs = vec!["%APPDATA%/{app_id}/data".to_owned()];
-    manifest.install.cache_dirs = vec!["%LOCALAPPDATA%/{app_id}/cache".to_owned()];
+    manifest.storage_paths = vec![
+        StoragePathSpec {
+            path: "%APPDATA%/{app_id}/data".to_owned(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "%LOCALAPPDATA%/{app_id}/cache".to_owned(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+    ];
     // 将组件声明大小故意设为较小值，验证 ARP 以实际磁盘写入总大小为准。
     for comp in &mut manifest.components {
         comp.size_bytes = 64;
@@ -1173,8 +1224,19 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
         .execute(req, Some(&payload), &NoopProgressSink, &cancel)
         .expect("install succeeds");
     let receipt = outcome.receipt.expect("receipt persisted");
-    assert_eq!(receipt.cache_dirs, vec![cache_dir.clone()]);
-    assert_eq!(receipt.data_dirs, vec![data_dir.clone()]);
+    assert_eq!(receipt.regenerable_dirs(), vec![cache_dir.clone()]);
+    assert_eq!(receipt.user_data_dirs(), vec![data_dir.clone()]);
+    assert!(receipt.owns_install_dir);
+    let snapshot = receipt
+        .manifest_snapshot
+        .as_ref()
+        .expect("manifest snapshot persisted");
+    assert_eq!(snapshot.publisher, manifest.app.publisher);
+    assert_eq!(snapshot.executable, manifest.app.executable);
+    assert_eq!(
+        snapshot.running_processes,
+        manifest.install.running_processes
+    );
 
     // 验证阶段 8 注册的 ARP 估算大小包含实际安装文件 + 既有缓存 + 既有数据目录（远大于声明的 128B）。
     let arp = sys
@@ -1455,8 +1517,22 @@ fn detects_and_closes_running_app_executable_automatically() {
 fn nested_data_and_cache_dirs_are_disjoint_and_uninstall_cleans_ancestors() {
     let sys = StubSystem::new();
     let mut manifest = sample_manifest("1.0.0");
-    manifest.install.data_dirs = vec!["{install_dir}/data".to_owned()];
-    manifest.install.cache_dirs = vec!["{install_dir}/data/cache".to_owned()];
+    manifest.storage_paths = vec![
+        StoragePathSpec {
+            path: "{install_dir}/data".to_owned(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "{install_dir}/data/cache".to_owned(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+    ];
 
     let mut payload = StubPayload::new(&sys, manifest.clone(), "v1");
     payload.files_by_component.insert(
@@ -1486,7 +1562,23 @@ fn nested_data_and_cache_dirs_are_disjoint_and_uninstall_cleans_ancestors() {
         .expect("calculate disjoint sizes");
     assert_eq!(breakdown.cache_bytes, 5000);
     assert_eq!(breakdown.data_bytes, 3000);
-    assert!(breakdown.app_bytes >= 12288 && breakdown.app_bytes < 12288 + 3000);
+    let installed_bytes: u64 = outcome
+        .installed_files
+        .iter()
+        .map(|p| sys.read_file(p).expect("read installed file").len() as u64)
+        .sum();
+    let receipt_bytes = sys
+        .read_file(&InstallReceipt::receipt_path(&outcome.install_dir))
+        .expect("read receipt")
+        .len() as u64;
+    let uninst_bytes = sys
+        .read_file(&outcome.install_dir.join("uninstall.exe"))
+        .expect("read uninstaller")
+        .len() as u64;
+    assert_eq!(
+        breakdown.app_bytes,
+        installed_bytes + receipt_bytes + uninst_bytes
+    );
 
     let uninst = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
     engine
@@ -1495,4 +1587,270 @@ fn nested_data_and_cache_dirs_are_disjoint_and_uninstall_cleans_ancestors() {
     assert!(!sys.is_dir(&outcome.install_dir.join("runtime")));
     assert!(!sys.path_exists(&cache_dir));
     assert!(sys.path_exists(&data_dir.join("user.db")));
+}
+
+#[test]
+fn manifest_v2_validates_storage_categories_shared_guards_and_unknown_env_vars() {
+    let valid_toml = r#"
+schema_version = 2
+
+[app]
+id = "com.example.v2"
+name = "Example V2"
+version = "2.0.0"
+publisher = "ExampleOrg"
+executable = "app.exe"
+
+[install]
+storage_pointer_file = "%LOCALAPPDATA%/{publisher}/{app_id}/.pointers.json"
+install_dir_cleanup_globs = ["*.old", "*.bak"]
+
+[[components]]
+id = "core"
+name = "Core"
+required = true
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/data"
+category = "user_data"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/config"
+category = "config"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/cache"
+category = "cache"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/logs"
+category = "logs"
+prune_empty_parent = true
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/crash"
+category = "crash_dumps"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/updates"
+category = "updates"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/{publisher}/runtime"
+category = "runtime"
+
+[[storage_paths]]
+path = "%TEMP%/{app_id}-tmp"
+category = "temp"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%/unbound-ui/instances"
+category = "runtime"
+match_glob = "dunting-*.json"
+
+[[shortcuts]]
+name = "Example V2"
+target = "app.exe"
+location = "desktop"
+"#;
+
+    let manifest = InstallerManifest::from_toml_str(valid_toml).expect("valid v2 manifest");
+    assert_eq!(manifest.schema_version, 2);
+    assert_eq!(manifest.storage_paths.len(), 9);
+    // 校验省略 cleanup_policy 时按 category 自动推导安全默认策略。
+    assert_eq!(
+        manifest.storage_paths[0].cleanup_policy,
+        CleanupPolicy::KeepByDefault
+    );
+    assert_eq!(
+        manifest.storage_paths[1].cleanup_policy,
+        CleanupPolicy::KeepByDefault
+    );
+    assert_eq!(
+        manifest.storage_paths[2].cleanup_policy,
+        CleanupPolicy::RemoveByDefault
+    );
+    assert!(manifest.shortcuts[0].default_enabled);
+    assert!(manifest.shortcuts[0].optional);
+
+    // 校验 {publisher} 变量展开。
+    let sys = StubSystem::new();
+    let ctx = VarContext::from_manifest(&manifest, Some(PathBuf::from("/opt/example")));
+    assert_eq!(
+        expand_template("%LOCALAPPDATA%/{publisher}/{app_id}", &ctx, &sys),
+        "/virtual/users/alice/AppData/Local/ExampleOrg/com.example.v2"
+    );
+
+    // 校验无 match_glob 的跨应用共享目录必须被拦截。
+    let mut bad_shared = manifest.clone();
+    bad_shared.storage_paths.push(StoragePathSpec {
+        path: "%APPDATA%\\unbound-ui".to_owned(),
+        category: StorageCategory::Config,
+        cleanup_policy: CleanupPolicy::KeepByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    });
+    assert!(matches!(
+        bad_shared.validate(),
+        Err(InstallerError::ManifestValidation(_))
+    ));
+
+    // 校验宽泛通配符 "*" 对共享目录同样被拦截。
+    let mut bad_broad_glob = manifest.clone();
+    bad_broad_glob.storage_paths.push(StoragePathSpec {
+        path: "%LOCALAPPDATA%/unbound-ui/instances".to_owned(),
+        category: StorageCategory::Runtime,
+        cleanup_policy: CleanupPolicy::RemoveByDefault,
+        prune_empty_parent: false,
+        match_glob: Some("*".to_owned()),
+    });
+    assert!(matches!(
+        bad_broad_glob.validate(),
+        Err(InstallerError::ManifestValidation(_))
+    ));
+
+    // 校验未知/拼写错误的 %VAR% 占位符必须被拦截。
+    let mut bad_env = manifest;
+    bad_env.storage_paths.push(StoragePathSpec {
+        path: "%LOCALAPDATA%/typo/cache".to_owned(),
+        category: StorageCategory::Cache,
+        cleanup_policy: CleanupPolicy::RemoveByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    });
+    assert!(matches!(
+        bad_env.validate(),
+        Err(InstallerError::ManifestValidation(_))
+    ));
+}
+
+#[test]
+fn legacy_v1_receipt_with_data_and_cache_dirs_migrates_readonly_with_owns_false() {
+    let v1_json = r#"{
+        "schema_version": 1,
+        "app_id": "com.example.v1",
+        "app_name": "Legacy V1",
+        "version": "0.9.0",
+        "scope": "per_user",
+        "install_dir": "/virtual/apps/v1",
+        "installed_components": ["core"],
+        "installed_files": ["/virtual/apps/v1/app.exe"],
+        "shortcuts": [],
+        "path_entries": [],
+        "file_associations": [],
+        "registry_entries": [],
+        "arp_registered": true,
+        "uninstaller_path": "/virtual/apps/v1/uninstall.exe",
+        "data_dirs": ["/virtual/data/v1"],
+        "cache_dirs": ["/virtual/cache/v1"]
+    }"#;
+
+    let receipt: InstallReceipt = serde_json::from_str(v1_json).expect("deserialize v1 receipt");
+    assert_eq!(receipt.schema_version, 1);
+    assert!(!receipt.owns_install_dir);
+    assert_eq!(
+        receipt.user_data_dirs(),
+        vec![PathBuf::from("/virtual/data/v1")]
+    );
+    assert_eq!(
+        receipt.regenerable_dirs(),
+        vec![PathBuf::from("/virtual/cache/v1")]
+    );
+    assert_eq!(receipt.storage_paths.len(), 2);
+}
+
+#[test]
+fn path_ownership_budget_handles_bidirectional_nesting_and_storage_pointer_discovery() {
+    let sys = StubSystem::new();
+    let app_dir = PathBuf::from("/virtual/app");
+    let data_dir = app_dir.join("data");
+    let cache_dir = data_dir.join("cache");
+    let custom_cache = PathBuf::from("/virtual/custom_disk/cache");
+    let nested_user_inside_cache = custom_cache.join("pinned_user");
+
+    sys.write_file(&app_dir.join("app.exe"), &vec![1u8; 1000])
+        .expect("seed app.exe");
+    sys.write_file(&data_dir.join("db.sqlite"), &vec![2u8; 2000])
+        .expect("seed data");
+    sys.write_file(&cache_dir.join("thumb.bin"), &vec![3u8; 3000])
+        .expect("seed nested cache");
+    sys.write_file(&custom_cache.join("blobs.bin"), &vec![4u8; 4000])
+        .expect("seed custom cache");
+    sys.write_file(&nested_user_inside_cache.join("save.dat"), &vec![5u8; 5000])
+        .expect("seed data inside cache");
+
+    // 覆盖 cache ⊂ data ⊂ app 与 data ⊂ cache 双向嵌套。
+    let mut budget = PathOwnershipBudget::new();
+    budget.add_path(&app_dir, OwnershipBucket::App);
+    budget.add_storage_paths(&[
+        ResolvedStoragePath {
+            path: data_dir.clone(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        ResolvedStoragePath {
+            path: cache_dir.clone(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        ResolvedStoragePath {
+            path: custom_cache.clone(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        ResolvedStoragePath {
+            path: nested_user_inside_cache.clone(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+    ]);
+
+    let summary = budget.compute(&sys);
+    assert_eq!(summary.app.bytes, 1000);
+    assert_eq!(summary.user_data_bytes(), 2000 + 5000);
+    assert_eq!(summary.regenerable_bytes(), 3000 + 4000);
+    assert_eq!(summary.total_bytes(), 15000);
+
+    // 验证运行期 StoragePointerFile 写入后可被 calculate_uninstall_sizes 自动发现并合并统计。
+    let pointer_path = PathBuf::from("/virtual/pointers/app-pointers.json");
+    let pointer_doc = StoragePointerFile {
+        schema_version: STORAGE_POINTER_SCHEMA_VERSION,
+        entries: vec![StoragePathSpec {
+            path: custom_cache.to_string_lossy().into_owned(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        }],
+    };
+    let pointer_bytes = serde_json::to_vec_pretty(&pointer_doc).expect("serialize pointer");
+    sys.write_file(&pointer_path, &pointer_bytes)
+        .expect("write pointer file");
+
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.install.storage_pointer_file = Some(pointer_path.to_string_lossy().into_owned());
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+    let outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("install with pointer file");
+
+    let breakdown = engine
+        .calculate_uninstall_sizes(&outcome.install_dir)
+        .expect("calculate sizes with pointer file");
+    assert_eq!(breakdown.cache_bytes, 4000 + 5000);
 }

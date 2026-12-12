@@ -1148,7 +1148,7 @@ mod tests {
     /// 构造测试用清单，可选附带内联许可协议与多层组件依赖。
     fn sample_manifest(with_license: bool) -> InstallerManifest {
         InstallerManifest {
-            schema_version: 1,
+            schema_version: unbound_installer_core::CURRENT_SCHEMA_VERSION,
             app: AppMetadata {
                 id: "dev.unbound.demo".to_owned(),
                 name: "Unbound Demo".to_owned(),
@@ -1204,6 +1204,7 @@ mod tests {
                     parent: None,
                 },
             ],
+            storage_paths: Vec::new(),
             shortcuts: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
@@ -1216,7 +1217,7 @@ mod tests {
     /// 构造既有安装收据样本。
     fn sample_receipt(version: &str) -> InstallReceipt {
         InstallReceipt {
-            schema_version: 1,
+            schema_version: unbound_installer_core::CURRENT_SCHEMA_VERSION,
             app_id: "dev.unbound.demo".to_owned(),
             app_name: "Unbound Demo".to_owned(),
             version: version.to_owned(),
@@ -1228,10 +1229,14 @@ mod tests {
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
             arp_registered: true,
             uninstaller_path: Some(PathBuf::from("/opt/unbound-demo/uninstall.exe")),
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: None,
         }
     }
 
