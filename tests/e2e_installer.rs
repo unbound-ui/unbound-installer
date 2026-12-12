@@ -250,8 +250,8 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 512,
             register_uninstaller: true,
             running_processes: Vec::new(),
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
         },
         components: vec![
             ComponentSpec {
@@ -288,6 +288,7 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
                 parent: None,
             },
         ],
+        storage_paths: Vec::new(),
         shortcuts: vec![
             ShortcutSpec {
                 name: "Unbound E2E".to_owned(),
@@ -297,6 +298,8 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
                 icon: None,
                 location: ShortcutLocation::Desktop,
                 component: Some("core".to_owned()),
+                default_enabled: true,
+                optional: true,
             },
             ShortcutSpec {
                 name: "Unbound E2E Start".to_owned(),
@@ -306,6 +309,8 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
                 icon: None,
                 location: ShortcutLocation::StartMenuProgramFolder,
                 component: Some("core".to_owned()),
+                default_enabled: true,
+                optional: true,
             },
         ],
         path_entries: vec![PathEntrySpec {

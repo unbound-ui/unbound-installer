@@ -1,4 +1,4 @@
-//! 声明式安装清单（InstallerManifest）的数据模型、序列化与语义校验。
+//! 声明式安装清单（InstallerManifest）的数据模型、序列化与语义校验（Schema v2）。
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,14 +6,16 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{InstallerError, Result};
+use crate::storage::{StoragePathSpec, validate_match_glob, validate_storage_path_spec};
+use crate::vars::validate_template_env_vars;
 
-/// 当前支持的清单模式版本号。
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// 当前支持的清单模式版本号（Schema v2）。
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// 声明式安装包清单，作为打包器、安装引擎与向导界面的唯一真源。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallerManifest {
-    /// 清单模式版本，当前固定为 1。
+    /// 清单模式版本，当前固定为 2。
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// 应用基础元数据。
@@ -24,6 +26,9 @@ pub struct InstallerManifest {
     /// 可安装组件列表，至少包含一个组件。
     #[serde(default)]
     pub components: Vec<ComponentSpec>,
+    /// 强类型存储路径分类列表（用于去重体积统计与分级卸载清理）。
+    #[serde(default)]
+    pub storage_paths: Vec<StoragePathSpec>,
     /// 安装后创建的快捷方式列表。
     #[serde(default)]
     pub shortcuts: Vec<ShortcutSpec>,
@@ -131,12 +136,12 @@ pub struct InstallConfig {
     /// 安装或卸载前需要检查冲突的进程名列表。
     #[serde(default)]
     pub running_processes: Vec<String>,
-    /// 应用持久化用户数据目录模板列表（支持 `%APPDATA%` / `%LOCALAPPDATA%` / `$HOME` / `{app_id}` 展开）。
-    #[serde(default)]
-    pub data_dirs: Vec<String>,
-    /// 应用缓存目录模板列表（支持 `%APPDATA%` / `%LOCALAPPDATA%` / `$HOME` / `{app_id}` 展开）。
-    #[serde(default)]
-    pub cache_dirs: Vec<String>,
+    /// 可选的运行期自定义存储路径指针文件模板（JSON，由应用运行期原子写入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_pointer_file: Option<String>,
+    /// 安装目录内卸载时允许额外清理的文件通配符列表（例如 `*.old`、`*.bak`、`*.new`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_dir_cleanup_globs: Vec<String>,
 }
 
 impl Default for InstallConfig {
@@ -151,8 +156,8 @@ impl Default for InstallConfig {
             min_disk_space_bytes: 0,
             register_uninstaller: true,
             running_processes: Vec::new(),
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
         }
     }
 }
@@ -173,7 +178,7 @@ pub struct ComponentSpec {
     /// 在向导中是否默认勾选。
     #[serde(default = "default_true")]
     pub default_selected: bool,
-    /// 组件预计占用空间（字节）。
+    /// 组件预计占用空间（字节）；打包期为 0 时由 `UpkgPacker` 自动回填真实未压缩字节数。
     #[serde(default)]
     pub size_bytes: u64,
     /// 所依赖的其他组件 ID 列表。
@@ -220,6 +225,12 @@ pub struct ShortcutSpec {
     /// 关联的组件 ID；为空时表示始终生效。
     #[serde(default)]
     pub component: Option<String>,
+    /// 安装向导中对应位置复选框的默认勾选状态（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+    /// 是否允许用户在向导中关闭该快捷方式（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub optional: bool,
 }
 
 /// PATH 环境变量条目声明。
@@ -437,7 +448,7 @@ impl InstallerManifest {
         }
     }
 
-    /// 校验清单的模式版本、字段合法性、组件依赖图与引用完整性。
+    /// 校验清单的模式版本、字段合法性、环境变量模板、存储路径安全守卫、组件依赖图与引用完整性。
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(InstallerError::ManifestValidation(format!(
@@ -479,6 +490,30 @@ impl InstallerManifest {
                 ));
             }
             _ => {}
+        }
+
+        validate_template_env_vars(&self.install.default_dir_user, "install.default_dir_user")?;
+        validate_template_env_vars(
+            &self.install.default_dir_machine,
+            "install.default_dir_machine",
+        )?;
+
+        if let Some(pointer_file) = &self.install.storage_pointer_file {
+            if pointer_file.trim().is_empty() {
+                return Err(InstallerError::ManifestValidation(
+                    "install.storage_pointer_file must not be empty when specified".to_owned(),
+                ));
+            }
+            validate_template_env_vars(pointer_file, "install.storage_pointer_file")?;
+        }
+
+        for glob in &self.install.install_dir_cleanup_globs {
+            validate_match_glob(glob)?;
+        }
+
+        for spec in &self.storage_paths {
+            validate_storage_path_spec(spec)?;
+            validate_template_env_vars(&spec.path, "storage_paths.path")?;
         }
 
         if self.components.is_empty() {
@@ -691,7 +726,7 @@ fn validate_hex_color(color: &str) -> Result<()> {
     Ok(())
 }
 
-/// 提供默认模式版本号 1。
+/// 提供默认模式版本号 2。
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
@@ -802,7 +837,7 @@ fn decode_base64_char(byte: u8) -> Result<u8> {
         b'+' => Ok(62),
         b'/' => Ok(63),
         _ => Err(InstallerError::ManifestValidation(format!(
-            "theme.icon_png_base64 contains invalid base64 byte 0x{byte:02x}"
+            "theme.icon_png_base64 contains invalid byte 0x{byte:02x}"
         ))),
     }
 }

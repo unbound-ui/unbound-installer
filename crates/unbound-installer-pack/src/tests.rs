@@ -60,6 +60,7 @@ fn sample_manifest() -> InstallerManifest {
                 parent: None,
             },
         ],
+        storage_paths: Vec::new(),
         shortcuts: Vec::new(),
         path_entries: Vec::new(),
         file_associations: Vec::new(),
@@ -630,4 +631,34 @@ fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
             "RT_GROUP_ICON id=1 must exist in PE"
         );
     }
+}
+
+#[test]
+fn packer_backfills_zero_component_sizes_from_payload_prefix() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    create_sample_source(&src_dir);
+
+    let mut manifest = sample_manifest();
+    manifest.components[0].size_bytes = 0;
+    manifest.components[1].size_bytes = 0;
+
+    let out_path = tmp.path().join("auto_size.exe");
+    UpkgPacker::new()
+        .pack_with_stub_bytes(b"FAKE-STUB-BYTES", &manifest, &src_dir, &out_path)
+        .expect("pack installer with zero component sizes");
+
+    let reader = UpkgReader::open(&out_path).expect("open packed installer");
+    let inspection = reader.inspect().expect("inspect package");
+
+    let expected_core = ("MZ-demo-binary".len() + "mode = \"default\"\n".len()) as u64;
+    let expected_extras = "plugin-bytes-12345".len() as u64;
+    assert_eq!(inspection.manifest.components[0].size_bytes, expected_core);
+    assert_eq!(
+        inspection.manifest.components[1].size_bytes,
+        expected_extras
+    );
+
+    let payload_source = UpkgPayloadSource::from_reader(reader);
+    assert_eq!(payload_source.stub_size_bytes(), Some(15));
 }

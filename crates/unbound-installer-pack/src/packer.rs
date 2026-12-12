@@ -10,7 +10,7 @@ use unbound_installer_core::{InstallerError, InstallerManifest, Result};
 
 use crate::format::{MAX_MANIFEST_LEN, UPKG_FOOTER_SIZE, UpkgFooter};
 use crate::icon::{PreparedIcon, load_icon_from_path, prepare_icon_bytes};
-use crate::security::sanitize_archive_path;
+use crate::security::{normalize_prefix, sanitize_archive_path, strip_component_prefix};
 
 /// 默认 Zstd 压缩级别。
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
@@ -195,7 +195,16 @@ impl UpkgPacker {
             )));
         }
 
-        let manifest_toml = manifest.to_toml_string()?;
+        // 递归收集并按 POSIX 相对路径排序，确保打包结果确定性。
+        let mut entries = Vec::new();
+        collect_source_files(source_root, source_root, &mut entries)?;
+        entries.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
+
+        // 对 size_bytes == 0 的组件按 payload_prefix 精确回填未压缩真实字节数。
+        let mut effective_manifest = manifest.clone();
+        backfill_component_sizes(&mut effective_manifest, &entries)?;
+
+        let manifest_toml = effective_manifest.to_toml_string()?;
         let manifest_raw = manifest_toml.as_bytes();
         let manifest_len = manifest_raw.len() as u64;
         if manifest_len == 0 || manifest_len > MAX_MANIFEST_LEN {
@@ -203,11 +212,6 @@ impl UpkgPacker {
                 "serialized manifest length {manifest_len} exceeds limit {MAX_MANIFEST_LEN}"
             )));
         }
-
-        // 递归收集并按 POSIX 相对路径排序，确保打包结果确定性。
-        let mut entries = Vec::new();
-        collect_source_files(source_root, source_root, &mut entries)?;
-        entries.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
 
         if let Some(parent) = output_path.parent()
             && !parent.as_os_str().is_empty()
@@ -322,6 +326,29 @@ pub fn pack_installer(
 struct SourceFileEntry {
     disk_path: PathBuf,
     archive_path: String,
+    clean_rel_path: PathBuf,
+    file_size: u64,
+}
+
+/// 按组件 `payload_prefix` 实算源文件未压缩真实字节数，当 `ComponentSpec::size_bytes == 0` 时强制自动回填。
+fn backfill_component_sizes(
+    manifest: &mut InstallerManifest,
+    entries: &[SourceFileEntry],
+) -> Result<()> {
+    for comp in &mut manifest.components {
+        if comp.size_bytes > 0 {
+            continue;
+        }
+        let normalized_prefix = normalize_prefix(&comp.payload_prefix)?;
+        let mut total = 0u64;
+        for entry in entries {
+            if strip_component_prefix(&entry.clean_rel_path, &normalized_prefix).is_some() {
+                total = total.saturating_add(entry.file_size);
+            }
+        }
+        comp.size_bytes = total;
+    }
+    Ok(())
 }
 
 /// 递归扫描源目录中的所有常规文件，拒绝符号链接并执行安全路径校验。
@@ -359,6 +386,8 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<SourceFileEntry>)
             out.push(SourceFileEntry {
                 disk_path: path,
                 archive_path,
+                clean_rel_path: clean,
+                file_size: meta.len(),
             });
         }
     }

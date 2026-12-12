@@ -93,8 +93,8 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
             min_disk_space_bytes: 1024,
             register_uninstaller: true,
             running_processes: vec!["demo.exe".to_owned()],
-            data_dirs: Vec::new(),
-            cache_dirs: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
         },
         components: vec![
             ComponentSpec {
@@ -131,6 +131,7 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 parent: None,
             },
         ],
+        storage_paths: Vec::new(),
         shortcuts: vec![
             ShortcutSpec {
                 name: "Unbound Demo".to_owned(),
@@ -140,6 +141,8 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 icon: Some("assets/demo.ico".to_owned()),
                 location: ShortcutLocation::Desktop,
                 component: Some("core".to_owned()),
+                default_enabled: true,
+                optional: true,
             },
             ShortcutSpec {
                 name: "Unbound Demo Start".to_owned(),
@@ -149,6 +152,8 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 icon: None,
                 location: ShortcutLocation::StartMenuProgramFolder,
                 component: Some("core".to_owned()),
+                default_enabled: true,
+                optional: true,
             },
             ShortcutSpec {
                 name: "Unbound Manual".to_owned(),
@@ -158,6 +163,8 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
                 icon: None,
                 location: ShortcutLocation::StartMenuProgramFolder,
                 component: Some("docs".to_owned()),
+                default_enabled: true,
+                optional: true,
             },
         ],
         path_entries: vec![PathEntrySpec {
@@ -1188,4 +1195,122 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
         "expected self-delete warning, got: {:?}",
         outcome.warnings
     );
+}
+
+#[test]
+fn mock_adapter_budget_dedup_symlink_and_partial_permission_denied() {
+    use unbound_installer_core::{
+        CleanupPolicy, OwnershipBucket, PathOwnershipBudget, ResolvedStoragePath, StorageCategory,
+        StoragePathSpec,
+    };
+
+    let sys = MockSystemAdapter::new();
+    let app_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/com.unbound.demo");
+    let data_dir = app_dir.join("data");
+    let cache_dir = data_dir.join("cache");
+    let locked_dir = data_dir.join("locked_sub");
+    let symlink_loop = cache_dir.join("loop_link");
+    let shared_instances = PathBuf::from("C:/Users/TestUser/AppData/Local/unbound-ui/instances");
+
+    sys.seed_file(app_dir.join("bin/demo.exe"), vec![0x11u8; 4096]);
+    sys.seed_file(data_dir.join("state.db"), vec![0x22u8; 2048]);
+    sys.seed_file(cache_dir.join("shader.bin"), vec![0x33u8; 1024]);
+    sys.seed_file(locked_dir.join("secret.bin"), vec![0x44u8; 8192]);
+    sys.add_permission_denied(&locked_dir);
+    sys.seed_file(symlink_loop.join("huge.bin"), vec![0x55u8; 16384]);
+    sys.add_symlink(&symlink_loop);
+    sys.seed_file(shared_instances.join("demo-1.json"), vec![0x66u8; 512]);
+    sys.seed_file(shared_instances.join("other-app.json"), vec![0x77u8; 9999]);
+
+    let mut budget = PathOwnershipBudget::new();
+    budget.add_path(&app_dir, OwnershipBucket::App);
+    budget.add_storage_paths(&[
+        ResolvedStoragePath {
+            path: data_dir.clone(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        ResolvedStoragePath {
+            path: cache_dir.clone(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        ResolvedStoragePath {
+            path: shared_instances.clone(),
+            category: StorageCategory::Runtime,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: Some("demo-*.json".to_owned()),
+        },
+    ]);
+
+    let summary = budget.compute(&sys);
+    // 1. 零重复计费 + symlink 跳过 + 共享目录仅统计匹配 glob 的本应用文件。
+    assert_eq!(summary.app.bytes, 4096);
+    assert_eq!(summary.user_data_bytes(), 2048);
+    assert_eq!(summary.regenerable_bytes(), 1024 + 512);
+    assert_eq!(summary.total_bytes(), 4096 + 2048 + 1024 + 512);
+    // 2. 局部 PermissionDenied 仅跳过并计数，绝不退化为 0 或 Unknown。
+    assert_eq!(summary.skipped_entries(), 1);
+    assert!(!summary.all_warnings().is_empty());
+
+    // 3. 验证通过引擎卸载时，共享目录仅删 demo-*.json 而完整保留 other-app.json。
+    let mut manifest = build_sample_manifest("1.0.0");
+    manifest.storage_paths = vec![
+        StoragePathSpec {
+            path: "{install_dir}/data".to_owned(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "{install_dir}/data/cache".to_owned(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "%LOCALAPPDATA%/unbound-ui/instances".to_owned(),
+            category: StorageCategory::Runtime,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: Some("demo-*.json".to_owned()),
+        },
+    ];
+
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let install_out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("install succeeds");
+
+    // 校验 ARP EstimatedSize 零重复计费（不包含 symlink 与 other-app.json）。
+    let arp = sys
+        .arp_entry(InstallScope::PerUser, &manifest.app.id)
+        .expect("arp registered");
+    assert!(arp.estimated_size_kb > 0);
+    assert!(arp.estimated_size_kb < 64);
+
+    // 卸载：默认清理可再生资产（cache + runtime glob），保留 user_data 与跨应用文件。
+    let uninst = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    engine
+        .execute(uninst, None, &NoopProgressSink, &cancel)
+        .expect("uninstall succeeds");
+    assert!(!sys.path_exists(&shared_instances.join("demo-1.json")));
+    assert!(sys.path_exists(&shared_instances.join("other-app.json")));
+    assert!(!sys.path_exists(&install_out.install_dir.join("data/cache")));
+    assert!(sys.path_exists(&install_out.install_dir.join("data/state.db")));
 }
