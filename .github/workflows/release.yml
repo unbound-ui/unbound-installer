@@ -254,14 +254,6 @@ jobs:
             -CliExe release-dist/unbound-installer-cli.exe `
             -StubExe release-dist/unbound-installer.exe
 
-      - name: 上传 Workflow Artifact（演练与正式发版均留档）
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ needs.prepare-release.outputs.artifact_name }}
-          path: release-dist/*
-          retention-days: 14
-          if-no-files-found: error
-
       - name: 上传产物与 SHA256SUMS.txt 至 GitHub Release（非演练模式）
         if: needs.prepare-release.outputs.is_dry_run != 'true'
         shell: bash
@@ -277,6 +269,14 @@ jobs:
             release-dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+      - name: 上传 Workflow Artifact（演练与正式发版均留档）
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.prepare-release.outputs.artifact_name }}
+          path: release-dist/*
+          retention-days: 14
+          if-no-files-found: error
 
       - name: 输出发版摘要
         shell: bash
