@@ -27,7 +27,7 @@ pub use crate::budget::{
 pub use crate::cli::{ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
-    UninstallSizeBreakdown,
+    UninstallSizeBreakdown, parse_loose_semver,
 };
 pub use crate::error::{InstallerError, Result};
 pub use crate::journal::{JournalEntry, TransactionJournal};

@@ -1247,6 +1247,218 @@ impl SystemAdapter for WindowsSystemAdapter {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+
+    fn read_executable_version(&self, exe_path: &Path) -> Result<Option<String>> {
+        Ok(read_pe_version_info(exe_path))
+    }
+
+    fn probe_executable_cli_version(
+        &self,
+        exe_path: &Path,
+        args: &[String],
+        timeout_ms: u64,
+    ) -> Result<Option<String>> {
+        Ok(probe_cli_version_with_timeout(exe_path, args, timeout_ms))
+    }
+}
+
+/// 无进程执行地读取 Windows PE 文件内嵌 `VS_VERSION_INFO` 版本字符串（优先 `ProductVersion` -> `FileVersion` -> `VS_FIXEDFILEINFO`）。
+fn read_pe_version_info(exe_path: &Path) -> Option<String> {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        signature: u32,
+        struc_version: u32,
+        file_version_ms: u32,
+        file_version_ls: u32,
+        product_version_ms: u32,
+        product_version_ls: u32,
+        file_flags_mask: u32,
+        file_flags: u32,
+        file_os: u32,
+        file_type: u32,
+        file_subtype: u32,
+        file_date_ms: u32,
+        file_date_ls: u32,
+    }
+
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *const c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    let wide_path: Vec<u16> = exe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // 安全说明：调用标准 Win32 version.dll 只读 API 解析 PE 资源块，所有指针均指向已分配缓冲区且严格校验返回长度。
+    unsafe {
+        let mut handle: u32 = 0;
+        let size = GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(
+            wide_path.as_ptr(),
+            0,
+            size,
+            buf.as_mut_ptr().cast::<c_void>(),
+        ) == 0
+        {
+            return None;
+        }
+
+        // 读取语言/代码页翻译表；若缺失则回退至常见英文 Unicode（040904B0）
+        let mut lang_pairs: Vec<(u16, u16)> = Vec::new();
+        let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+        let mut trans_ptr: *const c_void = core::ptr::null();
+        let mut trans_bytes: u32 = 0;
+        if VerQueryValueW(
+            buf.as_ptr().cast::<c_void>(),
+            trans_query.as_ptr(),
+            &mut trans_ptr,
+            &mut trans_bytes,
+        ) != 0
+            && !trans_ptr.is_null()
+            && trans_bytes >= 4
+        {
+            let count = (trans_bytes as usize) / 4;
+            let raw = core::slice::from_raw_parts(trans_ptr.cast::<u16>(), count * 2);
+            for chunk in raw.chunks_exact(2) {
+                lang_pairs.push((chunk[0], chunk[1]));
+            }
+        }
+        if !lang_pairs.contains(&(0x0409, 0x04B0)) {
+            lang_pairs.push((0x0409, 0x04B0));
+        }
+
+        for &(lang, cp) in &lang_pairs {
+            for field in ["ProductVersion", "FileVersion"] {
+                let sub_block = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}\0");
+                let sub_wide: Vec<u16> = sub_block.encode_utf16().collect();
+                let mut val_ptr: *const c_void = core::ptr::null();
+                let mut val_len: u32 = 0;
+                if VerQueryValueW(
+                    buf.as_ptr().cast::<c_void>(),
+                    sub_wide.as_ptr(),
+                    &mut val_ptr,
+                    &mut val_len,
+                ) != 0
+                    && !val_ptr.is_null()
+                    && val_len > 0
+                {
+                    let slice =
+                        core::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize);
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+
+        // 回退读取根块 VS_FIXEDFILEINFO
+        let root_query: Vec<u16> = "\\\0".encode_utf16().collect();
+        let mut info_ptr: *const c_void = core::ptr::null();
+        let mut info_len: u32 = 0;
+        if VerQueryValueW(
+            buf.as_ptr().cast::<c_void>(),
+            root_query.as_ptr(),
+            &mut info_ptr,
+            &mut info_len,
+        ) != 0
+            && !info_ptr.is_null()
+            && (info_len as usize) >= core::mem::size_of::<VsFixedFileInfo>()
+        {
+            let fixed = core::ptr::read_unaligned(info_ptr.cast::<VsFixedFileInfo>());
+            if fixed.signature == 0xFEEF_04BD {
+                let (ms, ls) = if fixed.product_version_ms != 0 || fixed.product_version_ls != 0 {
+                    (fixed.product_version_ms, fixed.product_version_ls)
+                } else {
+                    (fixed.file_version_ms, fixed.file_version_ls)
+                };
+                let major = (ms >> 16) & 0xFFFF;
+                let minor = ms & 0xFFFF;
+                let patch = (ls >> 16) & 0xFFFF;
+                let build = ls & 0xFFFF;
+                if major != 0 || minor != 0 || patch != 0 || build != 0 {
+                    return Some(format!("{major}.{minor}.{patch}"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 在无控制台窗口与严格超时保护下执行已安装程序探测 CLI 版本输出。
+fn probe_cli_version_with_timeout(
+    exe_path: &Path,
+    args: &[String],
+    timeout_ms: u64,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+    let mut child = Command::new(exe_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(4096).read_to_end(&mut buf);
+                }
+                let text = String::from_utf8_lossy(&buf).trim().to_owned();
+                return if text.is_empty() { None } else { Some(text) };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// 构造系统适配器错误。

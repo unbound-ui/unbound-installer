@@ -34,6 +34,7 @@ fn sample_manifest() -> InstallerManifest {
             license_text: None,
             executable: "demo.exe".to_owned(),
             icon: None,
+            version_probe_args: Vec::new(),
         },
         install: InstallConfig::default(),
         components: vec![

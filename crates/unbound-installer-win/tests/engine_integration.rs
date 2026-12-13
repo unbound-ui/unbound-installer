@@ -94,6 +94,7 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
             license_text: Some("MIT License".to_owned()),
             executable: "bin/demo.exe".to_owned(),
             icon: Some("assets/demo.ico".to_owned()),
+            version_probe_args: Vec::new(),
         },
         install: InstallConfig {
             scope: ScopePolicy::UserChoice,
@@ -1773,4 +1774,170 @@ fn uninstall_downgrades_locked_files_to_reboot_delete_and_reports_warnings() {
         "expected reboot warning for locked.dll, got: {:?}",
         outcome.warnings
     );
+}
+
+#[test]
+fn detect_existing_install_prefers_pe_version_over_stale_receipt() {
+    let sys = MockSystemAdapter::new();
+    let install_dir = PathBuf::from("/apps/Dunting");
+    let exe_path = install_dir.join("bin/demo.exe");
+    sys.write_file(&exe_path, b"updated-binary-0.1.30").unwrap();
+    sys.set_executable_version(&exe_path, "0.1.30.0");
+
+    // 模拟旧版自更新器未更新安装收据（收据停留在 0.1.26）
+    let receipt = InstallReceipt {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app_id: "com.unbound.demo".to_owned(),
+        app_name: "Demo App".to_owned(),
+        version: "0.1.26".to_owned(),
+        scope: InstallScope::PerUser,
+        install_dir: install_dir.clone(),
+        installed_components: vec!["core".to_owned()],
+        installed_files: vec![exe_path],
+        shortcuts: Vec::new(),
+        path_entries: Vec::new(),
+        file_associations: Vec::new(),
+        registry_entries: Vec::new(),
+        created_registry_keys: Vec::new(),
+        arp_registered: true,
+        uninstaller_path: None,
+        owns_install_dir: true,
+        storage_paths: Vec::new(),
+        storage_pointer_file: None,
+        install_dir_cleanup_globs: Vec::new(),
+        manifest_snapshot: None,
+    };
+    receipt.save_to_adapter(&sys).unwrap();
+
+    let manifest = build_sample_manifest("0.1.30");
+    let engine = InstallEngine::new(&sys);
+    let state = engine
+        .detect_existing_install(&manifest, InstallScope::PerUser, Some(&install_dir))
+        .expect("detect_existing_install should succeed");
+
+    match state {
+        ExistingInstallState::SameVersion { version, receipt } => {
+            assert_eq!(version.to_string(), "0.1.30");
+            assert_eq!(receipt.version, "0.1.30");
+        }
+        other => panic!("expected SameVersion(0.1.30) from PE version, got {other:?}"),
+    }
+}
+
+#[test]
+fn detect_existing_install_uses_cli_probe_when_pe_version_missing() {
+    let sys = MockSystemAdapter::new();
+    let install_dir = PathBuf::from("/apps/Dunting");
+    let exe_path = install_dir.join("bin/demo.exe");
+    sys.write_file(&exe_path, b"legacy-0.1.30-no-pe-version")
+        .unwrap();
+    sys.set_cli_version_probe(&exe_path, "dunting 0.1.30\n");
+
+    let receipt = InstallReceipt {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app_id: "com.unbound.demo".to_owned(),
+        app_name: "Demo App".to_owned(),
+        version: "0.1.26".to_owned(),
+        scope: InstallScope::PerUser,
+        install_dir: install_dir.clone(),
+        installed_components: vec!["core".to_owned()],
+        installed_files: vec![exe_path],
+        shortcuts: Vec::new(),
+        path_entries: Vec::new(),
+        file_associations: Vec::new(),
+        registry_entries: Vec::new(),
+        created_registry_keys: Vec::new(),
+        arp_registered: true,
+        uninstaller_path: None,
+        owns_install_dir: true,
+        storage_paths: Vec::new(),
+        storage_pointer_file: None,
+        install_dir_cleanup_globs: Vec::new(),
+        manifest_snapshot: None,
+    };
+    receipt.save_to_adapter(&sys).unwrap();
+
+    let mut manifest = build_sample_manifest("0.1.30");
+    manifest.app.version_probe_args = vec!["--version".to_owned()];
+
+    let engine = InstallEngine::new(&sys);
+    let state = engine
+        .detect_existing_install(&manifest, InstallScope::PerUser, Some(&install_dir))
+        .expect("detect_existing_install should succeed");
+
+    match state {
+        ExistingInstallState::SameVersion { version, receipt } => {
+            assert_eq!(version.to_string(), "0.1.30");
+            assert_eq!(receipt.version, "0.1.30");
+        }
+        other => panic!("expected SameVersion(0.1.30) from CLI probe, got {other:?}"),
+    }
+}
+
+#[test]
+fn detect_existing_install_falls_back_to_newer_arp_display_version() {
+    let sys = MockSystemAdapter::new();
+    let install_dir = PathBuf::from("/apps/Dunting");
+    let exe_path = install_dir.join("bin/demo.exe");
+    sys.write_file(&exe_path, b"binary-without-pe-or-cli-probe")
+        .unwrap();
+
+    sys.register_arp(&unbound_installer_core::ArpEntry {
+        app_id: "com.unbound.demo".to_owned(),
+        display_name: "Demo App".to_owned(),
+        display_version: "0.1.31".to_owned(),
+        publisher: "Example".to_owned(),
+        install_location: install_dir.clone(),
+        uninstall_string: "uninstall.exe".to_owned(),
+        quiet_uninstall_string: None,
+        display_icon: None,
+        url_info_about: None,
+        help_link: None,
+        estimated_size_kb: 1024,
+        scope: InstallScope::PerUser,
+    })
+    .unwrap();
+
+    let receipt = InstallReceipt {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app_id: "com.unbound.demo".to_owned(),
+        app_name: "Demo App".to_owned(),
+        version: "0.1.26".to_owned(),
+        scope: InstallScope::PerUser,
+        install_dir: install_dir.clone(),
+        installed_components: vec!["core".to_owned()],
+        installed_files: vec![exe_path],
+        shortcuts: Vec::new(),
+        path_entries: Vec::new(),
+        file_associations: Vec::new(),
+        registry_entries: Vec::new(),
+        created_registry_keys: Vec::new(),
+        arp_registered: true,
+        uninstaller_path: None,
+        owns_install_dir: true,
+        storage_paths: Vec::new(),
+        storage_pointer_file: None,
+        install_dir_cleanup_globs: Vec::new(),
+        manifest_snapshot: None,
+    };
+    receipt.save_to_adapter(&sys).unwrap();
+
+    let manifest = build_sample_manifest("0.1.30");
+    let engine = InstallEngine::new(&sys);
+    let state = engine
+        .detect_existing_install(&manifest, InstallScope::PerUser, Some(&install_dir))
+        .expect("detect_existing_install should succeed");
+
+    match state {
+        ExistingInstallState::DowngradeDetected {
+            current,
+            target,
+            receipt,
+        } => {
+            assert_eq!(current.to_string(), "0.1.31");
+            assert_eq!(target.to_string(), "0.1.30");
+            assert_eq!(receipt.version, "0.1.31");
+        }
+        other => panic!("expected DowngradeDetected(0.1.31 -> 0.1.30), got {other:?}"),
+    }
 }

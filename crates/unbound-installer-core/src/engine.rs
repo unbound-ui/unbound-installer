@@ -345,16 +345,31 @@ impl<'a> InstallEngine<'a> {
             }
             None => None,
         };
-        let Some(receipt) = receipt else {
+        let Some(mut receipt) = receipt else {
             return Ok(ExistingInstallState::NotInstalled);
         };
 
-        let current_version = Version::parse(&receipt.version).map_err(|err| {
+        let receipt_version = Version::parse(&receipt.version).map_err(|err| {
             InstallerError::ReceiptError(format!(
                 "invalid semver version '{}' in existing receipt: {err}",
                 receipt.version
             ))
         })?;
+
+        let effective_install_dir = if receipt.install_dir.as_os_str().is_empty() {
+            install_dir
+        } else {
+            receipt.install_dir.clone()
+        };
+        let current_version = self.resolve_live_installed_version(
+            manifest,
+            &receipt,
+            &effective_install_dir,
+            &receipt_version,
+        );
+        if current_version != receipt_version {
+            receipt.version = current_version.to_string();
+        }
 
         if target_version > current_version {
             Ok(ExistingInstallState::UpgradeAvailable {
@@ -374,6 +389,56 @@ impl<'a> InstallEngine<'a> {
                 receipt: Box::new(receipt),
             })
         }
+    }
+
+    /// 按“实装二进制 PE 版本资源 -> 显式声明的 CLI 探测 -> Windows ARP DisplayVersion -> 收据回退”
+    /// 优先级解析本机真实已安装版本，避免自更新后因收据陈旧产生误报。
+    fn resolve_live_installed_version(
+        &self,
+        manifest: &InstallerManifest,
+        receipt: &InstallReceipt,
+        install_dir: &Path,
+        receipt_version: &Version,
+    ) -> Version {
+        const CLI_VERSION_PROBE_TIMEOUT_MS: u64 = 2_000;
+
+        let exe_rel = receipt
+            .manifest_snapshot
+            .as_ref()
+            .map(|snap| snap.executable.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&manifest.app.executable);
+        let exe_path = install_dir.join(exe_rel);
+
+        if self.sys.path_exists(&exe_path) {
+            if let Ok(Some(raw)) = self.sys.read_executable_version(&exe_path)
+                && let Some(ver) = parse_loose_semver(&raw)
+            {
+                return ver;
+            }
+            if !manifest.app.version_probe_args.is_empty()
+                && let Ok(Some(raw)) = self.sys.probe_executable_cli_version(
+                    &exe_path,
+                    &manifest.app.version_probe_args,
+                    CLI_VERSION_PROBE_TIMEOUT_MS,
+                )
+                && let Some(ver) = parse_loose_semver(&raw)
+            {
+                return ver;
+            }
+        }
+
+        if receipt.arp_registered
+            && let Ok(Some(raw)) = self
+                .sys
+                .find_installed_version(&receipt.app_id, receipt.scope)
+            && let Some(ver) = parse_loose_semver(&raw)
+            && ver > *receipt_version
+        {
+            return ver;
+        }
+
+        receipt_version.clone()
     }
 
     /// 读取目标安装目录的收据并经 `PathOwnershipBudget` 去重统计应用本体与 8 类存储路径的实际磁盘占用。
@@ -2518,4 +2583,56 @@ fn remove_entries_preserving_nested(
         }
     }
     Ok(())
+}
+
+/// 从 PE 版本字符串、ARP `DisplayVersion` 或 CLI `--version` 输出中宽松提取首个合法 SemVer 版本号。
+///
+/// 支持 `0.1.30`、`v0.1.30`、`dunting 0.1.30`、`0.1.30.0`（四段 Windows 版本号）及预发布/构建元数据；
+/// 自动忽略未初始化的 `0.0.0.0` 占位值。
+#[must_use]
+pub fn parse_loose_semver(raw: &str) -> Option<Version> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if let Some(ver) = parse_semver_token(first_line) {
+        return Some(ver);
+    }
+    for token in first_line.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':')
+        });
+        if let Some(ver) = parse_semver_token(trimmed) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn parse_semver_token(token: &str) -> Option<Version> {
+    let stripped = token
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| token.trim().strip_prefix('V'))
+        .unwrap_or_else(|| token.trim());
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Ok(ver) = Version::parse(stripped) {
+        return Some(ver);
+    }
+    // 兼容 Windows 四段版本号（如 `0.1.30.0`），过滤未初始化的 `0.0.0.0`
+    let parts: Vec<&str> = stripped.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        let major: u64 = parts[0].parse().ok()?;
+        let minor: u64 = parts[1].parse().ok()?;
+        let patch: u64 = parts[2].parse().ok()?;
+        let build: u64 = parts[3].parse().ok()?;
+        if major == 0 && minor == 0 && patch == 0 && build == 0 {
+            return None;
+        }
+        return Some(Version::new(major, minor, patch));
+    }
+    None
 }
