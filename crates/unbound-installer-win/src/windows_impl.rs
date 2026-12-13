@@ -1438,7 +1438,7 @@ fn probe_cli_version_with_timeout(
                     return None;
                 }
                 let mut buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
+                if let Some(stdout) = child.stdout.take() {
                     let _ = stdout.take(4096).read_to_end(&mut buf);
                 }
                 let text = String::from_utf8_lossy(&buf).trim().to_owned();
