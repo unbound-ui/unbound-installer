@@ -101,6 +101,10 @@ pub struct NativeSystemAdapter {
     desktop_integration: bool,
     elevated_override: Option<bool>,
     available_disk_space: u64,
+    env_overrides: BTreeMap<String, Option<String>>,
+    system_applications_dir: PathBuf,
+    skel_desktop_dir: PathBuf,
+    passwd_file: PathBuf,
     state_lock: Mutex<()>,
 }
 
@@ -120,6 +124,10 @@ impl NativeSystemAdapter {
             desktop_integration: true,
             elevated_override: None,
             available_disk_space: DEFAULT_UNIX_DISK_SPACE_BYTES,
+            env_overrides: BTreeMap::new(),
+            system_applications_dir: PathBuf::from("/usr/share/applications"),
+            skel_desktop_dir: PathBuf::from("/etc/skel/Desktop"),
+            passwd_file: PathBuf::from("/etc/passwd"),
             state_lock: Mutex::new(()),
         }
     }
@@ -132,8 +140,43 @@ impl NativeSystemAdapter {
             desktop_integration: false,
             elevated_override: Some(false),
             available_disk_space: DEFAULT_UNIX_DISK_SPACE_BYTES,
+            env_overrides: BTreeMap::new(),
+            system_applications_dir: PathBuf::from("/usr/share/applications"),
+            skel_desktop_dir: PathBuf::from("/etc/skel/Desktop"),
+            passwd_file: PathBuf::from("/etc/passwd"),
             state_lock: Mutex::new(()),
         }
+    }
+
+    /// 配置是否启用真实 Linux XDG 桌面集成（测试辅助）。
+    #[cfg(test)]
+    #[must_use]
+    fn with_desktop_integration(mut self, enabled: bool) -> Self {
+        self.desktop_integration = enabled;
+        self
+    }
+
+    /// 注入或屏蔽单个环境变量（测试辅助，避免修改进程全局环境）。
+    #[cfg(test)]
+    #[must_use]
+    fn with_env_override(mut self, name: impl Into<String>, value: Option<String>) -> Self {
+        self.env_overrides.insert(name.into(), value);
+        self
+    }
+
+    /// 覆写系统级应用目录、模板桌面目录与 passwd 文件路径（测试辅助）。
+    #[cfg(test)]
+    #[must_use]
+    fn with_system_paths(
+        mut self,
+        system_applications_dir: PathBuf,
+        skel_desktop_dir: PathBuf,
+        passwd_file: PathBuf,
+    ) -> Self {
+        self.system_applications_dir = system_applications_dir;
+        self.skel_desktop_dir = skel_desktop_dir;
+        self.passwd_file = passwd_file;
+        self
     }
 
     /// 配置模拟的管理员提权状态（链式构造）。
@@ -196,6 +239,9 @@ impl NativeSystemAdapter {
 
 impl SystemAdapter for NativeSystemAdapter {
     fn env_var(&self, name: &str) -> Option<String> {
+        if let Some(override_val) = self.env_overrides.get(name) {
+            return override_val.clone();
+        }
         std::env::var(name).ok()
     }
 
@@ -429,8 +475,19 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
+        let paths = self.create_shortcuts(req)?;
+        paths
+            .into_iter()
+            .next()
+            .ok_or_else(|| InstallerError::System {
+                operation: "create_shortcut".to_owned(),
+                detail: "no shortcut file was created".to_owned(),
+            })
+    }
+
+    fn create_shortcuts(&self, req: &ShortcutRequest) -> Result<Vec<PathBuf>> {
         if self.desktop_integration {
-            return create_xdg_desktop_entry(req);
+            return self.create_xdg_desktop_entries(req);
         }
 
         let scope_dir = match req.scope {
@@ -457,12 +514,73 @@ impl SystemAdapter for NativeSystemAdapter {
             req.arguments.as_deref().unwrap_or("")
         );
         fs::write(&shortcut_path, descriptor)?;
-        Ok(shortcut_path)
+        Ok(vec![shortcut_path])
     }
 
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            fs::remove_file(path)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        if !self.desktop_integration {
+            let scope_dir = match scope {
+                InstallScope::PerUser => "user",
+                InstallScope::PerMachine => "machine",
+            };
+            return vec![
+                self.state_dir
+                    .join("shortcuts")
+                    .join(scope_dir)
+                    .join("start_menu"),
+            ];
+        }
+        match scope {
+            InstallScope::PerUser => vec![self.resolve_user_applications_dir()],
+            InstallScope::PerMachine => vec![self.system_applications_dir.clone()],
+        }
+    }
+
+    fn desktop_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        if !self.desktop_integration {
+            let scope_dir = match scope {
+                InstallScope::PerUser => "user",
+                InstallScope::PerMachine => "machine",
+            };
+            return vec![
+                self.state_dir
+                    .join("shortcuts")
+                    .join(scope_dir)
+                    .join("desktop"),
+            ];
+        }
+        let mut roots = Vec::new();
+        match scope {
+            InstallScope::PerUser => {
+                let desktop = self.resolve_current_user_desktop_dir();
+                push_unique_path(&mut roots, desktop);
+                if let Some(home) = self.resolve_home_dir() {
+                    push_unique_path(&mut roots, home.join("Desktop"));
+                }
+            }
+            InstallScope::PerMachine => {
+                push_unique_path(&mut roots, self.skel_desktop_dir.clone());
+                if let Some(invoker) = self.resolve_invoking_non_root_user() {
+                    let user_desktop = self.resolve_xdg_desktop_dir_for_user(&invoker.home, None);
+                    push_unique_path(&mut roots, user_desktop);
+                    push_unique_path(&mut roots, invoker.home.join("Desktop"));
+                }
+            }
+        }
+        roots
+    }
+
+    fn refresh_shortcut_cache(&self, scope: InstallScope) -> Result<()> {
+        if self.desktop_integration {
+            self.refresh_xdg_desktop_database(scope);
         }
         Ok(())
     }
@@ -501,9 +619,6 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn broadcast_environment_change(&self) -> Result<()> {
-        if self.desktop_integration {
-            refresh_xdg_desktop_database();
-        }
         self.with_state_mut(|state| {
             state.broadcast_count += 1;
             Ok(())
@@ -791,91 +906,674 @@ fn detect_unix_root() -> bool {
     false
 }
 
-/// 将快捷方式名称规范化为安全的文件名片段（用于 `.desktop` 文件名）。
-fn sanitize_desktop_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    for ch in name.chars() {
+/// `PerMachine` 提权安装时解析出的非 root 发起用户信息（来自 `SUDO_USER` / `PKEXEC_UID`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InvokingUser {
+    username: String,
+    uid: u32,
+    gid: u32,
+    home: PathBuf,
+}
+
+impl NativeSystemAdapter {
+    /// 读取当前适配器的 `HOME` 目录。
+    fn resolve_home_dir(&self) -> Option<PathBuf> {
+        self.env_var("HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// 解析当前用户的 XDG 应用菜单目录（`$XDG_DATA_HOME/applications` 或 `$HOME/.local/share/applications`）。
+    fn resolve_user_applications_dir(&self) -> PathBuf {
+        let data_home = self
+            .env_var("XDG_DATA_HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = self
+                    .resolve_home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/tmp"));
+                home.join(".local").join("share")
+            });
+        data_home.join("applications")
+    }
+
+    /// 在当前有效 `PATH` 中查找可执行命令的绝对路径。
+    fn resolve_program_in_path(&self, program: &str) -> Option<PathBuf> {
+        let path_env = self.env_var("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(program);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// 按三级顺序解析当前用户的 XDG 桌面目录。
+    fn resolve_current_user_desktop_dir(&self) -> PathBuf {
+        let home = self
+            .resolve_home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let xdg_config_home = self
+            .env_var("XDG_CONFIG_HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        self.resolve_xdg_desktop_dir_for_user(&home, xdg_config_home.as_deref())
+    }
+
+    /// 为指定用户按三级顺序解析 XDG 桌面目录：
+    /// 1. `xdg-user-dir DESKTOP`
+    /// 2. 解析 `<config_home>/user-dirs.dirs` 并展开 `$HOME`
+    /// 3. 回退 `<home>/Desktop`
+    fn resolve_xdg_desktop_dir_for_user(
+        &self,
+        home: &Path,
+        xdg_config_home: Option<&Path>,
+    ) -> PathBuf {
+        // 第 1 级：优先调用 `xdg-user-dir DESKTOP`。
+        if let Some(xdg_bin) = self.resolve_program_in_path("xdg-user-dir") {
+            let mut cmd = Command::new(xdg_bin);
+            cmd.arg("DESKTOP").env("HOME", home);
+            if let Some(cfg_home) = xdg_config_home {
+                cmd.env("XDG_CONFIG_HOME", cfg_home);
+            } else {
+                cmd.env_remove("XDG_CONFIG_HOME");
+            }
+            if let Ok(output) = cmd.output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let candidate = PathBuf::from(trimmed);
+                    if candidate.is_absolute() && candidate != home {
+                        return candidate;
+                    }
+                }
+            }
+        }
+
+        // 第 2 级：解析 `$XDG_CONFIG_HOME/user-dirs.dirs`（缺省 `$HOME/.config/user-dirs.dirs`）。
+        let config_home = xdg_config_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(".config"));
+        let user_dirs_file = config_home.join("user-dirs.dirs");
+        if let Some(parsed) = parse_xdg_desktop_dir_from_file(&user_dirs_file, home) {
+            return parsed;
+        }
+
+        // 第 3 级：回退 `$HOME/Desktop`。
+        home.join("Desktop")
+    }
+
+    /// 解析 `PerMachine` 提权安装时的有效非 root 发起用户（`SUDO_USER` 优先，其次 `PKEXEC_UID`）；严禁扫描 `/home/*`。
+    fn resolve_invoking_non_root_user(&self) -> Option<InvokingUser> {
+        let passwd_content = fs::read_to_string(&self.passwd_file).ok()?;
+
+        if let Some(sudo_user) = self.env_var("SUDO_USER") {
+            let trimmed = sudo_user.trim();
+            if !trimmed.is_empty()
+                && trimmed != "root"
+                && let Some(user) = lookup_passwd_by_name(&passwd_content, trimmed)
+                && user.uid != 0
+                && user.home.is_absolute()
+            {
+                return Some(user);
+            }
+        }
+
+        if let Some(pkexec_uid) = self.env_var("PKEXEC_UID")
+            && let Ok(uid) = pkexec_uid.trim().parse::<u32>()
+            && uid != 0
+            && let Some(user) = lookup_passwd_by_uid(&passwd_content, uid)
+            && user.username != "root"
+            && user.home.is_absolute()
+        {
+            return Some(user);
+        }
+
+        None
+    }
+
+    /// 在真实 Linux 环境下创建 XDG `.desktop` 启动器条目并返回所有实际落盘路径。
+    fn create_xdg_desktop_entries(&self, req: &ShortcutRequest) -> Result<Vec<PathBuf>> {
+        let filename = build_desktop_filename(req);
+        let content = render_desktop_entry(req);
+
+        match (req.location, req.scope) {
+            (ShortcutLocation::Desktop, InstallScope::PerUser) => {
+                let dir = self.resolve_current_user_desktop_dir();
+                let path = write_desktop_entry_file(&dir, &filename, &content, 0o755)?;
+                self.mark_desktop_file_trusted(&path, None);
+                Ok(vec![path])
+            }
+            (ShortcutLocation::Desktop, InstallScope::PerMachine) => {
+                let mut created = Vec::new();
+                let skel_path =
+                    write_desktop_entry_file(&self.skel_desktop_dir, &filename, &content, 0o755)?;
+                created.push(skel_path.clone());
+
+                if let Some(invoker) = self.resolve_invoking_non_root_user() {
+                    let user_desktop = self.resolve_xdg_desktop_dir_for_user(&invoker.home, None);
+                    let user_path = user_desktop.join(&filename);
+                    if user_path != skel_path {
+                        let dir_existed = user_desktop.exists();
+                        let written =
+                            write_desktop_entry_file(&user_desktop, &filename, &content, 0o755)?;
+                        if !dir_existed {
+                            chown_for_invoking_user(&user_desktop, &invoker);
+                        }
+                        chown_for_invoking_user(&written, &invoker);
+                        self.mark_desktop_file_trusted(&written, Some(&invoker));
+                        created.push(written);
+                    }
+                }
+                Ok(created)
+            }
+            (
+                ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+                InstallScope::PerUser,
+            ) => {
+                let dir = self.resolve_user_applications_dir();
+                let path = write_desktop_entry_file(&dir, &filename, &content, 0o644)?;
+                Ok(vec![path])
+            }
+            (
+                ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+                InstallScope::PerMachine,
+            ) => {
+                let path = write_desktop_entry_file(
+                    &self.system_applications_dir,
+                    &filename,
+                    &content,
+                    0o644,
+                )?;
+                Ok(vec![path])
+            }
+        }
+    }
+
+    /// 以 best-effort 方式调用 `gio set <path> metadata::trusted true` 为桌面 `.desktop` 添加 GNOME 信任标记。
+    fn mark_desktop_file_trusted(&self, path: &Path, invoker: Option<&InvokingUser>) {
+        let Some(gio_bin) = self.resolve_program_in_path("gio") else {
+            return;
+        };
+        let mut cmd = Command::new(gio_bin);
+        cmd.arg("set")
+            .arg(path)
+            .arg("metadata::trusted")
+            .arg("true");
+        if let Some(user) = invoker
+            && self.env_var("XDG_RUNTIME_DIR").is_none()
+        {
+            let runtime_dir = PathBuf::from(format!("/run/user/{}", user.uid));
+            if runtime_dir.is_dir() {
+                cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+            }
+        }
+        match cmd.output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                eprintln!(
+                    "[unbound-installer] warning: gio metadata::trusted exited with {:?} for '{}': {}",
+                    output.status.code(),
+                    path.display(),
+                    stderr.trim()
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[unbound-installer] warning: failed to execute gio metadata::trusted for '{}': {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// 按安装作用域静默调用 `update-desktop-database` 刷新 Linux 桌面启动器缓存。
+    fn refresh_xdg_desktop_database(&self, scope: InstallScope) {
+        let apps_dir = match scope {
+            InstallScope::PerUser => self.resolve_user_applications_dir(),
+            InstallScope::PerMachine => self.system_applications_dir.clone(),
+        };
+        if !apps_dir.is_dir() {
+            return;
+        }
+        let Some(bin) = self.resolve_program_in_path("update-desktop-database") else {
+            return;
+        };
+        let _ = Command::new(bin).arg(&apps_dir).output();
+    }
+}
+
+/// 向路径列表追加不重复路径。
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+/// 检查路径是否为可执行普通文件。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 写入 `.desktop` 文件并设置目标 Unix 权限位。
+fn write_desktop_entry_file(
+    dir: &Path,
+    filename: &str,
+    content: &str,
+    mode: u32,
+) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(filename);
+    fs::write(&path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    Ok(path)
+}
+
+/// 将文件或目录属主修正为发起用户（best-effort，非 root 权限不足时仅记录警告）。
+fn chown_for_invoking_user(path: &Path, user: &InvokingUser) {
+    #[cfg(unix)]
+    {
+        if let Err(err) = std::os::unix::fs::chown(path, Some(user.uid), Some(user.gid)) {
+            eprintln!(
+                "[unbound-installer] warning: failed to chown '{}' to {}:{} ({}): {err}",
+                path.display(),
+                user.uid,
+                user.gid,
+                user.username
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, user);
+    }
+}
+
+/// 从 `user-dirs.dirs` 文件中解析 `XDG_DESKTOP_DIR` 并展开 `$HOME`。
+fn parse_xdg_desktop_dir_from_file(path: &Path, home: &Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_xdg_desktop_dir_content(&content, home)
+}
+
+/// 解析 `user-dirs.dirs` 文本中的最后一条有效 `XDG_DESKTOP_DIR=` 定义。
+fn parse_xdg_desktop_dir_content(content: &str, home: &Path) -> Option<PathBuf> {
+    let mut resolved = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("XDG_DESKTOP_DIR") else {
+            continue;
+        };
+        let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let raw_val = unquote_xdg_value(rhs.trim());
+        if raw_val.is_empty() {
+            continue;
+        }
+        let candidate = expand_xdg_home(&raw_val, home);
+        if candidate.is_absolute() && candidate != home {
+            resolved = Some(candidate);
+        }
+    }
+    resolved
+}
+
+/// 去除 `user-dirs.dirs` 值外层引号并反转义双引号内的 `\"` / `\\`。
+fn unquote_xdg_value(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    '"' | '\\' | '$' | '`' => out.push(next),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return raw[1..raw.len() - 1].to_owned();
+    }
+    raw.to_owned()
+}
+
+/// 展开 `XDG_DESKTOP_DIR` 中的 `$HOME` / `${HOME}` 前缀。
+fn expand_xdg_home(raw: &str, home: &Path) -> PathBuf {
+    if raw == "$HOME" || raw == "${HOME}" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw
+        .strip_prefix("$HOME/")
+        .or_else(|| raw.strip_prefix("${HOME}/"))
+    {
+        let trimmed = rest.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return home.to_path_buf();
+        }
+        return home.join(trimmed);
+    }
+    PathBuf::from(raw)
+}
+
+/// 按用户名从 `/etc/passwd` 文本中查找记录。
+fn lookup_passwd_by_name(passwd_content: &str, username: &str) -> Option<InvokingUser> {
+    passwd_content
+        .lines()
+        .filter_map(parse_passwd_line)
+        .find(|user| user.username == username)
+}
+
+/// 按 UID 从 `/etc/passwd` 文本中查找记录。
+fn lookup_passwd_by_uid(passwd_content: &str, uid: u32) -> Option<InvokingUser> {
+    passwd_content
+        .lines()
+        .filter_map(parse_passwd_line)
+        .find(|user| user.uid == uid)
+}
+
+/// 解析单行 `/etc/passwd` 记录（`name:passwd:uid:gid:gecos:home:shell`）。
+fn parse_passwd_line(line: &str) -> Option<InvokingUser> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut fields = trimmed.split(':');
+    let username = fields.next()?.trim();
+    let _passwd = fields.next()?;
+    let uid = fields.next()?.trim().parse::<u32>().ok()?;
+    let gid = fields.next()?.trim().parse::<u32>().ok()?;
+    let _gecos = fields.next()?;
+    let home = fields.next()?.trim();
+    if username.is_empty() || home.is_empty() {
+        return None;
+    }
+    Some(InvokingUser {
+        username: username.to_owned(),
+        uid,
+        gid,
+        home: PathBuf::from(home),
+    })
+}
+
+/// 提取字符串中的 ASCII 安全文件名片段；纯非 ASCII 时返回 `None`。
+fn sanitize_ascii_slug_opt(value: &str) -> Option<String> {
+    let mut slug = String::with_capacity(value.len());
+    for ch in value.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
             slug.push(ch.to_ascii_lowercase());
         } else if ch.is_whitespace() && !slug.ends_with('-') {
             slug.push('-');
         }
     }
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "application".to_owned()
-    } else {
-        trimmed.to_owned()
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
     }
+    let trimmed = slug.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// 将 `manifest.app.id` 规范化为合法的 `.desktop` 文件名前缀。
+fn sanitize_desktop_id(app_id: &str) -> String {
+    sanitize_ascii_slug_opt(app_id).unwrap_or_else(|| "application".to_owned())
+}
+
+/// 计算 64 位 FNV-1a 确定性哈希（用于同位置多条目无碰撞后缀）。
+fn fnv1a_64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 基于 `manifest.app.id` 确定性生成 `.desktop` 文件名；同位置多条目或非主快捷方式追加确定性后缀，彻底消除非 ASCII 碰撞。
+fn build_desktop_filename(req: &ShortcutRequest) -> String {
+    let base_id = sanitize_desktop_id(&req.app_id);
+    let is_primary = req
+        .program_folder
+        .as_deref()
+        .is_some_and(|folder| folder.trim() == req.name.trim());
+    if is_primary {
+        return format!("{base_id}.desktop");
+    }
+
+    let discriminant = format!(
+        "{}\0{}\0{}",
+        req.name.trim(),
+        req.target.to_string_lossy(),
+        req.arguments.as_deref().unwrap_or("").trim()
+    );
+    let hash32 = (fnv1a_64(&discriminant) & 0xffff_ffff) as u32;
+    if let Some(name_slug) = sanitize_ascii_slug_opt(&req.name)
+        && name_slug != base_id
+    {
+        format!("{base_id}-{name_slug}-{hash32:08x}.desktop")
+    } else {
+        format!("{base_id}-{hash32:08x}.desktop")
+    }
+}
+
+/// 清洗 `.desktop` 单行字段中的 `\r` / `\n`，防止条目注入。
+fn sanitize_desktop_single_line(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_newline = false;
+    for ch in value.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_newline && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev_newline = true;
+        } else {
+            out.push(ch);
+            prev_newline = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// 按 Freedesktop Desktop Entry Spec 对 `Exec=` 双引号内字符串执行转义（`%` → `%%` 及 `\`、`"`、`$`、`` ` ``）。
+fn escape_exec_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '%' => out.push_str("%%"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 判断独立参数令牌是否为标准 Freedesktop `Exec=` 字段码。
+fn is_freedesktop_field_code(token: &str) -> bool {
+    matches!(token, "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k")
+}
+
+/// 判断 `Exec=` 参数令牌是否包含需要双引号包裹的 Freedesktop 保留字符。
+fn exec_token_needs_quoting(token: &str) -> bool {
+    token.is_empty()
+        || token.chars().any(|ch| {
+            matches!(
+                ch,
+                ' ' | '\t'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+        })
+}
+
+/// 将 `ShortcutRequest.arguments` 拆分为参数令牌（保留字面反斜杠，剥离换行符）。
+fn split_exec_arguments(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            chars.next();
+            let mut token = String::new();
+            while let Some(c) = chars.next() {
+                if c == quote {
+                    break;
+                }
+                if c == '\r' || c == '\n' {
+                    continue;
+                }
+                if quote == '"' && c == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    token.push('"');
+                } else {
+                    token.push(c);
+                }
+            }
+            tokens.push(token);
+        } else {
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                if c != '\r' && c != '\n' {
+                    token.push(c);
+                }
+            }
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+        }
+    }
+    tokens
+}
+
+/// 格式化并转义 `Exec=` 命令行（目标路径强制引号包裹转义，参数逐令牌规范转义）。
+fn format_desktop_exec(target: &Path, arguments: Option<&str>) -> String {
+    let target_str = target.to_string_lossy();
+    let mut exec = format!("\"{}\"", escape_exec_quoted(&target_str));
+    if let Some(raw_args) = arguments {
+        for token in split_exec_arguments(raw_args) {
+            exec.push(' ');
+            if is_freedesktop_field_code(&token) {
+                exec.push_str(&token);
+            } else if exec_token_needs_quoting(&token) {
+                exec.push('"');
+                exec.push_str(&escape_exec_quoted(&token));
+                exec.push('"');
+            } else {
+                exec.push_str(&token.replace('%', "%%"));
+            }
+        }
+    }
+    exec
 }
 
 /// 生成标准 Freedesktop `.desktop` 文件内容。
 fn render_desktop_entry(req: &ShortcutRequest) -> String {
-    let mut exec = format!("\"{}\"", req.target.display());
-    if let Some(args) = &req.arguments
-        && !args.trim().is_empty()
-    {
-        exec.push(' ');
-        exec.push_str(args.trim());
-    }
+    let name = sanitize_desktop_single_line(&req.name);
+    let exec = format_desktop_exec(&req.target, req.arguments.as_deref());
+    let working_dir = sanitize_desktop_single_line(&req.working_dir.to_string_lossy());
+    let terminal = if req.terminal { "true" } else { "false" };
 
     let mut content = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={}\nExec={exec}\nPath={}\nTerminal=false\nStartupNotify=true\n",
-        req.name,
-        req.working_dir.display()
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={name}\nExec={exec}\nPath={working_dir}\nTerminal={terminal}\nStartupNotify=true\n",
     );
-    if let Some(desc) = &req.description
-        && !desc.trim().is_empty()
-    {
-        content.push_str(&format!("Comment={}\n", desc.trim()));
+    if let Some(desc) = &req.description {
+        let sanitized = sanitize_desktop_single_line(desc);
+        if !sanitized.is_empty() {
+            content.push_str(&format!("Comment={sanitized}\n"));
+        }
     }
     if let Some(icon) = &req.icon {
-        content.push_str(&format!("Icon={}\n", icon.display()));
+        let sanitized = sanitize_desktop_single_line(&icon.to_string_lossy());
+        if !sanitized.is_empty() {
+            content.push_str(&format!("Icon={sanitized}\n"));
+        }
+    }
+    let categories: Vec<String> = req
+        .categories
+        .iter()
+        .map(|cat| sanitize_desktop_single_line(cat).replace(';', ""))
+        .filter(|cat| !cat.is_empty())
+        .collect();
+    if !categories.is_empty() {
+        content.push_str(&format!("Categories={};\n", categories.join(";")));
+    }
+    if let Some(wm_class) = &req.startup_wm_class {
+        let sanitized = sanitize_desktop_single_line(wm_class);
+        if !sanitized.is_empty() {
+            content.push_str(&format!("StartupWMClass={sanitized}\n"));
+        }
     }
     content
-}
-
-/// 在真实 Linux 环境下创建 XDG `.desktop` 启动器条目。
-fn create_xdg_desktop_entry(req: &ShortcutRequest) -> Result<PathBuf> {
-    let (dir, mode) = match (req.location, req.scope) {
-        (ShortcutLocation::Desktop, InstallScope::PerUser) => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-            (PathBuf::from(home).join("Desktop"), 0o755u32)
-        }
-        (ShortcutLocation::Desktop, InstallScope::PerMachine) => {
-            (PathBuf::from("/etc/skel/Desktop"), 0o755u32)
-        }
-        (
-            ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
-            InstallScope::PerUser,
-        ) => {
-            let data_home = std::env::var("XDG_DATA_HOME")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-                    PathBuf::from(home).join(".local").join("share")
-                });
-            (data_home.join("applications"), 0o644u32)
-        }
-        (
-            ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
-            InstallScope::PerMachine,
-        ) => (PathBuf::from("/usr/share/applications"), 0o644u32),
-    };
-
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.desktop", sanitize_desktop_slug(&req.name)));
-    fs::write(&path, render_desktop_entry(req))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-    }
-
-    Ok(path)
 }
 
 /// 解析当前作用域对应的用户/系统可执行软链目录（`~/.local/bin` 或 `/usr/local/bin`）。
@@ -952,31 +1650,13 @@ fn sync_unix_bin_symlinks(dir: &Path, scope: InstallScope, create: bool) -> Resu
     Ok(())
 }
 
-/// 尝试静默调用 `update-desktop-database` 刷新 Linux 桌面启动器缓存。
-fn refresh_xdg_desktop_database() {
-    let data_home = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-            PathBuf::from(home).join(".local").join("share")
-        });
-    let apps_dir = data_home.join("applications");
-    if apps_dir.is_dir() {
-        let _ = Command::new("update-desktop-database")
-            .arg(&apps_dir)
-            .output();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    #[test]
-    fn render_desktop_entry_contains_standard_xdg_fields() {
-        let req = ShortcutRequest {
+    fn sample_shortcut_request() -> ShortcutRequest {
+        ShortcutRequest {
             app_id: "com.dunting.app".to_owned(),
             name: "Dunting".to_owned(),
             target: PathBuf::from("/home/user/.local/share/com.dunting.app/dunting"),
@@ -993,13 +1673,386 @@ mod tests {
             terminal: false,
             location: ShortcutLocation::StartMenu,
             scope: InstallScope::PerUser,
-            program_folder: None,
-        };
+            program_folder: Some("Dunting".to_owned()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(dir).expect("create fake bin dir");
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write fake script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake script");
+        path
+    }
+
+    #[test]
+    fn render_desktop_entry_contains_standard_xdg_fields() {
+        let req = sample_shortcut_request();
         let content = render_desktop_entry(&req);
         assert!(content.contains("[Desktop Entry]"));
-        assert!(content.contains("Name=Dunting"));
-        assert!(content.contains("Exec=\"/home/user/.local/share/com.dunting.app/dunting\" %F"));
-        assert!(content.contains("Icon=/home/user/.local/share/com.dunting.app/icons/dunting.png"));
-        assert_eq!(sanitize_desktop_slug("Dunting App!"), "dunting-app");
+        assert!(content.contains("Name=Dunting\n"));
+        assert!(content.contains("Exec=\"/home/user/.local/share/com.dunting.app/dunting\" %F\n"));
+        assert!(content.contains("Terminal=false\n"));
+        assert!(
+            content.contains("Icon=/home/user/.local/share/com.dunting.app/icons/dunting.png\n")
+        );
+        assert_eq!(sanitize_desktop_id("Dunting App!"), "dunting-app");
+    }
+
+    #[test]
+    fn render_desktop_entry_escapes_exec_special_chars_and_outputs_metadata() {
+        let mut req = sample_shortcut_request();
+        req.name = "Dunting\r\nWorkbench\n".to_owned();
+        req.target = PathBuf::from("/opt/100% App/bin/my\"$app`\\run");
+        req.arguments =
+            Some("--ratio 100% --msg \"hello $USER `id` \\path\" --raw a\"b %U".to_owned());
+        req.description = Some("Line1\r\nLine2\nLine3".to_owned());
+        req.categories = vec!["AudioVideo".to_owned(), "Utility;Extra".to_owned()];
+        req.startup_wm_class = Some("dunting-main\n".to_owned());
+        req.terminal = true;
+
+        let content = render_desktop_entry(&req);
+        assert!(content.contains("Name=Dunting Workbench\n"));
+        assert!(content.contains("Comment=Line1 Line2 Line3\n"));
+        assert!(content.contains("Terminal=true\n"));
+        assert!(content.contains("Categories=AudioVideo;UtilityExtra;\n"));
+        assert!(content.contains("StartupWMClass=dunting-main\n"));
+        assert!(content.contains(
+            "Exec=\"/opt/100%% App/bin/my\\\"\\$app\\`\\\\run\" --ratio 100%% --msg \"hello \\$USER \\`id\\` \\\\path\" --raw \"a\\\"b\" %U\n"
+        ));
+    }
+
+    #[test]
+    fn deterministic_desktop_filename_avoids_non_ascii_and_multi_entry_collisions() {
+        let mut primary = sample_shortcut_request();
+        primary.app_id = "com.example.zh".to_owned();
+        primary.name = "中文应用".to_owned(); // lang-ok
+        primary.program_folder = Some("中文应用".to_owned()); // lang-ok
+
+        let mut secondary_a = primary.clone();
+        secondary_a.name = "中文配置工具".to_owned(); // lang-ok
+
+        let mut secondary_b = primary.clone();
+        secondary_b.name = "中文日志查看器".to_owned(); // lang-ok
+
+        let mut other_app = primary.clone();
+        other_app.app_id = "com.other.zh".to_owned();
+
+        let primary_file = build_desktop_filename(&primary);
+        let secondary_a_file = build_desktop_filename(&secondary_a);
+        let secondary_b_file = build_desktop_filename(&secondary_b);
+        let other_app_file = build_desktop_filename(&other_app);
+
+        assert_eq!(primary_file, "com.example.zh.desktop");
+        assert_eq!(other_app_file, "com.other.zh.desktop");
+        assert!(secondary_a_file.starts_with("com.example.zh-"));
+        assert!(secondary_a_file.ends_with(".desktop"));
+        assert!(secondary_b_file.starts_with("com.example.zh-"));
+        assert_ne!(primary_file, secondary_a_file);
+        assert_ne!(secondary_a_file, secondary_b_file);
+        assert_eq!(secondary_a_file, build_desktop_filename(&secondary_a));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_desktop_dir_three_level_resolution_with_real_tempdir() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&cfg).expect("create config dir");
+
+        // 第 1 级：xdg-user-dir DESKTOP 返回日文桌面目录。
+        let jp_desktop = home.join("デスクトップ"); // lang-ok
+        write_executable_script(
+            &bin_dir,
+            "xdg-user-dir",
+            &format!("#!/bin/sh\necho \"{}\"\n", jp_desktop.display()),
+        );
+        let adapter_l1 = NativeSystemAdapter::with_state_dir(tmp.path().join("state1"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", Some(cfg.to_string_lossy().into_owned()))
+            .with_env_override("PATH", Some(bin_dir.to_string_lossy().into_owned()));
+
+        let mut req = sample_shortcut_request();
+        req.location = ShortcutLocation::Desktop;
+        req.scope = InstallScope::PerUser;
+        let created_l1 = adapter_l1
+            .create_shortcuts(&req)
+            .expect("create desktop shortcut via level 1");
+        assert_eq!(created_l1, vec![jp_desktop.join("com.dunting.app.desktop")]);
+        assert!(created_l1[0].is_file());
+        assert!(
+            adapter_l1
+                .desktop_roots(InstallScope::PerUser)
+                .contains(&jp_desktop)
+        );
+
+        // 第 2 级：无 xdg-user-dir 时解析 user-dirs.dirs 中的中文桌面目录。
+        let zh_desktop = home.join("桌面"); // lang-ok
+        fs::write(
+            cfg.join("user-dirs.dirs"),
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/桌面\"\n", // lang-ok
+        )
+        .expect("write user-dirs.dirs");
+        let adapter_l2 = NativeSystemAdapter::with_state_dir(tmp.path().join("state2"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", Some(cfg.to_string_lossy().into_owned()))
+            .with_env_override("PATH", Some(String::new()));
+
+        let created_l2 = adapter_l2
+            .create_shortcuts(&req)
+            .expect("create desktop shortcut via level 2");
+        assert_eq!(created_l2, vec![zh_desktop.join("com.dunting.app.desktop")]);
+        assert!(created_l2[0].is_file());
+        assert!(
+            adapter_l2
+                .desktop_roots(InstallScope::PerUser)
+                .contains(&zh_desktop)
+        );
+
+        // 第 3 级：既无 xdg-user-dir 也无 user-dirs.dirs 时回退 $HOME/Desktop。
+        let home_l3 = tmp.path().join("home_fallback");
+        let adapter_l3 = NativeSystemAdapter::with_state_dir(tmp.path().join("state3"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home_l3.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", None)
+            .with_env_override("PATH", Some(String::new()));
+
+        let created_l3 = adapter_l3
+            .create_shortcuts(&req)
+            .expect("create desktop shortcut via level 3");
+        assert_eq!(
+            created_l3,
+            vec![home_l3.join("Desktop").join("com.dunting.app.desktop")]
+        );
+        assert!(created_l3[0].is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn per_machine_desktop_writes_skel_and_invoking_user_without_touching_other_users() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let sys_apps = tmp.path().join("usr_share_applications");
+        let skel_desktop = tmp.path().join("etc_skel_Desktop");
+        let alice_home = tmp.path().join("home").join("alice");
+        let bob_home = tmp.path().join("home").join("bob");
+        let bob_desktop = bob_home.join("Desktop");
+        fs::create_dir_all(alice_home.join(".config")).expect("create alice config");
+        fs::create_dir_all(&bob_desktop).expect("create bob desktop");
+        fs::write(
+            alice_home.join(".config").join("user-dirs.dirs"),
+            "XDG_DESKTOP_DIR=\"$HOME/桌面\"\n", // lang-ok
+        )
+        .expect("write alice user-dirs");
+
+        let passwd_file = tmp.path().join("passwd");
+        fs::write(
+            &passwd_file,
+            format!(
+                "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:{}:/bin/bash\nbob:x:1001:1001:Bob:{}:/bin/bash\n",
+                alice_home.display(),
+                bob_home.display()
+            ),
+        )
+        .expect("write fake passwd");
+
+        let mut req = sample_shortcut_request();
+        req.location = ShortcutLocation::Desktop;
+        req.scope = InstallScope::PerMachine;
+
+        // SUDO_USER=alice 应写入 skel 与 alice 桌面，不污染 bob 桌面。
+        let adapter_sudo = NativeSystemAdapter::with_state_dir(tmp.path().join("state_sudo"))
+            .with_desktop_integration(true)
+            .with_system_paths(sys_apps.clone(), skel_desktop.clone(), passwd_file.clone())
+            .with_env_override("SUDO_USER", Some("alice".to_owned()))
+            .with_env_override("PKEXEC_UID", None)
+            .with_env_override("PATH", Some(String::new()));
+
+        let created_sudo = adapter_sudo
+            .create_shortcuts(&req)
+            .expect("create PerMachine desktop shortcuts with SUDO_USER");
+        let expected_skel = skel_desktop.join("com.dunting.app.desktop");
+        let expected_alice = alice_home.join("桌面").join("com.dunting.app.desktop"); // lang-ok
+        assert_eq!(
+            created_sudo,
+            vec![expected_skel.clone(), expected_alice.clone()]
+        );
+        assert!(expected_skel.is_file());
+        assert!(expected_alice.is_file());
+        assert!(
+            fs::read_dir(&bob_desktop)
+                .expect("read bob desktop")
+                .next()
+                .is_none(),
+            "other user home directories must never be modified"
+        );
+
+        // 卸载清理全部登记路径。
+        for p in &created_sudo {
+            adapter_sudo.remove_shortcut(p).expect("remove shortcut");
+            assert!(!p.exists());
+        }
+
+        // PKEXEC_UID=1000 同样应识别 alice。
+        let adapter_pkexec = NativeSystemAdapter::with_state_dir(tmp.path().join("state_pkexec"))
+            .with_desktop_integration(true)
+            .with_system_paths(sys_apps.clone(), skel_desktop.clone(), passwd_file.clone())
+            .with_env_override("SUDO_USER", None)
+            .with_env_override("PKEXEC_UID", Some("1000".to_owned()))
+            .with_env_override("PATH", Some(String::new()));
+        let created_pkexec = adapter_pkexec
+            .create_shortcuts(&req)
+            .expect("create PerMachine desktop shortcuts with PKEXEC_UID");
+        assert_eq!(created_pkexec, vec![expected_skel.clone(), expected_alice]);
+
+        // SUDO_USER=root / PKEXEC_UID=0 时仅写 skel 模板目录。
+        let adapter_root = NativeSystemAdapter::with_state_dir(tmp.path().join("state_root"))
+            .with_desktop_integration(true)
+            .with_system_paths(sys_apps, skel_desktop, passwd_file)
+            .with_env_override("SUDO_USER", Some("root".to_owned()))
+            .with_env_override("PKEXEC_UID", Some("0".to_owned()))
+            .with_env_override("PATH", Some(String::new()));
+        let created_root = adapter_root
+            .create_shortcuts(&req)
+            .expect("create PerMachine desktop shortcut for root");
+        assert_eq!(created_root, vec![expected_skel]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_shortcut_invokes_gio_trusted_and_tolerates_missing_gio() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let gio_log = tmp.path().join("gio.log");
+        write_executable_script(
+            &bin_dir,
+            "gio",
+            &format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", gio_log.display()),
+        );
+
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", None)
+            .with_env_override("PATH", Some(bin_dir.to_string_lossy().into_owned()));
+
+        let mut req = sample_shortcut_request();
+        req.location = ShortcutLocation::Desktop;
+        req.scope = InstallScope::PerUser;
+        let created = adapter
+            .create_shortcuts(&req)
+            .expect("create desktop shortcut with fake gio");
+        let logged = fs::read_to_string(&gio_log).expect("read gio log");
+        assert!(logged.contains(&format!(
+            "set {} metadata::trusted true",
+            created[0].display()
+        )));
+
+        // 无 gio 时同样应成功不阻断安装。
+        let adapter_no_gio = NativeSystemAdapter::with_state_dir(tmp.path().join("state_no_gio"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", None)
+            .with_env_override("PATH", Some(String::new()));
+        let created_no_gio = adapter_no_gio
+            .create_shortcuts(&req)
+            .expect("create desktop shortcut without gio");
+        assert!(created_no_gio[0].is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_menu_roots_and_scope_level_update_desktop_database_refresh() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let home = tmp.path().join("home");
+        let data_home = tmp.path().join("xdg_data");
+        let sys_apps = tmp.path().join("usr_share_applications");
+        let skel_desktop = tmp.path().join("etc_skel_Desktop");
+        let passwd_file = tmp.path().join("passwd");
+        let bin_dir = tmp.path().join("bin");
+        let db_log = tmp.path().join("update_db.log");
+
+        write_executable_script(
+            &bin_dir,
+            "update-desktop-database",
+            &format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", db_log.display()),
+        );
+
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"))
+            .with_desktop_integration(true)
+            .with_system_paths(sys_apps.clone(), skel_desktop, passwd_file)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override(
+                "XDG_DATA_HOME",
+                Some(data_home.to_string_lossy().into_owned()),
+            )
+            .with_env_override("PATH", Some(bin_dir.to_string_lossy().into_owned()));
+
+        let expected_user_apps = data_home.join("applications");
+        assert_eq!(
+            adapter.start_menu_roots(InstallScope::PerUser),
+            vec![expected_user_apps.clone()]
+        );
+        assert_eq!(
+            adapter.start_menu_roots(InstallScope::PerMachine),
+            vec![sys_apps.clone()]
+        );
+
+        // PerUser 安装 + 刷新 + 卸载 + 刷新。
+        let mut user_req = sample_shortcut_request();
+        user_req.location = ShortcutLocation::StartMenu;
+        user_req.scope = InstallScope::PerUser;
+        let user_paths = adapter
+            .create_shortcuts(&user_req)
+            .expect("create PerUser start menu shortcut");
+        assert_eq!(
+            user_paths,
+            vec![expected_user_apps.join("com.dunting.app.desktop")]
+        );
+        adapter
+            .refresh_shortcut_cache(InstallScope::PerUser)
+            .expect("refresh user desktop db on install");
+        adapter
+            .remove_shortcut(&user_paths[0])
+            .expect("remove user start menu shortcut");
+        adapter
+            .refresh_shortcut_cache(InstallScope::PerUser)
+            .expect("refresh user desktop db on uninstall");
+
+        // PerMachine 安装 + 刷新。
+        let mut machine_req = sample_shortcut_request();
+        machine_req.location = ShortcutLocation::StartMenuProgramFolder;
+        machine_req.scope = InstallScope::PerMachine;
+        let machine_paths = adapter
+            .create_shortcuts(&machine_req)
+            .expect("create PerMachine start menu shortcut");
+        assert_eq!(
+            machine_paths,
+            vec![sys_apps.join("com.dunting.app.desktop")]
+        );
+        adapter
+            .refresh_shortcut_cache(InstallScope::PerMachine)
+            .expect("refresh machine desktop db");
+
+        let logged_lines: Vec<String> = fs::read_to_string(&db_log)
+            .expect("read update-desktop-database log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            logged_lines,
+            vec![
+                expected_user_apps.to_string_lossy().into_owned(),
+                expected_user_apps.to_string_lossy().into_owned(),
+                sys_apps.to_string_lossy().into_owned(),
+            ]
+        );
     }
 }
