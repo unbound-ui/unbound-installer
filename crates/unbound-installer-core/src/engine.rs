@@ -9,7 +9,10 @@ use semver::Version;
 use crate::budget::{OwnershipBucket, PathOwnershipBudget};
 use crate::error::{InstallerError, Result};
 use crate::journal::{JournalEntry, TransactionJournal};
-use crate::manifest::{ComponentSpec, HookCommand, InstallScope, InstallerManifest, ScopePolicy};
+use crate::manifest::{
+    ComponentSpec, HookCommand, InstallScope, InstallerManifest, ScopePolicy, ShortcutLocation,
+    derive_default_aumid,
+};
 use crate::receipt::{
     InstallReceipt, ReceiptCreatedRegistryKey, ReceiptFileAssociation, ReceiptManifestSnapshot,
     ReceiptRegistryEntry,
@@ -62,6 +65,174 @@ pub enum InstallAction {
     Modify,
     /// 卸载应用并清理所有已记录的系统副作用。
     Uninstall,
+}
+
+/// 快捷方式默认开关推导上下文（区分图形向导交互模式与静默模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutResolveMode {
+    /// 交互式图形向导：存量旧收据首次新增某快捷方式位置时默认勾选（用户可见且可取消）。
+    Interactive,
+    /// 静默模式：存量旧收据首次新增某快捷方式位置时保守默认不创建，避免突袭新增图标。
+    Silent,
+}
+
+/// 统一推导出的双快捷方式默认启用状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedShortcutDefaults {
+    /// 开始菜单快捷方式默认是否启用。
+    pub start_menu: bool,
+    /// 桌面快捷方式默认是否启用。
+    pub desktop: bool,
+}
+
+/// 统一推导快捷方式默认启用状态（供静默运行时与图形向导 `WizardViewModel` 共用）。
+///
+/// 在 `Upgrade` / `Repair` / `Modify` 场景下严格落实“磁盘实存不复活”原则：
+/// 1. 若目标位置全部条目为 `optional = false`，强制返回 `true`；
+/// 2. 若旧收据曾记录该位置路径：磁盘上仍有任一文件存在则继承 `true`，全部缺失则判定用户主动删除并返回 `false`（不复活）；
+/// 3. 若旧收据 `shortcut_locations_offered` 已包含该位置但无对应路径，判定上次主动取消并返回 `false`；
+/// 4. 若旧收据未曾提供过该位置（含历史 v1/旧 v2 收据）：`Interactive` 按清单默认值（通常 `true`），`Silent` 保守返回 `false`。
+#[must_use]
+pub fn resolve_shortcut_defaults(
+    manifest: &InstallerManifest,
+    action: InstallAction,
+    existing_receipt: Option<&InstallReceipt>,
+    sys: &dyn SystemAdapter,
+    mode: ShortcutResolveMode,
+) -> ResolvedShortcutDefaults {
+    if !matches!(
+        action,
+        InstallAction::Upgrade | InstallAction::Repair | InstallAction::Modify
+    ) {
+        return ResolvedShortcutDefaults {
+            start_menu: manifest.default_start_menu_shortcuts_enabled(),
+            desktop: manifest.default_desktop_shortcuts_enabled(),
+        };
+    }
+
+    let Some(receipt) = existing_receipt else {
+        return ResolvedShortcutDefaults {
+            start_menu: manifest.default_start_menu_shortcuts_enabled(),
+            desktop: manifest.default_desktop_shortcuts_enabled(),
+        };
+    };
+
+    let start_menu = resolve_single_location_default(
+        manifest.has_start_menu_shortcuts(),
+        manifest
+            .start_menu_shortcut_requirement(None)
+            .is_locked_required(),
+        manifest.default_start_menu_shortcuts_enabled(),
+        receipt,
+        false,
+        sys,
+        mode,
+    );
+    let desktop = resolve_single_location_default(
+        manifest.has_desktop_shortcuts(),
+        manifest
+            .desktop_shortcut_requirement(None)
+            .is_locked_required(),
+        manifest.default_desktop_shortcuts_enabled(),
+        receipt,
+        true,
+        sys,
+        mode,
+    );
+
+    ResolvedShortcutDefaults {
+        start_menu,
+        desktop,
+    }
+}
+
+/// 针对单个快捷方式类别（桌面或开始菜单）执行不复活继承与历史旧收据过渡判定。
+fn resolve_single_location_default(
+    manifest_has_location: bool,
+    all_required: bool,
+    manifest_default: bool,
+    receipt: &InstallReceipt,
+    is_desktop: bool,
+    sys: &dyn SystemAdapter,
+    mode: ShortcutResolveMode,
+) -> bool {
+    if !manifest_has_location {
+        return false;
+    }
+    if all_required {
+        return true;
+    }
+
+    let matching_paths: Vec<&PathBuf> = receipt
+        .shortcuts
+        .iter()
+        .filter(|path| {
+            classify_receipt_shortcut_is_desktop(path, receipt.scope, sys) == Some(is_desktop)
+        })
+        .collect();
+
+    if !matching_paths.is_empty() {
+        return matching_paths.iter().any(|path| sys.path_exists(path));
+    }
+
+    let was_offered = receipt.shortcut_locations_offered.iter().any(|loc| {
+        if is_desktop {
+            loc.is_desktop()
+        } else {
+            loc.is_start_menu()
+        }
+    });
+    if was_offered {
+        return false;
+    }
+
+    match mode {
+        ShortcutResolveMode::Interactive => manifest_default,
+        ShortcutResolveMode::Silent => false,
+    }
+}
+
+/// 借助平台根目录将收据中记录的快捷方式路径分类为桌面（`Some(true)`）或开始菜单（`Some(false)`）。
+fn classify_receipt_shortcut_is_desktop(
+    path: &Path,
+    receipt_scope: InstallScope,
+    sys: &dyn SystemAdapter,
+) -> Option<bool> {
+    let other_scope = match receipt_scope {
+        InstallScope::PerUser => InstallScope::PerMachine,
+        InstallScope::PerMachine => InstallScope::PerUser,
+    };
+
+    for scope in [receipt_scope, other_scope] {
+        if sys
+            .desktop_roots(scope)
+            .iter()
+            .any(|root| path_is_strict_descendant_ci(path, root))
+        {
+            return Some(true);
+        }
+        if sys
+            .start_menu_roots(scope)
+            .iter()
+            .any(|root| path_is_strict_descendant_ci(path, root))
+        {
+            return Some(false);
+        }
+    }
+
+    // 兜底：若历史收据来自非当前环境变量对应的路径，按路径段做保守识别。
+    let norm = normalize_path_ci(path);
+    if norm.split('/').any(|seg| seg == "desktop" || seg == "桌面") {
+        return Some(true);
+    }
+    if norm.contains("/start menu/")
+        || norm.contains("/start_menu/")
+        || norm.contains("/startmenu/")
+        || norm.contains("/applications/")
+    {
+        return Some(false);
+    }
+    None
 }
 
 /// 探测目标目录已有安装状态的结果枚举。
@@ -853,6 +1024,13 @@ impl<'a> InstallEngine<'a> {
         let mut warnings = Vec::new();
         let mut removed_files = Vec::new();
 
+        if let Some(warning) = self
+            .sys
+            .check_cross_account_elevation_warning(request.scope)
+        {
+            warnings.push(warning);
+        }
+
         // 阶段 1：Pre-install hooks。
         if !manifest.hooks.pre_install.is_empty() {
             progress.on_progress(InstallProgress::new(
@@ -1053,12 +1231,26 @@ impl<'a> InstallEngine<'a> {
             cancel,
         )?;
 
-        // 阶段 4：按桌面与开始菜单双独立开关创建快捷方式，并在 Upgrade/Modify 时差量清理旧快捷方式。
+        // 阶段 4：按桌面与开始菜单双独立开关及必选契约创建快捷方式，并在 Upgrade/Repair/Modify 前先做覆盖备份。
         let mut created_shortcuts: Vec<PathBuf> = Vec::new();
+        let mut shortcut_locations_offered: Vec<ShortcutLocation> = Vec::new();
+        for spec in &manifest.shortcuts {
+            if component_is_active(&spec.component, &selected_set)
+                && !shortcut_locations_offered.contains(&spec.location)
+            {
+                shortcut_locations_offered.push(spec.location);
+            }
+        }
+        let mut shortcuts_changed = false;
         let any_shortcut_requested =
             request.create_start_menu_shortcuts || request.create_desktop_shortcuts;
+        let has_required_active_shortcut = manifest
+            .shortcuts
+            .iter()
+            .any(|spec| !spec.optional && component_is_active(&spec.component, &selected_set));
         let has_existing_shortcuts = existing_receipt.is_some_and(|r| !r.shortcuts.is_empty());
         if any_shortcut_requested
+            || has_required_active_shortcut
             || (matches!(
                 request.action,
                 InstallAction::Upgrade | InstallAction::Modify
@@ -1070,6 +1262,28 @@ impl<'a> InstallEngine<'a> {
                 "Creating shortcuts",
                 None,
             ));
+
+            // 在 Upgrade / Repair / Modify 覆写或差量删除既有快捷方式前先备份旧文件，确保失败时 LIFO 完整复原。
+            let mut backed_up_shortcuts: Vec<PathBuf> = Vec::new();
+            if preserve_existing_integrations && let Some(old_receipt) = existing_receipt {
+                for old_shortcut in &old_receipt.shortcuts {
+                    cancel.check()?;
+                    if self.sys.path_exists(old_shortcut) && !self.sys.is_dir(old_shortcut) {
+                        if !self.sys.is_dir(backup_root) {
+                            self.sys.create_dir_all(backup_root)?;
+                        }
+                        let backup_path = backup_root.join(format!("shortcut_{backup_index}.bak"));
+                        backup_index += 1;
+                        self.sys.copy_file(old_shortcut, &backup_path)?;
+                        journal.record(JournalEntry::BackedUpFile {
+                            original: old_shortcut.clone(),
+                            backup: backup_path,
+                        });
+                        backed_up_shortcuts.push(old_shortcut.clone());
+                    }
+                }
+            }
+
             for spec in &manifest.shortcuts {
                 cancel.check()?;
                 if !component_is_active(&spec.component, &selected_set) {
@@ -1080,38 +1294,75 @@ impl<'a> InstallEngine<'a> {
                 } else {
                     request.create_start_menu_shortcuts
                 };
-                if !enabled_for_location {
+                if spec.optional && !enabled_for_location {
                     continue;
                 }
                 let target_path = install_dir.join(&spec.target);
-                let icon_path = spec.icon.as_ref().map(|rel| install_dir.join(rel));
+                let icon_path = spec
+                    .icon
+                    .as_deref()
+                    .or(manifest.app.icon.as_deref())
+                    .map(|rel| install_dir.join(rel));
+                let working_dir = match &spec.working_dir {
+                    Some(template) => {
+                        let expanded = expand_path(template, &var_ctx, self.sys);
+                        if expanded.is_absolute() {
+                            expanded
+                        } else {
+                            install_dir.join(expanded)
+                        }
+                    }
+                    None => install_dir.to_path_buf(),
+                };
                 let arguments = spec
                     .arguments
                     .as_ref()
                     .map(|args| expand_template(args, &var_ctx, self.sys));
+                let app_user_model_id = Some(
+                    spec.app_user_model_id
+                        .clone()
+                        .unwrap_or_else(|| derive_default_aumid(&manifest.app.id)),
+                );
                 let req = ShortcutRequest {
+                    app_id: manifest.app.id.clone(),
                     name: spec.name.clone(),
                     target: target_path,
                     arguments,
-                    working_dir: install_dir.to_path_buf(),
+                    working_dir,
                     description: spec.description.clone(),
                     icon: icon_path,
+                    icon_index: spec.icon_index,
+                    app_user_model_id,
+                    categories: spec.categories.clone(),
+                    startup_wm_class: spec.startup_wm_class.clone(),
+                    terminal: spec.terminal,
                     location: spec.location,
                     scope: request.scope,
                     program_folder: Some(manifest.app.name.clone()),
                 };
-                let shortcut_path = self.sys.create_shortcut(&req)?;
-                if !(preserve_existing_integrations
-                    && existing_shortcuts
+                let shortcut_paths = self.sys.create_shortcuts(&req)?;
+                for shortcut_path in shortcut_paths {
+                    shortcuts_changed = true;
+                    let already_backed_up = backed_up_shortcuts
                         .iter()
-                        .any(|old| paths_equivalent_case_insensitive(old, &shortcut_path)))
-                {
-                    journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
+                        .any(|old| paths_equivalent_case_insensitive(old, &shortcut_path));
+                    let was_existing = preserve_existing_integrations
+                        && existing_shortcuts
+                            .iter()
+                            .any(|old| paths_equivalent_case_insensitive(old, &shortcut_path));
+                    if !already_backed_up && !was_existing {
+                        journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
+                    }
+                    if !created_shortcuts
+                        .iter()
+                        .any(|cur| paths_equivalent_case_insensitive(cur, &shortcut_path))
+                    {
+                        created_shortcuts.push(shortcut_path);
+                    }
                 }
-                created_shortcuts.push(shortcut_path);
             }
 
-            // Upgrade / Modify 差量删除被取消或因作用域切换失效的旧快捷方式，并登记备份以支持 LIFO 回滚。
+            // Upgrade / Modify 差量删除被取消或因作用域切换失效的旧快捷方式，并受平台根目录与双重安全守卫保护。
             if matches!(
                 request.action,
                 InstallAction::Upgrade | InstallAction::Modify
@@ -1126,19 +1377,29 @@ impl<'a> InstallEngine<'a> {
                         continue;
                     }
                     if self.sys.path_exists(old_shortcut) && !self.sys.is_dir(old_shortcut) {
-                        if !self.sys.is_dir(backup_root) {
-                            self.sys.create_dir_all(backup_root)?;
+                        let already_backed_up = backed_up_shortcuts
+                            .iter()
+                            .any(|b| paths_equivalent_case_insensitive(b, old_shortcut));
+                        if !already_backed_up {
+                            if !self.sys.is_dir(backup_root) {
+                                self.sys.create_dir_all(backup_root)?;
+                            }
+                            let backup_path =
+                                backup_root.join(format!("shortcut_{backup_index}.bak"));
+                            backup_index += 1;
+                            self.sys.copy_file(old_shortcut, &backup_path)?;
+                            journal.record(JournalEntry::BackedUpFile {
+                                original: old_shortcut.clone(),
+                                backup: backup_path,
+                            });
+                            backed_up_shortcuts.push(old_shortcut.clone());
                         }
-                        let backup_path = backup_root.join(format!("shortcut_{backup_index}.bak"));
-                        backup_index += 1;
-                        self.sys.copy_file(old_shortcut, &backup_path)?;
-                        journal.record(JournalEntry::BackedUpFile {
-                            original: old_shortcut.clone(),
-                            backup: backup_path,
-                        });
                         self.sys.remove_shortcut(old_shortcut)?;
+                        shortcuts_changed = true;
                         if let Some(parent) = old_shortcut.parent()
-                            && is_start_menu_app_subfolder(parent)
+                            && is_start_menu_app_subfolder(parent, old_receipt.scope, self.sys)
+                            && is_safe_cleanup_path(parent, self.sys)
+                            && !is_shared_namespace_path(parent)
                             && self.sys.is_dir(parent)
                             && self
                                 .sys
@@ -1502,6 +1763,7 @@ impl<'a> InstallEngine<'a> {
             installed_components: resolved_components.to_vec(),
             installed_files: installed_files.clone(),
             shortcuts: created_shortcuts,
+            shortcut_locations_offered,
             path_entries: added_path_entries,
             file_associations: registered_assocs,
             registry_entries: written_registry,
@@ -1537,6 +1799,9 @@ impl<'a> InstallEngine<'a> {
 
         if env_changed {
             self.sys.broadcast_environment_change()?;
+        }
+        if shortcuts_changed {
+            self.sys.refresh_shortcut_cache(request.scope)?;
         }
 
         self.run_custom_steps(
@@ -1660,15 +1925,17 @@ impl<'a> InstallEngine<'a> {
         cancel.check()?;
 
         // 1. 删除快捷方式，并回收变空的开始菜单应用子目录。
+        let mut shortcuts_changed = false;
         let mut shortcut_parents: Vec<PathBuf> = Vec::new();
         for shortcut in &receipt.shortcuts {
-            if self.sys.path_exists(shortcut)
-                && let Err(err) = self.sys.remove_shortcut(shortcut)
-            {
-                warnings.push(format!(
-                    "failed to remove shortcut '{}': {err}",
-                    shortcut.display()
-                ));
+            if self.sys.path_exists(shortcut) {
+                match self.sys.remove_shortcut(shortcut) {
+                    Ok(()) => shortcuts_changed = true,
+                    Err(err) => warnings.push(format!(
+                        "failed to remove shortcut '{}': {err}",
+                        shortcut.display()
+                    )),
+                }
             }
             if let Some(parent) = shortcut.parent()
                 && !parent.as_os_str().is_empty()
@@ -1679,7 +1946,7 @@ impl<'a> InstallEngine<'a> {
         shortcut_parents.sort();
         shortcut_parents.dedup();
         for parent in shortcut_parents {
-            if is_start_menu_app_subfolder(&parent)
+            if is_start_menu_app_subfolder(&parent, receipt.scope, self.sys)
                 && is_safe_cleanup_path(&parent, self.sys)
                 && !is_shared_namespace_path(&parent)
                 && self.sys.is_dir(&parent)
@@ -2019,6 +2286,9 @@ impl<'a> InstallEngine<'a> {
 
         if env_changed {
             self.sys.broadcast_environment_change()?;
+        }
+        if shortcuts_changed && let Err(err) = self.sys.refresh_shortcut_cache(receipt.scope) {
+            warnings.push(format!("failed to refresh shortcut cache: {err}"));
         }
 
         // Post-uninstall hooks。
@@ -2370,22 +2640,29 @@ fn normalize_registry_subkey_key(subkey: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 判断快捷方式父目录是否为开始菜单下的应用专属子目录（排除桌面与开始菜单根本身）。
-fn is_start_menu_app_subfolder(dir: &Path) -> bool {
-    let norm = dir
-        .to_string_lossy()
+/// 规范化路径用于跨平台大小写不敏感前缀比对（统一 `/` 分隔符、去除尾斜杠并转小写）。
+fn normalize_path_ci(path: &Path) -> String {
+    path.to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
-        .to_ascii_lowercase();
-    if let Some(pos) = norm.find("/start menu/programs/") {
-        let rest = &norm[pos + "/start menu/programs/".len()..];
-        return !rest.is_empty();
+        .to_ascii_lowercase()
+}
+
+/// 判断 `candidate` 是否为 `root` 的严格后代路径（不含 `root` 自身，大小写不敏感）。
+fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
+    let c = normalize_path_ci(candidate);
+    let r = normalize_path_ci(root);
+    if r.is_empty() || c == r {
+        return false;
     }
-    if let Some(pos) = norm.find("/start_menu/") {
-        let rest = &norm[pos + "/start_menu/".len()..];
-        return !rest.is_empty();
-    }
-    false
+    c.starts_with(&format!("{r}/"))
+}
+
+/// 借助 `SystemAdapter::start_menu_roots` 判断目录是否为开始菜单根目录下的应用专属子目录（废除英文路径硬编码）。
+fn is_start_menu_app_subfolder(dir: &Path, scope: InstallScope, sys: &dyn SystemAdapter) -> bool {
+    sys.start_menu_roots(scope)
+        .iter()
+        .any(|root| path_is_strict_descendant_ci(dir, root))
 }
 
 /// 判断错误是否源于外部进程占用/共享违例/只读拒绝访问等文件锁场景。

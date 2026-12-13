@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{InstallerError, Result};
-use crate::manifest::{CURRENT_SCHEMA_VERSION, HooksSpec, InstallScope, RegistryHive};
+use crate::manifest::{
+    CURRENT_SCHEMA_VERSION, HooksSpec, InstallScope, RegistryHive, ShortcutLocation,
+};
 use crate::storage::{CleanupPolicy, ResolvedStoragePath, StorageCategory};
 use crate::traits::SystemAdapter;
 
@@ -84,8 +86,11 @@ pub struct InstallReceipt {
     pub installed_components: Vec<String>,
     /// 已安装的文件路径列表。
     pub installed_files: Vec<PathBuf>,
-    /// 已创建的快捷方式路径列表。
+    /// 已创建的快捷方式路径列表（含跨平台多落盘副本）。
     pub shortcuts: Vec<PathBuf>,
+    /// 安装期清单曾提供过的快捷方式位置集合（用于升级/修复/修改区分主动取消与历史旧收据）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortcut_locations_offered: Vec<ShortcutLocation>,
     /// 已添加到 PATH 的目录列表。
     pub path_entries: Vec<PathBuf>,
     /// 已注册的文件关联列表。
@@ -131,6 +136,8 @@ struct InstallReceiptWire {
     installed_files: Vec<PathBuf>,
     #[serde(default)]
     shortcuts: Vec<PathBuf>,
+    #[serde(default)]
+    shortcut_locations_offered: Vec<ShortcutLocation>,
     #[serde(default)]
     path_entries: Vec<PathBuf>,
     #[serde(default)]
@@ -208,6 +215,7 @@ impl<'de> Deserialize<'de> for InstallReceipt {
             installed_components: wire.installed_components,
             installed_files: wire.installed_files,
             shortcuts: wire.shortcuts,
+            shortcut_locations_offered: wire.shortcut_locations_offered,
             path_entries: wire.path_entries,
             file_associations: wire.file_associations,
             registry_entries: wire.registry_entries,

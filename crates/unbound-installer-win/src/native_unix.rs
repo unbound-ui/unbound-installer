@@ -977,6 +977,7 @@ mod tests {
     #[test]
     fn render_desktop_entry_contains_standard_xdg_fields() {
         let req = ShortcutRequest {
+            app_id: "com.dunting.app".to_owned(),
             name: "Dunting".to_owned(),
             target: PathBuf::from("/home/user/.local/share/com.dunting.app/dunting"),
             arguments: Some("%F".to_owned()),
@@ -985,6 +986,11 @@ mod tests {
             icon: Some(PathBuf::from(
                 "/home/user/.local/share/com.dunting.app/icons/dunting.png",
             )),
+            icon_index: 0,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
             location: ShortcutLocation::StartMenu,
             scope: InstallScope::PerUser,
             program_folder: None,

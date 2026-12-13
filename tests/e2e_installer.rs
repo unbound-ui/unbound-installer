@@ -106,7 +106,12 @@ impl SystemAdapter for FsBackedMockAdapter {
         {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(from, to)?;
+        if from.exists() {
+            fs::copy(from, to)?;
+            return Ok(());
+        }
+        let bytes = self.mock.read_file(from)?;
+        fs::write(to, bytes)?;
         Ok(())
     }
 
@@ -297,6 +302,12 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
                 arguments: None,
                 description: Some("Launch Unbound E2E".to_owned()),
                 icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
                 location: ShortcutLocation::Desktop,
                 component: Some("core".to_owned()),
                 default_enabled: true,
@@ -308,6 +319,12 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
                 arguments: None,
                 description: Some("Start menu entry".to_owned()),
                 icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
                 location: ShortcutLocation::StartMenuProgramFolder,
                 component: Some("core".to_owned()),
                 default_enabled: true,

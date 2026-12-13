@@ -27,15 +27,16 @@ pub use crate::budget::{
 pub use crate::cli::{ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
-    UninstallSizeBreakdown, parse_loose_semver,
+    ResolvedShortcutDefaults, ShortcutResolveMode, UninstallSizeBreakdown, parse_loose_semver,
+    resolve_shortcut_defaults,
 };
 pub use crate::error::{InstallerError, Result};
 pub use crate::journal::{JournalEntry, TransactionJournal};
 pub use crate::manifest::{
     AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, FileAssociationSpec, HookCommand,
     HooksSpec, InstallConfig, InstallScope, InstallerManifest, PathEntrySpec, RegistryEntrySpec,
-    RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutSpec, ThemePreference,
-    ThemeSpec,
+    RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutRequirement, ShortcutSpec,
+    ThemePreference, ThemeSpec, derive_default_aumid, validate_aumid, validate_shortcut_name,
 };
 pub use crate::receipt::{
     InstallReceipt, RECEIPT_FILENAME, ReceiptCreatedRegistryKey, ReceiptFileAssociation,
