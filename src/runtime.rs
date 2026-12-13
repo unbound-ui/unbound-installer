@@ -475,6 +475,7 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
             license_text: None,
             executable,
             icon: None,
+            version_probe_args: Vec::new(),
         },
         install: InstallConfig {
             scope: scope_policy,
@@ -1046,6 +1047,7 @@ mod tests {
                 license_text: None,
                 executable: "demo.exe".to_owned(),
                 icon: None,
+            version_probe_args: Vec::new(),
             },
             install: InstallConfig {
                 scope: ScopePolicy::PerUser,
@@ -1204,6 +1206,7 @@ mod tests {
                 license_text: None,
                 executable: "demo.exe".to_owned(),
                 icon: None,
+            version_probe_args: Vec::new(),
             },
             install: InstallConfig::default(),
             components: vec![ComponentSpec {

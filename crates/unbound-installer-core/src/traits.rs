@@ -331,6 +331,41 @@ pub trait SystemAdapter: Send + Sync {
             _ => Ok(None),
         }
     }
+
+    /// 查询操作系统应用注册表（如 Windows ARP）中记录的 `DisplayVersion` 版本字符串。
+    fn find_installed_version(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+    ) -> Result<Option<String>> {
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
+        match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "DisplayVersion")? {
+            Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_owned()))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 无进程执行地读取已安装可执行文件内嵌版本元数据（如 Windows PE `VS_VERSION_INFO`）。
+    fn read_executable_version(&self, _exe_path: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// 在清单显式声明 `version_probe_args` 时，以受控超时执行已安装可执行文件并捕获版本标准输出。
+    fn probe_executable_cli_version(
+        &self,
+        _exe_path: &Path,
+        _args: &[String],
+        _timeout_ms: u64,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// 判断候选路径是否位于任意排除子树之下（Windows 下忽略 ASCII 大小写与分隔符差异）。

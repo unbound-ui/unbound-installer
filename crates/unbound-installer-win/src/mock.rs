@@ -113,6 +113,8 @@ struct MockState {
     command_results: HashMap<String, CommandOutput>,
     command_handler: Option<CommandHandler>,
     executed_commands: Vec<ExecutedCommand>,
+    executable_versions: BTreeMap<PathBuf, String>,
+    cli_version_probes: BTreeMap<PathBuf, String>,
     relaunch_calls: Vec<Vec<String>>,
     faults: FaultInjection,
     write_counter: usize,
@@ -180,6 +182,8 @@ impl MockState {
             command_results: HashMap::new(),
             command_handler: None,
             executed_commands: Vec::new(),
+            executable_versions: BTreeMap::new(),
+            cli_version_probes: BTreeMap::new(),
             relaunch_calls: Vec::new(),
             faults: FaultInjection::default(),
             write_counter: 0,
@@ -298,6 +302,22 @@ impl MockSystemAdapter {
         let norm = normalize_path(path.as_ref());
         state.ensure_parent_dirs(&norm);
         state.files.insert(norm, content.into());
+    }
+
+    /// 预置指定可执行文件路径的 PE 版本元数据（模拟 Windows `VS_VERSION_INFO` 读取结果）。
+    pub fn set_executable_version(&self, path: impl Into<PathBuf>, version: impl Into<String>) {
+        let norm = normalize_path(&path.into());
+        self.lock()
+            .executable_versions
+            .insert(norm, version.into());
+    }
+
+    /// 预置指定可执行文件路径执行 CLI 版本探测时的标准输出（模拟 `exe --version`）。
+    pub fn set_cli_version_probe(&self, path: impl Into<PathBuf>, stdout: impl Into<String>) {
+        let norm = normalize_path(&path.into());
+        self.lock()
+            .cli_version_probes
+            .insert(norm, stdout.into());
     }
 
     /// 预置指定外部命令的返回结果。
@@ -999,6 +1019,47 @@ impl SystemAdapter for MockSystemAdapter {
             }
             _ => Ok(None),
         }
+    }
+
+    fn find_installed_version(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+    ) -> Result<Option<String>> {
+        let state = self.lock();
+        if let Some(entry) = state.arp_entries.get(&(scope_id(scope), app_id.to_owned()))
+            && !entry.display_version.trim().is_empty()
+        {
+            return Ok(Some(entry.display_version.clone()));
+        }
+        drop(state);
+        let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
+        match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "DisplayVersion")? {
+            Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_owned()))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn read_executable_version(&self, exe_path: &Path) -> Result<Option<String>> {
+        let norm = normalize_path(exe_path);
+        Ok(self.lock().executable_versions.get(&norm).cloned())
+    }
+
+    fn probe_executable_cli_version(
+        &self,
+        exe_path: &Path,
+        _args: &[String],
+        _timeout_ms: u64,
+    ) -> Result<Option<String>> {
+        let norm = normalize_path(exe_path);
+        Ok(self.lock().cli_version_probes.get(&norm).cloned())
     }
 
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {

@@ -1162,6 +1162,7 @@ mod tests {
                     .then(|| "MIT License\nPermission is hereby granted.".to_owned()),
                 executable: "demo.exe".to_owned(),
                 icon: None,
+            version_probe_args: Vec::new(),
             },
             install: InstallConfig {
                 scope: ScopePolicy::UserChoice,

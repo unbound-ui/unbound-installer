@@ -239,6 +239,7 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
             license_text: Some("MIT License".to_owned()),
             executable: "bin/e2e.exe".to_owned(),
             icon: None,
+            version_probe_args: Vec::new(),
         },
         install: InstallConfig {
             scope: ScopePolicy::UserChoice,

@@ -655,6 +655,57 @@ impl SystemAdapter for NativeSystemAdapter {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+
+    fn probe_executable_cli_version(
+        &self,
+        exe_path: &Path,
+        args: &[String],
+        timeout_ms: u64,
+    ) -> Result<Option<String>> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let Ok(mut child) = Command::new(exe_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Ok(None);
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Ok(None);
+                    }
+                    let mut buf = Vec::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let _ = stdout.take(4096).read_to_end(&mut buf);
+                    }
+                    let text = String::from_utf8_lossy(&buf).trim().to_owned();
+                    return Ok(if text.is_empty() { None } else { Some(text) });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
 /// 解析非 Windows 平台的默认状态存储目录。

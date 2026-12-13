@@ -80,6 +80,9 @@ pub struct AppMetadata {
     /// 应用图标相对于安装目录的路径。
     #[serde(default)]
     pub icon: Option<String>,
+    /// 可选的命令行版本探测参数（如 `["--version"]`），在二进制缺少 PE 版本资源时用于读取实装版本号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_probe_args: Vec<String>,
 }
 
 /// 清单允许的安装作用域策略。

@@ -608,6 +608,7 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             license_text: Some("MIT License".to_owned()),
             executable: "bin/demo.exe".to_owned(),
             icon: Some("bin/demo.exe".to_owned()),
+            version_probe_args: Vec::new(),
         },
         install: InstallConfig {
             scope: ScopePolicy::UserChoice,
@@ -1981,4 +1982,33 @@ fn install_writes_pure_stub_uninstaller_when_payload_reports_stub_size() {
         .expect("manifest_snapshot populated");
     assert_eq!(snapshot.executable, "bin/demo.exe");
     assert_eq!(snapshot.publisher, "Unbound Labs");
+}
+
+
+#[test]
+fn parse_loose_semver_handles_pe_cli_and_arp_formats() {
+    use crate::engine::parse_loose_semver;
+
+    assert_eq!(
+        parse_loose_semver("0.1.30"),
+        Some(semver::Version::new(0, 1, 30))
+    );
+    assert_eq!(
+        parse_loose_semver("v0.1.30"),
+        Some(semver::Version::new(0, 1, 30))
+    );
+    assert_eq!(
+        parse_loose_semver("dunting 0.1.30\n"),
+        Some(semver::Version::new(0, 1, 30))
+    );
+    assert_eq!(
+        parse_loose_semver("0.1.30.0"),
+        Some(semver::Version::new(0, 1, 30))
+    );
+    assert_eq!(
+        parse_loose_semver("MyApp (v2.3.4-rc.1)"),
+        Some(semver::Version::parse("2.3.4-rc.1").unwrap())
+    );
+    assert_eq!(parse_loose_semver("0.0.0.0"), None);
+    assert_eq!(parse_loose_semver("no version here"), None);
 }
