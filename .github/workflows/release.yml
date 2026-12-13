@@ -247,6 +247,13 @@ jobs:
           echo "=== SHA256SUMS.txt ==="
           cat "${DIST_DIR}/SHA256SUMS.txt"
 
+      - name: 执行 Windows 真机 E2E 发版硬门禁
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-windows.ps1 `
+            -CliExe release-dist/unbound-installer-cli.exe `
+            -StubExe release-dist/unbound-installer.exe
+
       - name: 上传 Workflow Artifact（演练与正式发版均留档）
         uses: actions/upload-artifact@v7
         with:

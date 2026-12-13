@@ -696,6 +696,9 @@ fn run_silent(
 
     match engine.execute(request, payload_ref, &logger, &cancel) {
         Ok(outcome) => {
+            for warning in &outcome.warnings {
+                logger.write_line(&format!("Warning: {warning}"));
+            }
             logger.write_line(&format!(
                 "Completed {:?} in {}",
                 outcome.action,
@@ -831,6 +834,9 @@ fn prepare_gui_launch_config_with_options(
         let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
             Ok(outcome) => {
                 if let Some(logger) = &file_logger {
+                    for warning in &outcome.warnings {
+                        logger.write_line(&format!("Warning: {warning}"));
+                    }
                     logger.write_line(&format!(
                         "Completed {:?} in {}",
                         outcome.action,
