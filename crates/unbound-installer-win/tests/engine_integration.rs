@@ -1776,7 +1776,6 @@ fn uninstall_downgrades_locked_files_to_reboot_delete_and_reports_warnings() {
     );
 }
 
-
 #[test]
 fn detect_existing_install_prefers_pe_version_over_stale_receipt() {
     let sys = MockSystemAdapter::new();

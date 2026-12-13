@@ -1047,7 +1047,7 @@ mod tests {
                 license_text: None,
                 executable: "demo.exe".to_owned(),
                 icon: None,
-            version_probe_args: Vec::new(),
+                version_probe_args: Vec::new(),
             },
             install: InstallConfig {
                 scope: ScopePolicy::PerUser,
@@ -1206,7 +1206,7 @@ mod tests {
                 license_text: None,
                 executable: "demo.exe".to_owned(),
                 icon: None,
-            version_probe_args: Vec::new(),
+                version_probe_args: Vec::new(),
             },
             install: InstallConfig::default(),
             components: vec![ComponentSpec {

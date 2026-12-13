@@ -1021,11 +1021,7 @@ impl SystemAdapter for MockSystemAdapter {
         }
     }
 
-    fn find_installed_version(
-        &self,
-        app_id: &str,
-        scope: InstallScope,
-    ) -> Result<Option<String>> {
+    fn find_installed_version(&self, app_id: &str, scope: InstallScope) -> Result<Option<String>> {
         let state = self.lock();
         if let Some(entry) = state.arp_entries.get(&(scope_id(scope), app_id.to_owned()))
             && !entry.display_version.trim().is_empty()

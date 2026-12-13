@@ -429,7 +429,9 @@ impl<'a> InstallEngine<'a> {
         }
 
         if receipt.arp_registered
-            && let Ok(Some(raw)) = self.sys.find_installed_version(&receipt.app_id, receipt.scope)
+            && let Ok(Some(raw)) = self
+                .sys
+                .find_installed_version(&receipt.app_id, receipt.scope)
             && let Some(ver) = parse_loose_semver(&raw)
             && ver > *receipt_version
         {
@@ -2583,7 +2585,6 @@ fn remove_entries_preserving_nested(
     Ok(())
 }
 
-
 /// 从 PE 版本字符串、ARP `DisplayVersion` 或 CLI `--version` 输出中宽松提取首个合法 SemVer 版本号。
 ///
 /// 支持 `0.1.30`、`v0.1.30`、`dunting 0.1.30`、`0.1.30.0`（四段 Windows 版本号）及预发布/构建元数据；
@@ -2595,7 +2596,9 @@ pub fn parse_loose_semver(raw: &str) -> Option<Version> {
         return Some(ver);
     }
     for token in first_line.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'));
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':')
+        });
         if let Some(ver) = parse_semver_token(trimmed) {
             return Some(ver);
         }
@@ -2617,7 +2620,11 @@ fn parse_semver_token(token: &str) -> Option<Version> {
     }
     // 兼容 Windows 四段版本号（如 `0.1.30.0`），过滤未初始化的 `0.0.0.0`
     let parts: Vec<&str> = stripped.split('.').collect();
-    if parts.len() == 4 && parts.iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())) {
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
         let major: u64 = parts[0].parse().ok()?;
         let minor: u64 = parts[1].parse().ok()?;
         let patch: u64 = parts[2].parse().ok()?;

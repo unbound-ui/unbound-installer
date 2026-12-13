@@ -1929,7 +1929,7 @@ mod tests {
                     .then(|| "Apache-2.0 License\nAll rights reserved.".to_owned()),
                 executable: "wizard.exe".to_owned(),
                 icon: None,
-            version_probe_args: Vec::new(),
+                version_probe_args: Vec::new(),
             },
             install: InstallConfig {
                 scope: ScopePolicy::UserChoice,

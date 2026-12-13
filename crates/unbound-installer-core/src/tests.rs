@@ -1984,7 +1984,6 @@ fn install_writes_pure_stub_uninstaller_when_payload_reports_stub_size() {
     assert_eq!(snapshot.publisher, "Unbound Labs");
 }
 
-
 #[test]
 fn parse_loose_semver_handles_pe_cli_and_arp_formats() {
     use crate::engine::parse_loose_semver;

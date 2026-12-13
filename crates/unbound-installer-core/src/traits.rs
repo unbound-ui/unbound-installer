@@ -333,11 +333,7 @@ pub trait SystemAdapter: Send + Sync {
     }
 
     /// 查询操作系统应用注册表（如 Windows ARP）中记录的 `DisplayVersion` 版本字符串。
-    fn find_installed_version(
-        &self,
-        app_id: &str,
-        scope: InstallScope,
-    ) -> Result<Option<String>> {
+    fn find_installed_version(&self, app_id: &str, scope: InstallScope) -> Result<Option<String>> {
         let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
         match self.read_registry(RegistryHive::AutoScope, scope, &subkey, "DisplayVersion")? {
             Some(RegistryValue::String(val) | RegistryValue::ExpandString(val)) => {

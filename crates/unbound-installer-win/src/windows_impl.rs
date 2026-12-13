@@ -1326,7 +1326,7 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
 
         // 读取语言/代码页翻译表；若缺失则回退至常见英文 Unicode（040904B0）
         let mut lang_pairs: Vec<(u16, u16)> = Vec::new();
-        let trans_query: Vec<u16> = "\VarFileInfo\Translation ".encode_utf16().collect();
+        let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
         let mut trans_ptr: *const c_void = core::ptr::null();
         let mut trans_bytes: u32 = 0;
         if VerQueryValueW(
@@ -1350,7 +1350,7 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
 
         for &(lang, cp) in &lang_pairs {
             for field in ["ProductVersion", "FileVersion"] {
-                let sub_block = format!("\StringFileInfo\{lang:04x}{cp:04x}\{field} ");
+                let sub_block = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}\0");
                 let sub_wide: Vec<u16> = sub_block.encode_utf16().collect();
                 let mut val_ptr: *const c_void = core::ptr::null();
                 let mut val_len: u32 = 0;
@@ -1377,7 +1377,7 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
         }
 
         // 回退读取根块 VS_FIXEDFILEINFO
-        let root_query: Vec<u16> = "\ ".encode_utf16().collect();
+        let root_query: Vec<u16> = "\\\0".encode_utf16().collect();
         let mut info_ptr: *const c_void = core::ptr::null();
         let mut info_len: u32 = 0;
         if VerQueryValueW(
