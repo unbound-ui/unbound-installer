@@ -1363,10 +1363,8 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
                     && !val_ptr.is_null()
                     && val_len > 0
                 {
-                    let slice = core::slice::from_raw_parts(
-                        val_ptr.cast::<u16>(),
-                        val_len as usize,
-                    );
+                    let slice =
+                        core::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize);
                     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                     let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
                     if !text.is_empty() {

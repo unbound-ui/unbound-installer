@@ -307,17 +307,13 @@ impl MockSystemAdapter {
     /// 预置指定可执行文件路径的 PE 版本元数据（模拟 Windows `VS_VERSION_INFO` 读取结果）。
     pub fn set_executable_version(&self, path: impl Into<PathBuf>, version: impl Into<String>) {
         let norm = normalize_path(&path.into());
-        self.lock()
-            .executable_versions
-            .insert(norm, version.into());
+        self.lock().executable_versions.insert(norm, version.into());
     }
 
     /// 预置指定可执行文件路径执行 CLI 版本探测时的标准输出（模拟 `exe --version`）。
     pub fn set_cli_version_probe(&self, path: impl Into<PathBuf>, stdout: impl Into<String>) {
         let norm = normalize_path(&path.into());
-        self.lock()
-            .cli_version_probes
-            .insert(norm, stdout.into());
+        self.lock().cli_version_probes.insert(norm, stdout.into());
     }
 
     /// 预置指定外部命令的返回结果。
