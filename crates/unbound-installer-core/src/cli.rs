@@ -112,10 +112,30 @@ impl RuntimeCliArgs {
             match arg.as_ref() {
                 "--silent" | "-S" => parsed.silent = true,
                 "--no-shortcuts" => parsed.no_shortcuts = true,
-                "--desktop-shortcut" => parsed.desktop_shortcut = Some(true),
-                "--no-desktop-shortcut" => parsed.desktop_shortcut = Some(false),
-                "--start-menu-shortcut" => parsed.start_menu_shortcut = Some(true),
-                "--no-start-menu-shortcut" => parsed.start_menu_shortcut = Some(false),
+                "--desktop-shortcut" => set_shortcut_flag(
+                    &mut parsed.desktop_shortcut,
+                    true,
+                    "--desktop-shortcut",
+                    "--no-desktop-shortcut",
+                )?,
+                "--no-desktop-shortcut" => set_shortcut_flag(
+                    &mut parsed.desktop_shortcut,
+                    false,
+                    "--desktop-shortcut",
+                    "--no-desktop-shortcut",
+                )?,
+                "--start-menu-shortcut" => set_shortcut_flag(
+                    &mut parsed.start_menu_shortcut,
+                    true,
+                    "--start-menu-shortcut",
+                    "--no-start-menu-shortcut",
+                )?,
+                "--no-start-menu-shortcut" => set_shortcut_flag(
+                    &mut parsed.start_menu_shortcut,
+                    false,
+                    "--start-menu-shortcut",
+                    "--no-start-menu-shortcut",
+                )?,
                 "--remove-data" => parsed.remove_data = true,
                 "--keep-cache" => parsed.keep_cache = true,
                 "--remove-categories" => {
@@ -258,6 +278,24 @@ fn next_value(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<O
             "option {flag} requires a value"
         ))),
     }
+}
+
+/// 设置互斥的快捷方式布尔开关，同时传入正反两项时返回明确参数错误。
+fn set_shortcut_flag(
+    slot: &mut Option<bool>,
+    value: bool,
+    enable_flag: &str,
+    disable_flag: &str,
+) -> Result<()> {
+    if let Some(existing) = *slot
+        && existing != value
+    {
+        return Err(InstallerError::InvalidArguments(format!(
+            "conflicting shortcut flags: {enable_flag} and {disable_flag}"
+        )));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 /// 设置互斥的生命周期动作选项。

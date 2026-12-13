@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::budget::{OwnershipBucket, PathOwnershipBudget, SizeScanReport};
 use crate::cli::{ExitCode, RuntimeCliArgs};
-use crate::engine::{ExistingInstallState, InstallAction, InstallEngine, InstallRequest};
+use crate::engine::{
+    ExistingInstallState, InstallAction, InstallEngine, InstallRequest, ShortcutResolveMode,
+    resolve_shortcut_defaults,
+};
 use crate::error::{InstallerError, Result};
 use crate::manifest::{
     AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, FileAssociationSpec, HookCommand,
     HooksSpec, InstallConfig, InstallScope, InstallerManifest, PathEntrySpec, RegistryEntrySpec,
-    RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutSpec, ThemePreference,
-    ThemeSpec,
+    RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutRequirement, ShortcutSpec,
+    ThemePreference, ThemeSpec, derive_default_aumid,
 };
 use crate::receipt::InstallReceipt;
 use crate::step::{CustomStep, CustomStepPhase, StepContext};
@@ -46,6 +49,11 @@ struct StubSystemState {
     self_delete_scheduled: Option<(PathBuf, PathBuf)>,
     executed_commands: Vec<(String, Vec<String>)>,
     broadcast_count: usize,
+    shortcut_cache_refreshes: Vec<InstallScope>,
+    custom_start_menu_root: Option<PathBuf>,
+    custom_desktop_root: Option<PathBuf>,
+    extra_shortcut_copy_dir: Option<PathBuf>,
+    cross_account_warning: Option<String>,
     fail_on_registry_value: Option<String>,
     fail_on_hook_program: Option<String>,
 }
@@ -314,18 +322,55 @@ impl SystemAdapter for StubSystem {
     }
 
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf> {
+        let (desktop_root, start_root) = self.with_state(|s| {
+            (
+                s.custom_desktop_root
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/virtual/Desktop")),
+                s.custom_start_menu_root
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/virtual/StartMenu")),
+            )
+        });
         let dir = match req.location {
-            ShortcutLocation::Desktop => PathBuf::from("/virtual/Desktop"),
-            ShortcutLocation::StartMenu => PathBuf::from("/virtual/StartMenu"),
-            ShortcutLocation::StartMenuProgramFolder => PathBuf::from("/virtual/StartMenu")
-                .join(req.program_folder.as_deref().unwrap_or("App")),
+            ShortcutLocation::Desktop => desktop_root,
+            ShortcutLocation::StartMenu => start_root,
+            ShortcutLocation::StartMenuProgramFolder => {
+                start_root.join(req.program_folder.as_deref().unwrap_or("App"))
+            }
         };
         let path = dir.join(format!("{}.lnk", req.name));
-        self.write_file(&path, b"shortcut")?;
+        let payload = format!(
+            "target={};args={};wd={};icon={:?}#{};aumid={}",
+            req.target.display(),
+            req.arguments.as_deref().unwrap_or(""),
+            req.working_dir.display(),
+            req.icon,
+            req.icon_index,
+            req.app_user_model_id.as_deref().unwrap_or(""),
+        );
+        self.write_file(&path, payload.as_bytes())?;
         self.with_state(|s| {
             s.shortcuts.insert(path.clone(), req.clone());
         });
         Ok(path)
+    }
+
+    fn create_shortcuts(&self, req: &ShortcutRequest) -> Result<Vec<PathBuf>> {
+        let primary = self.create_shortcut(req)?;
+        let mut paths = vec![primary];
+        let extra_dir = self.with_state(|s| s.extra_shortcut_copy_dir.clone());
+        if req.location.is_desktop()
+            && let Some(dir) = extra_dir
+        {
+            let extra = dir.join(format!("{}.lnk", req.name));
+            self.write_file(&extra, b"extra-shortcut")?;
+            self.with_state(|s| {
+                s.shortcuts.insert(extra.clone(), req.clone());
+            });
+            paths.push(extra);
+        }
+        Ok(paths)
     }
 
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
@@ -334,6 +379,25 @@ impl SystemAdapter for StubSystem {
             s.shortcuts.remove(path);
         });
         Ok(())
+    }
+
+    fn start_menu_roots(&self, _scope: InstallScope) -> Vec<PathBuf> {
+        let custom = self.with_state(|s| s.custom_start_menu_root.clone());
+        vec![custom.unwrap_or_else(|| PathBuf::from("/virtual/StartMenu"))]
+    }
+
+    fn desktop_roots(&self, _scope: InstallScope) -> Vec<PathBuf> {
+        let custom = self.with_state(|s| s.custom_desktop_root.clone());
+        vec![custom.unwrap_or_else(|| PathBuf::from("/virtual/Desktop"))]
+    }
+
+    fn refresh_shortcut_cache(&self, scope: InstallScope) -> Result<()> {
+        self.with_state(|s| s.shortcut_cache_refreshes.push(scope));
+        Ok(())
+    }
+
+    fn check_cross_account_elevation_warning(&self, _scope: InstallScope) -> Option<String> {
+        self.with_state(|s| s.cross_account_warning.clone())
     }
 
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
@@ -665,6 +729,12 @@ fn sample_manifest(version: &str) -> InstallerManifest {
             arguments: Some("--from {app_id}".to_owned()),
             description: Some("Launch Demo App".to_owned()),
             icon: Some("bin/demo.exe".to_owned()),
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
             location: ShortcutLocation::Desktop,
             component: Some("core".to_owned()),
             default_enabled: true,
@@ -2067,6 +2137,12 @@ fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
             arguments: None,
             description: None,
             icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
             location: ShortcutLocation::StartMenuProgramFolder,
             component: Some("core".to_owned()),
             default_enabled: true,
@@ -2078,6 +2154,12 @@ fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
             arguments: None,
             description: None,
             icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
             location: ShortcutLocation::Desktop,
             component: Some("core".to_owned()),
             default_enabled: true,
@@ -2204,4 +2286,594 @@ fn uninstall_remove_categories_filters_exact_categories() {
     assert!(!sys.path_exists(Path::new("/virtual/logs_dir")));
     assert!(sys.path_exists(Path::new("/virtual/cache_dir/c.bin")));
     assert!(sys.path_exists(Path::new("/virtual/data_dir/db.sqlite")));
+}
+
+#[test]
+fn shortcut_spec_schema_v2_backward_compat_and_validation() {
+    // 1. 不包含任何新增可选字段的旧版 v2 TOML 应完全向后兼容反序列化。
+    let legacy_toml = r#"
+schema_version = 2
+
+[app]
+id = "com.example.legacy"
+name = "Legacy App"
+version = "1.0.0"
+publisher = "Example"
+executable = "bin/app.exe"
+
+[[components]]
+id = "core"
+name = "Core"
+required = true
+
+[[shortcuts]]
+name = "Legacy App"
+target = "bin/app.exe"
+location = "desktop"
+"#;
+    let parsed_legacy =
+        InstallerManifest::from_toml_str(legacy_toml).expect("legacy v2 manifest parses");
+    assert_eq!(parsed_legacy.shortcuts.len(), 1);
+    let s = &parsed_legacy.shortcuts[0];
+    assert_eq!(s.app_user_model_id, None);
+    assert_eq!(s.icon_index, 0);
+    assert_eq!(s.working_dir, None);
+    assert!(s.categories.is_empty());
+    assert_eq!(s.startup_wm_class, None);
+    assert!(!s.terminal);
+
+    // 2. 包含全部新增可选字段的新版 v2 TOML 应准确解析。
+    let full_toml = r#"
+schema_version = 2
+
+[app]
+id = "com.example.full"
+name = "Full App"
+version = "2.0.0"
+publisher = "Example"
+executable = "bin/app.exe"
+icon = "assets/app.ico"
+
+[[components]]
+id = "core"
+name = "Core"
+required = true
+
+[[shortcuts]]
+name = "Full App"
+target = "bin/app.exe"
+location = "desktop"
+app_user_model_id = "Example.FullApp.Desktop"
+icon_index = 2
+working_dir = "{install_dir}/bin"
+categories = ["AudioVideo", "Utility"]
+startup_wm_class = "full-app"
+terminal = true
+"#;
+    let parsed_full = InstallerManifest::from_toml_str(full_toml).expect("full v2 manifest parses");
+    let sf = &parsed_full.shortcuts[0];
+    assert_eq!(
+        sf.app_user_model_id.as_deref(),
+        Some("Example.FullApp.Desktop")
+    );
+    assert_eq!(sf.icon_index, 2);
+    assert_eq!(sf.working_dir.as_deref(), Some("{install_dir}/bin"));
+    assert_eq!(sf.categories, vec!["AudioVideo", "Utility"]);
+    assert_eq!(sf.startup_wm_class.as_deref(), Some("full-app"));
+    assert!(sf.terminal);
+
+    // 3. 非法快捷方式名称、路径穿越、前后空白/尾点与 Windows 保留设备名均应被 validate() 拦截。
+    let bad_names = [
+        "",
+        "   ",
+        " Leading",
+        "Trailing ",
+        "TrailingDot.",
+        "..",
+        "foo/../bar",
+        "bad/slash",
+        r"bad\backslash",
+        "bad:colon",
+        "bad*star",
+        "bad?question",
+        "bad\"quote",
+        "bad<lt",
+        "bad>gt",
+        "bad|pipe",
+        "CON",
+        "nul",
+        "COM1",
+        "Lpt9.extra",
+        "AUX.lnk",
+    ];
+    for bad in bad_names {
+        let mut m = parsed_legacy.clone();
+        m.shortcuts[0].name = bad.to_owned();
+        assert!(
+            m.validate().is_err(),
+            "shortcut name '{bad}' should be rejected by validate()"
+        );
+    }
+
+    // 4. 非法 AUMID 与超长 AUMID 也应被拦截。
+    let mut bad_aumid = parsed_full.clone();
+    bad_aumid.shortcuts[0].app_user_model_id = Some("has space".to_owned());
+    assert!(bad_aumid.validate().is_err());
+
+    let mut long_aumid = parsed_full.clone();
+    long_aumid.shortcuts[0].app_user_model_id = Some("a".repeat(129));
+    assert!(long_aumid.validate().is_err());
+
+    assert_eq!(derive_default_aumid("com.example.demo"), "com.example.demo");
+    assert_eq!(derive_default_aumid(&"x".repeat(150)).len(), 128);
+}
+
+#[test]
+fn cli_rejects_mutually_exclusive_shortcut_flags() {
+    assert!(RuntimeCliArgs::parse_args(["--desktop-shortcut", "--no-desktop-shortcut"]).is_err());
+    assert!(RuntimeCliArgs::parse_args(["--no-desktop-shortcut", "--desktop-shortcut"]).is_err());
+    assert!(
+        RuntimeCliArgs::parse_args(["--start-menu-shortcut", "--no-start-menu-shortcut"]).is_err()
+    );
+    assert!(
+        RuntimeCliArgs::parse_args(["--no-start-menu-shortcut", "--start-menu-shortcut"]).is_err()
+    );
+
+    // 重复相同标志幂等；--no-shortcuts 与单侧显式覆盖组合保持合法。
+    let ok = RuntimeCliArgs::parse_args([
+        "--no-shortcuts",
+        "--start-menu-shortcut",
+        "--start-menu-shortcut",
+    ])
+    .expect("override after --no-shortcuts should remain valid");
+    assert!(ok.no_shortcuts);
+    assert_eq!(ok.start_menu_shortcut, Some(true));
+    assert_eq!(ok.desktop_shortcut, None);
+}
+
+#[test]
+fn resolve_shortcut_defaults_enforces_non_resurrection_and_legacy_transition() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("2.0.0");
+    manifest.shortcuts = vec![
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::StartMenuProgramFolder,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+    ];
+
+    let desktop_lnk = PathBuf::from("/virtual/Desktop/Demo App.lnk");
+    let start_lnk = PathBuf::from("/virtual/StartMenu/Demo App/Demo App.lnk");
+    sys.write_file(&desktop_lnk, b"lnk").unwrap();
+    sys.write_file(&start_lnk, b"lnk").unwrap();
+
+    let mut receipt = InstallReceipt {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        app_id: manifest.app.id.clone(),
+        app_name: manifest.app.name.clone(),
+        version: "1.0.0".to_owned(),
+        scope: InstallScope::PerUser,
+        install_dir: PathBuf::from("/virtual/install"),
+        installed_components: vec!["core".to_owned()],
+        installed_files: Vec::new(),
+        shortcuts: vec![desktop_lnk.clone(), start_lnk.clone()],
+        shortcut_locations_offered: vec![
+            ShortcutLocation::StartMenuProgramFolder,
+            ShortcutLocation::Desktop,
+        ],
+        path_entries: Vec::new(),
+        file_associations: Vec::new(),
+        registry_entries: Vec::new(),
+        created_registry_keys: Vec::new(),
+        arp_registered: true,
+        uninstaller_path: None,
+        owns_install_dir: true,
+        storage_paths: Vec::new(),
+        storage_pointer_file: None,
+        install_dir_cleanup_globs: Vec::new(),
+        manifest_snapshot: None,
+    };
+
+    // 1. 磁盘仍存在 -> 继承 true。
+    let both_present = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Upgrade,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Silent,
+    );
+    assert!(both_present.desktop);
+    assert!(both_present.start_menu);
+
+    // 2. 用户手动从桌面删除图标 -> GUI 与静默模式均不复活（false），开始菜单仍保持 true。
+    sys.remove_file(&desktop_lnk).unwrap();
+    let gui_deleted = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Upgrade,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Interactive,
+    );
+    let silent_deleted = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Repair,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Silent,
+    );
+    assert!(!gui_deleted.desktop);
+    assert!(gui_deleted.start_menu);
+    assert!(!silent_deleted.desktop);
+    assert!(silent_deleted.start_menu);
+
+    // 3. 上次安装已提供 desktop（在 shortcut_locations_offered 中）但用户主动取消（shortcuts 中无桌面路径）-> 继承 false。
+    receipt.shortcuts = vec![start_lnk.clone()];
+    let opt_out = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Modify,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Interactive,
+    );
+    assert!(!opt_out.desktop);
+    assert!(opt_out.start_menu);
+
+    // 4. 历史旧收据缺失 shortcut_locations_offered 且无桌面路径 -> GUI 默认勾选，静默保守 false。
+    receipt.shortcut_locations_offered.clear();
+    let legacy_gui = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Upgrade,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Interactive,
+    );
+    let legacy_silent = resolve_shortcut_defaults(
+        &manifest,
+        InstallAction::Upgrade,
+        Some(&receipt),
+        &sys,
+        ShortcutResolveMode::Silent,
+    );
+    assert!(legacy_gui.desktop);
+    assert!(legacy_gui.start_menu);
+    assert!(!legacy_silent.desktop);
+    assert!(legacy_silent.start_menu);
+}
+
+#[test]
+fn optional_false_shortcuts_are_enforced_including_mixed_location() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.app.icon = Some("assets/fallback.ico".to_owned());
+    manifest.shortcuts = vec![
+        ShortcutSpec {
+            name: "Required Desktop".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 3,
+            working_dir: Some("bin".to_owned()),
+            app_user_model_id: None,
+            categories: vec!["Utility".to_owned()],
+            startup_wm_class: Some("demo-app".to_owned()),
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+            default_enabled: false,
+            optional: false,
+        },
+        ShortcutSpec {
+            name: "Optional Desktop".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+        ShortcutSpec {
+            name: "Required StartMenu".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: Some("Custom.AUMID".to_owned()),
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::StartMenuProgramFolder,
+            component: Some("core".to_owned()),
+            default_enabled: false,
+            optional: false,
+        },
+    ];
+
+    assert_eq!(
+        manifest.desktop_shortcut_requirement(None),
+        ShortcutRequirement::Mixed
+    );
+    assert_eq!(
+        manifest.start_menu_shortcut_requirement(None),
+        ShortcutRequirement::AllRequired
+    );
+
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let sink = NoopProgressSink;
+    let cancel = CancellationToken::new();
+
+    // 即使显式关闭桌面与开始菜单开关，optional = false 条目仍强制创建，optional = true 条目被跳过。
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.create_desktop_shortcuts = false;
+    req.create_start_menu_shortcuts = false;
+    let outcome = engine
+        .execute(req, Some(&payload), &sink, &cancel)
+        .expect("install with required shortcuts");
+    let receipt = outcome.receipt.expect("receipt");
+
+    assert_eq!(receipt.shortcuts.len(), 2);
+    assert!(
+        receipt
+            .shortcuts
+            .iter()
+            .any(|p| p.ends_with("Required Desktop.lnk"))
+    );
+    assert!(
+        !receipt
+            .shortcuts
+            .iter()
+            .any(|p| p.ends_with("Optional Desktop.lnk"))
+    );
+    assert!(
+        receipt
+            .shortcuts
+            .iter()
+            .any(|p| p.ends_with("Required StartMenu.lnk"))
+    );
+    assert!(
+        receipt
+            .shortcut_locations_offered
+            .contains(&ShortcutLocation::Desktop)
+    );
+    assert!(
+        receipt
+            .shortcut_locations_offered
+            .contains(&ShortcutLocation::StartMenuProgramFolder)
+    );
+
+    // 验证图标回退 app.icon、icon_index、working_dir、默认派生 AUMID 与显式 AUMID。
+    let req_desktop = sys.with_state(|s| {
+        s.shortcuts
+            .get(&PathBuf::from("/virtual/Desktop/Required Desktop.lnk"))
+            .cloned()
+            .expect("required desktop request recorded")
+    });
+    assert!(
+        req_desktop
+            .icon
+            .as_ref()
+            .is_some_and(|p| p.ends_with("assets/fallback.ico"))
+    );
+    assert_eq!(req_desktop.icon_index, 3);
+    assert!(req_desktop.working_dir.ends_with("bin"));
+    assert_eq!(
+        req_desktop.app_user_model_id.as_deref(),
+        Some("io.unbound.demo")
+    );
+    assert_eq!(req_desktop.categories, vec!["Utility"]);
+    assert_eq!(req_desktop.startup_wm_class.as_deref(), Some("demo-app"));
+
+    let req_start = sys.with_state(|s| {
+        s.shortcuts
+            .values()
+            .find(|r| r.name == "Required StartMenu")
+            .cloned()
+            .expect("required start menu request recorded")
+    });
+    assert_eq!(req_start.app_user_model_id.as_deref(), Some("Custom.AUMID"));
+    assert_eq!(
+        sys.with_state(|s| s.shortcut_cache_refreshes.clone()),
+        vec![InstallScope::PerUser]
+    );
+}
+
+#[test]
+fn upgrade_overwrite_backs_up_existing_shortcut_and_restores_original_bytes_on_rollback() {
+    let sys = StubSystem::new();
+    let mut manifest_v1 = sample_manifest("1.0.0");
+    manifest_v1.shortcuts[0].arguments = Some("--v1-flag".to_owned());
+
+    let payload_v1 = StubPayload::new(&sys, manifest_v1.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let sink = NoopProgressSink;
+    let cancel = CancellationToken::new();
+
+    let v1_out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest_v1, InstallAction::Install),
+            Some(&payload_v1),
+            &sink,
+            &cancel,
+        )
+        .expect("v1 install");
+    let lnk_path = v1_out.receipt.expect("v1 receipt").shortcuts[0].clone();
+    let original_bytes = sys.read_file(&lnk_path).expect("read v1 shortcut");
+    assert!(String::from_utf8_lossy(&original_bytes).contains("--v1-flag"));
+
+    // v2 修改快捷方式参数并在后续注册表阶段注入故障，验证被覆写的快捷方式通过 BackedUpFile 精确复原为 v1 内容。
+    let mut manifest_v2 = sample_manifest("2.0.0");
+    manifest_v2.shortcuts[0].arguments = Some("--v2-flag".to_owned());
+    let payload_v2 = StubPayload::new(&sys, manifest_v2.clone(), "v2");
+    sys.with_state(|s| {
+        s.fail_on_registry_value = Some("InstallDir".to_owned());
+    });
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(manifest_v2, InstallAction::Upgrade),
+            Some(&payload_v2),
+            &sink,
+            &cancel,
+        )
+        .expect_err("upgrade must fail on injected registry error");
+    assert!(matches!(err, InstallerError::System { .. }));
+
+    let restored_bytes = sys.read_file(&lnk_path).expect("shortcut must remain");
+    assert_eq!(
+        restored_bytes, original_bytes,
+        "overwritten shortcut must be restored to exact v1 bytes on LIFO rollback"
+    );
+}
+
+#[test]
+fn platform_start_menu_root_prunes_custom_redirected_subfolder_and_refreshes_cache() {
+    let sys = StubSystem::new();
+    // 配置完全非英文、非标准重定向路径作为开始菜单根目录，验证零英文路径硬编码。
+    let custom_menu_root = PathBuf::from("/enterprise/profiles/alice/redirected_menu");
+    sys.with_state(|s| {
+        s.custom_start_menu_root = Some(custom_menu_root.clone());
+        s.extra_shortcut_copy_dir = Some(PathBuf::from("/virtual/extra-desktop"));
+        s.cross_account_warning = Some("cross-account per-user elevation detected".to_owned());
+    });
+
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.shortcuts = vec![
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::StartMenuProgramFolder,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+    ];
+
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let sink = NoopProgressSink;
+    let cancel = CancellationToken::new();
+
+    let installed = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &sink,
+            &cancel,
+        )
+        .expect("install");
+    assert!(
+        installed
+            .warnings
+            .iter()
+            .any(|w| w.contains("cross-account"))
+    );
+    let receipt = installed.receipt.expect("receipt");
+    // 验证多落盘快捷方式全部写入收据（1 开始菜单 + 2 桌面副本）。
+    assert_eq!(receipt.shortcuts.len(), 3);
+    let app_subfolder = custom_menu_root.join(&manifest.app.name);
+    assert!(sys.is_dir(&app_subfolder));
+
+    // 卸载后应清理所有快捷方式、回收自定义重定向开始菜单空子目录（但保留根本身）并刷新快捷方式缓存。
+    engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
+            None,
+            &sink,
+            &cancel,
+        )
+        .expect("uninstall");
+    assert!(!sys.is_dir(&app_subfolder));
+    assert!(sys.is_dir(&custom_menu_root));
+    assert_eq!(sys.with_state(|s| s.shortcut_cache_refreshes.len()), 2);
+}
+
+#[test]
+fn legacy_receipt_without_shortcut_locations_offered_deserializes_cleanly() {
+    let raw = r#"{
+        "schema_version": 2,
+        "app_id": "com.example.demo",
+        "app_name": "Demo",
+        "version": "1.0.0",
+        "scope": "per_user",
+        "install_dir": "/opt/demo",
+        "installed_components": ["core"],
+        "installed_files": [],
+        "shortcuts": ["/virtual/StartMenu/Demo/Demo.lnk"],
+        "path_entries": [],
+        "file_associations": [],
+        "registry_entries": [],
+        "arp_registered": true,
+        "uninstaller_path": null,
+        "owns_install_dir": true
+    }"#;
+    let receipt: InstallReceipt = serde_json::from_str(raw).expect("legacy v2 receipt parses");
+    assert!(receipt.shortcut_locations_offered.is_empty());
+    assert_eq!(receipt.shortcuts.len(), 1);
 }

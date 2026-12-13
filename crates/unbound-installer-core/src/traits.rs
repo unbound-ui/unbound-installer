@@ -42,6 +42,8 @@ pub struct ArpEntry {
 /// 创建快捷方式的请求参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutRequest {
+    /// 所属应用唯一标识符（用于 Linux `.desktop` 确定性命名与 AUMID 派生）。
+    pub app_id: String,
     /// 快捷方式名称。
     pub name: String,
     /// 目标可执行文件或文件路径。
@@ -54,6 +56,16 @@ pub struct ShortcutRequest {
     pub description: Option<String>,
     /// 可选图标路径。
     pub icon: Option<PathBuf>,
+    /// 图标资源索引（Windows `.lnk` 的 `SetIconLocation` 索引，默认 `0`）。
+    pub icon_index: i32,
+    /// 可选 Windows `System.AppUserModel.ID`（AUMID）。
+    pub app_user_model_id: Option<String>,
+    /// Linux `.desktop` 菜单分类列表（`Categories=`）。
+    pub categories: Vec<String>,
+    /// Linux `.desktop` 窗口类匹配名（`StartupWMClass=`）。
+    pub startup_wm_class: Option<String>,
+    /// Linux `.desktop` 是否在终端中运行（`Terminal=`）。
+    pub terminal: bool,
     /// 投放位置。
     pub location: ShortcutLocation,
     /// 安装作用域（决定用户桌面/开始菜单还是公用位置）。
@@ -223,8 +235,100 @@ pub trait SystemAdapter: Send + Sync {
     /// 创建快捷方式并返回实际生成的快捷方式文件路径。
     fn create_shortcut(&self, req: &ShortcutRequest) -> Result<PathBuf>;
 
+    /// 创建快捷方式并返回全部实际落盘路径（支持 Linux `PerMachine` 模板目录 + 发起用户桌面双落盘）。
+    fn create_shortcuts(&self, req: &ShortcutRequest) -> Result<Vec<PathBuf>> {
+        Ok(vec![self.create_shortcut(req)?])
+    }
+
     /// 删除快捷方式文件。
     fn remove_shortcut(&self, path: &Path) -> Result<()>;
+
+    /// 返回指定安装作用域下的平台开始菜单程序根目录列表（用于替代英文路径硬编码的空子目录回收与位置识别）。
+    fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        match scope {
+            InstallScope::PerUser => {
+                if let Some(appdata) = self.env_var("APPDATA")
+                    && !appdata.trim().is_empty()
+                {
+                    roots.push(
+                        PathBuf::from(appdata)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Start Menu")
+                            .join("Programs"),
+                    );
+                }
+                if let Some(xdg_data) = self.env_var("XDG_DATA_HOME")
+                    && !xdg_data.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(xdg_data).join("applications"));
+                } else if let Some(home) = self.env_var("HOME")
+                    && !home.trim().is_empty()
+                {
+                    roots.push(
+                        PathBuf::from(home)
+                            .join(".local")
+                            .join("share")
+                            .join("applications"),
+                    );
+                }
+            }
+            InstallScope::PerMachine => {
+                if let Some(program_data) = self.env_var("PROGRAMDATA")
+                    && !program_data.trim().is_empty()
+                {
+                    roots.push(
+                        PathBuf::from(program_data)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Start Menu")
+                            .join("Programs"),
+                    );
+                }
+                roots.push(PathBuf::from("/usr/share/applications"));
+            }
+        }
+        roots
+    }
+
+    /// 返回指定安装作用域下的平台桌面根目录列表（用于从旧收据路径识别桌面快捷方式）。
+    fn desktop_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        match scope {
+            InstallScope::PerUser => {
+                if let Some(profile) = self.env_var("USERPROFILE")
+                    && !profile.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(profile).join("Desktop"));
+                }
+                if let Some(home) = self.env_var("HOME")
+                    && !home.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(home).join("Desktop"));
+                }
+            }
+            InstallScope::PerMachine => {
+                if let Some(public_dir) = self.env_var("PUBLIC")
+                    && !public_dir.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(public_dir).join("Desktop"));
+                }
+                roots.push(PathBuf::from("/etc/skel/Desktop"));
+            }
+        }
+        roots
+    }
+
+    /// 在快捷方式发生创建、更新或删除后刷新平台快捷方式与菜单数据库缓存（如 Linux `update-desktop-database`）。
+    fn refresh_shortcut_cache(&self, _scope: InstallScope) -> Result<()> {
+        Ok(())
+    }
+
+    /// 检测是否处于异账号 UAC 提权状态下的 `PerUser` 安装，若是则返回英文诊断告警（不伪造跨会话令牌）。
+    fn check_cross_account_elevation_warning(&self, _scope: InstallScope) -> Option<String> {
+        None
+    }
 
     /// 将目录加入用户或系统 PATH，返回是否实际新增了该条目。
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool>;

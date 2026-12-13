@@ -1082,6 +1082,29 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(shortcut_path)
     }
 
+    fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        let state = self.lock();
+        let root = match scope {
+            InstallScope::PerUser => {
+                let appdata = state
+                    .env_vars
+                    .get("APPDATA")
+                    .map_or("C:/Users/TestUser/AppData/Roaming", String::as_str);
+                PathBuf::from(format!("{appdata}/Microsoft/Windows/Start Menu/Programs"))
+            }
+            InstallScope::PerMachine => {
+                let program_data = state
+                    .env_vars
+                    .get("PROGRAMDATA")
+                    .map_or("C:/ProgramData", String::as_str);
+                PathBuf::from(format!(
+                    "{program_data}/Microsoft/Windows/Start Menu/Programs"
+                ))
+            }
+        };
+        vec![normalize_path(&root)]
+    }
+
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
         let mut state = self.lock();
         state.check_operation_fault("remove_shortcut")?;

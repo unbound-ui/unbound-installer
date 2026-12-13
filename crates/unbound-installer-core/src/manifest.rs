@@ -221,10 +221,37 @@ impl ShortcutLocation {
     }
 }
 
+/// 快捷方式必选与可选组合状态（供向导与引擎判定复选框锁定与强制创建）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutRequirement {
+    /// 清单在当前位置未声明任何激活的快捷方式。
+    None,
+    /// 当前位置所有激活快捷方式均为可选（`optional = true`）。
+    OptionalOnly,
+    /// 当前位置同时包含必选与可选快捷方式（复选框仅控制可选条目）。
+    Mixed,
+    /// 当前位置所有激活快捷方式均为必选（`optional = false`，复选框强制勾选且禁用）。
+    AllRequired,
+}
+
+impl ShortcutRequirement {
+    /// 判断当前位置是否存在至少一个快捷方式。
+    #[must_use]
+    pub const fn has_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// 判断当前位置是否应锁定复选框为强制勾选且不可取消。
+    #[must_use]
+    pub const fn is_locked_required(self) -> bool {
+        matches!(self, Self::AllRequired)
+    }
+}
+
 /// 快捷方式声明。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutSpec {
-    /// 快捷方式名称（不含 .lnk 扩展名）。
+    /// 快捷方式名称（不含 .lnk / .desktop 扩展名）。
     pub name: String,
     /// 目标文件相对于安装目录的路径。
     pub target: String,
@@ -234,9 +261,27 @@ pub struct ShortcutSpec {
     /// 快捷方式描述文本。
     #[serde(default)]
     pub description: Option<String>,
-    /// 图标相对于安装目录的路径。
+    /// 图标相对于安装目录的路径；为空时自动回退至 `app.icon`。
     #[serde(default)]
     pub icon: Option<String>,
+    /// 图标资源索引（Windows `.lnk` 的 `SetIconLocation` 索引，默认 `0`）。
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub icon_index: i32,
+    /// 可选工作目录覆盖（支持模板变量展开；未指定时回退安装根目录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// 可选 Windows `System.AppUserModel.ID`（AUMID）；缺省时由 `app.id` 合规派生。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_user_model_id: Option<String>,
+    /// Linux `.desktop` 菜单分类列表（`Categories=`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Linux `.desktop` 窗口类匹配名（`StartupWMClass=`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_wm_class: Option<String>,
+    /// Linux `.desktop` 是否在终端中运行（`Terminal=`，默认 `false`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal: bool,
     /// 投放位置。
     pub location: ShortcutLocation,
     /// 关联的组件 ID；为空时表示始终生效。
@@ -484,6 +529,56 @@ impl InstallerManifest {
             .any(|s| s.location.is_desktop() && (s.default_enabled || !s.optional))
     }
 
+    /// 评估开始菜单快捷方式在指定选中组件下的必选/可选状态；`selected_components` 为 `None` 时不过滤组件。
+    #[must_use]
+    pub fn start_menu_shortcut_requirement(
+        &self,
+        selected_components: Option<&[String]>,
+    ) -> ShortcutRequirement {
+        self.shortcut_requirement_for(|loc| loc.is_start_menu(), selected_components)
+    }
+
+    /// 评估桌面快捷方式在指定选中组件下的必选/可选状态；`selected_components` 为 `None` 时不过滤组件。
+    #[must_use]
+    pub fn desktop_shortcut_requirement(
+        &self,
+        selected_components: Option<&[String]>,
+    ) -> ShortcutRequirement {
+        self.shortcut_requirement_for(|loc| loc.is_desktop(), selected_components)
+    }
+
+    /// 按位置谓词与可选组件集合计算快捷方式的必选/可选组合状态。
+    fn shortcut_requirement_for(
+        &self,
+        location_match: impl Fn(ShortcutLocation) -> bool,
+        selected_components: Option<&[String]>,
+    ) -> ShortcutRequirement {
+        let mut has_required = false;
+        let mut has_optional = false;
+        for spec in &self.shortcuts {
+            if !location_match(spec.location) {
+                continue;
+            }
+            if let (Some(selected), Some(comp_id)) =
+                (selected_components, spec.component.as_deref())
+                && !selected.iter().any(|id| id == comp_id)
+            {
+                continue;
+            }
+            if spec.optional {
+                has_optional = true;
+            } else {
+                has_required = true;
+            }
+        }
+        match (has_required, has_optional) {
+            (false, false) => ShortcutRequirement::None,
+            (false, true) => ShortcutRequirement::OptionalOnly,
+            (true, true) => ShortcutRequirement::Mixed,
+            (true, false) => ShortcutRequirement::AllRequired,
+        }
+    }
+
     /// 根据安装作用域返回对应的默认目录模板。
     #[must_use]
     pub fn default_dir_for_scope(&self, scope: InstallScope) -> &str {
@@ -614,10 +709,22 @@ impl InstallerManifest {
 
         // 校验各扩展条目引用的组件 ID 与字段格式。
         for shortcut in &self.shortcuts {
-            if shortcut.name.trim().is_empty() || shortcut.target.trim().is_empty() {
+            validate_shortcut_name(&shortcut.name)?;
+            if shortcut.target.trim().is_empty() {
                 return Err(InstallerError::ManifestValidation(
-                    "shortcut name and target must not be empty".to_owned(),
+                    "shortcut target must not be empty".to_owned(),
                 ));
+            }
+            if let Some(working_dir) = &shortcut.working_dir {
+                if working_dir.trim().is_empty() {
+                    return Err(InstallerError::ManifestValidation(
+                        "shortcut working_dir must not be empty when specified".to_owned(),
+                    ));
+                }
+                validate_template_env_vars(working_dir, "shortcuts.working_dir")?;
+            }
+            if let Some(aumid) = &shortcut.app_user_model_id {
+                validate_aumid(aumid)?;
             }
             validate_optional_component(&shortcut.component, &component_map, "shortcut")?;
         }
@@ -774,6 +881,121 @@ fn validate_hex_color(color: &str) -> Result<()> {
 /// 提供默认模式版本号 2。
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
+}
+
+/// Windows 保留设备名列表（不区分大小写，禁止作为快捷方式名称或主干名）。
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Win32 `System.AppUserModel.ID` 允许的最大字符长度。
+const MAX_AUMID_LEN: usize = 128;
+
+/// 校验快捷方式名称安全性：拦截空串、前后空白/尾点、路径穿越、非法文件名字符与 Windows 保留设备名。
+pub fn validate_shortcut_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(InstallerError::ManifestValidation(
+            "shortcut name must not be empty".to_owned(),
+        ));
+    }
+    if name != name.trim() {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut name '{name}' must not have leading or trailing whitespace"
+        )));
+    }
+    if name.ends_with('.') {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut name '{name}' must not end with a trailing dot"
+        )));
+    }
+    if name == "." || name.contains("..") {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut name '{name}' must not contain path traversal segments"
+        )));
+    }
+    if name.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut name '{name}' contains invalid path or filename characters"
+        )));
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut name '{name}' uses a reserved Windows device name"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验显式配置的 Windows `System.AppUserModel.ID`（无空白/控制字符且不超过 128 字符）。
+pub fn validate_aumid(aumid: &str) -> Result<()> {
+    if aumid.trim().is_empty() {
+        return Err(InstallerError::ManifestValidation(
+            "shortcut app_user_model_id must not be empty when specified".to_owned(),
+        ));
+    }
+    if aumid.chars().count() > MAX_AUMID_LEN {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut app_user_model_id '{aumid}' exceeds {MAX_AUMID_LEN} characters"
+        )));
+    }
+    if aumid
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(InstallerError::ManifestValidation(format!(
+            "shortcut app_user_model_id '{aumid}' must not contain whitespace, control characters, or path separators"
+        )));
+    }
+    Ok(())
+}
+
+/// 由 `manifest.app.id` 合规派生默认 Windows `System.AppUserModel.ID`（满足 <=128 字符、无空白与非法字符规范）。
+#[must_use]
+pub fn derive_default_aumid(app_id: &str) -> String {
+    let mut out = String::with_capacity(app_id.len().min(MAX_AUMID_LEN));
+    for ch in app_id.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            ch
+        } else {
+            '_'
+        };
+        if out.len() < MAX_AUMID_LEN {
+            out.push(mapped);
+        } else {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "UnboundInstaller.App".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 判断 `i32` 是否为零（用于 `serde(skip_serializing_if)`）。
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+/// 判断 `bool` 是否为 `false`（用于 `serde(skip_serializing_if)`）。
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// 提供默认布尔值 true。

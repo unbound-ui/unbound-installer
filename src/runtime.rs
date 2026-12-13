@@ -13,8 +13,8 @@ use unbound_installer_core::{
     AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, CustomStep,
     ExistingInstallState, ExitCode, InstallAction, InstallConfig, InstallEngine, InstallProgress,
     InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest, PayloadSource,
-    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, SystemAdapter, ThemeSpec,
-    UninstallSizeBreakdown,
+    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, ShortcutResolveMode, SystemAdapter,
+    ThemeSpec, UninstallSizeBreakdown, resolve_shortcut_defaults,
 };
 #[cfg(feature = "gui")]
 use unbound_installer_core::{FnProgressSink, InstallStage};
@@ -646,15 +646,13 @@ fn run_cleanup_orphan(
     Ok(ExitCode::Success)
 }
 
-/// 静默无头模式执行：构造请求、挂载日志进度接收器并驱动 `InstallEngine`。
-fn run_silent(
+/// 构造静默模式执行请求，并在 Upgrade/Repair/Modify 未显式传开关时复用核心不复活推导逻辑。
+fn build_silent_install_request(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
     manifest: InstallerManifest,
-    payload: Option<&UpkgPayloadSource>,
     fallback_dir: Option<PathBuf>,
-    custom_steps: &[Arc<dyn CustomStep>],
-) -> Result<ExitCode> {
+) -> Result<InstallRequest> {
     let uninstall_receipt_dir = detect_uninstall_launch(args, sys);
     let action = args.action.unwrap_or_else(|| {
         if uninstall_receipt_dir.is_some() {
@@ -664,20 +662,49 @@ fn run_silent(
         }
     });
     let scope = args.scope.unwrap_or(manifest.install.default_scope);
+    let dir_override = args.dir.clone().or(fallback_dir).or(uninstall_receipt_dir);
+
+    let engine = InstallEngine::new(sys);
+    let existing_state = if matches!(
+        action,
+        InstallAction::Upgrade | InstallAction::Repair | InstallAction::Modify
+    ) {
+        Some(engine.detect_existing_install(&manifest, scope, dir_override.as_deref())?)
+    } else {
+        None
+    };
+    let existing_receipt = existing_state
+        .as_ref()
+        .and_then(ExistingInstallState::receipt);
+    let resolved_shortcuts = resolve_shortcut_defaults(
+        &manifest,
+        action,
+        existing_receipt,
+        sys,
+        ShortcutResolveMode::Silent,
+    );
+
+    let resolved_install_dir = if let Some(dir) = dir_override {
+        Some(dir)
+    } else {
+        existing_receipt
+            .filter(|r| !r.install_dir.as_os_str().is_empty())
+            .map(|r| r.install_dir.clone())
+    };
 
     let mut request = InstallRequest::for_manifest(manifest, action);
     request.scope = scope;
-    request.install_dir = args.dir.clone().or(fallback_dir).or(uninstall_receipt_dir);
+    request.install_dir = resolved_install_dir;
     request.selected_components = args.components.clone().unwrap_or_default();
     let default_start_menu = if args.no_shortcuts {
         false
     } else {
-        request.create_start_menu_shortcuts
+        resolved_shortcuts.start_menu
     };
     let default_desktop = if args.no_shortcuts {
         false
     } else {
-        request.create_desktop_shortcuts
+        resolved_shortcuts.desktop
     };
     request.create_start_menu_shortcuts = args.start_menu_shortcut.unwrap_or(default_start_menu);
     request.create_desktop_shortcuts = args.desktop_shortcut.unwrap_or(default_desktop);
@@ -688,6 +715,19 @@ fn run_silent(
     request.remove_cache = !args.keep_cache;
     request.remove_data = args.remove_data;
     request.remove_categories = args.remove_categories.clone();
+    Ok(request)
+}
+
+/// 静默无头模式执行：构造请求、挂载日志进度接收器并驱动 `InstallEngine`。
+fn run_silent(
+    args: &RuntimeCliArgs,
+    sys: &dyn SystemAdapter,
+    manifest: InstallerManifest,
+    payload: Option<&UpkgPayloadSource>,
+    fallback_dir: Option<PathBuf>,
+    custom_steps: &[Arc<dyn CustomStep>],
+) -> Result<ExitCode> {
+    let request = build_silent_install_request(args, sys, manifest, fallback_dir)?;
 
     let logger = LogSink::new(args.log.as_deref())?;
     let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
@@ -1118,6 +1158,7 @@ mod tests {
             installed_components: vec!["core".to_owned()],
             installed_files: vec![install_dir.join("demo.exe")],
             shortcuts: Vec::new(),
+            shortcut_locations_offered: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
@@ -1277,6 +1318,7 @@ mod tests {
             installed_components: vec!["core".to_owned()],
             installed_files: vec![custom_dir.join("demo.exe")],
             shortcuts: Vec::new(),
+            shortcut_locations_offered: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
@@ -1361,6 +1403,7 @@ mod tests {
             installed_components: vec!["core".to_owned()],
             installed_files: vec![install_dir.join("app-real.exe")],
             shortcuts: Vec::new(),
+            shortcut_locations_offered: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
@@ -1446,6 +1489,7 @@ mod tests {
             installed_components: vec!["core".to_owned()],
             installed_files: vec![install_dir.join("bin/demo.exe")],
             shortcuts: Vec::new(),
+            shortcut_locations_offered: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
@@ -1542,6 +1586,7 @@ mod tests {
             installed_components: vec!["core".to_owned()],
             installed_files: vec![install_dir.join("bin/myproduct.exe")],
             shortcuts: Vec::new(),
+            shortcut_locations_offered: Vec::new(),
             path_entries: Vec::new(),
             file_associations: Vec::new(),
             registry_entries: Vec::new(),
@@ -1583,5 +1628,160 @@ mod tests {
         legacy.manifest_snapshot = None;
         let inferred = manifest_from_receipt(&legacy);
         assert_eq!(inferred.app.executable, "bin/myproduct.exe");
+    }
+
+    #[test]
+    fn silent_upgrade_reuses_non_resurrection_and_respects_explicit_cli_override() {
+        use super::build_silent_install_request;
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, InstallConfig, InstallReceipt,
+            InstallScope, InstallerManifest, ShortcutLocation, ShortcutSpec, SystemAdapter,
+            ThemeSpec,
+        };
+
+        let mock = MockSystemAdapter::new();
+        let install_dir =
+            PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/com.example.silent");
+        let desktop_lnk = PathBuf::from("C:/Users/TestUser/Desktop/SilentApp.lnk");
+        let start_lnk = PathBuf::from(
+            "C:/Users/TestUser/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/SilentApp/SilentApp.lnk",
+        );
+        mock.seed_file(&desktop_lnk, b"lnk".to_vec());
+        mock.seed_file(&start_lnk, b"lnk".to_vec());
+
+        let manifest = InstallerManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app: AppMetadata {
+                id: "com.example.silent".to_owned(),
+                name: "SilentApp".to_owned(),
+                version: "2.0.0".to_owned(),
+                publisher: "Example".to_owned(),
+                description: None,
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: None,
+                executable: "silent.exe".to_owned(),
+                icon: None,
+                version_probe_args: Vec::new(),
+            },
+            install: InstallConfig::default(),
+            components: vec![ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 1024,
+                depends_on: Vec::new(),
+                payload_prefix: String::new(),
+                parent: None,
+            }],
+            storage_paths: Vec::new(),
+            shortcuts: vec![
+                ShortcutSpec {
+                    name: "SilentApp".to_owned(),
+                    target: "silent.exe".to_owned(),
+                    arguments: None,
+                    description: None,
+                    icon: None,
+                    icon_index: 0,
+                    working_dir: None,
+                    app_user_model_id: None,
+                    categories: Vec::new(),
+                    startup_wm_class: None,
+                    terminal: false,
+                    location: ShortcutLocation::StartMenuProgramFolder,
+                    component: Some("core".to_owned()),
+                    default_enabled: true,
+                    optional: true,
+                },
+                ShortcutSpec {
+                    name: "SilentApp".to_owned(),
+                    target: "silent.exe".to_owned(),
+                    arguments: None,
+                    description: None,
+                    icon: None,
+                    icon_index: 0,
+                    working_dir: None,
+                    app_user_model_id: None,
+                    categories: Vec::new(),
+                    startup_wm_class: None,
+                    terminal: false,
+                    location: ShortcutLocation::Desktop,
+                    component: Some("core".to_owned()),
+                    default_enabled: true,
+                    optional: true,
+                },
+            ],
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        };
+
+        let mut receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: manifest.app.id.clone(),
+            app_name: manifest.app.name.clone(),
+            version: "1.0.0".to_owned(),
+            scope: InstallScope::PerUser,
+            install_dir: install_dir.clone(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("silent.exe")],
+            shortcuts: vec![desktop_lnk.clone(), start_lnk.clone()],
+            shortcut_locations_offered: vec![
+                ShortcutLocation::StartMenuProgramFolder,
+                ShortcutLocation::Desktop,
+            ],
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: None,
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: None,
+        };
+        receipt.save_to_adapter(&mock).expect("save receipt");
+
+        // 1. 磁盘仍有桌面快捷方式：静默升级未传开关应继承 true。
+        let args = RuntimeCliArgs::parse_args(["--silent", "--upgrade"]).expect("parse");
+        let req_present = build_silent_install_request(&args, &mock, manifest.clone(), None)
+            .expect("build silent upgrade request");
+        assert!(req_present.create_desktop_shortcuts);
+        assert!(req_present.create_start_menu_shortcuts);
+
+        // 2. 用户手动删除桌面快捷方式：静默升级未传开关应不复活（false）。
+        mock.remove_file(&desktop_lnk)
+            .expect("delete desktop shortcut");
+        let req_deleted = build_silent_install_request(&args, &mock, manifest.clone(), None)
+            .expect("build silent upgrade request after delete");
+        assert!(!req_deleted.create_desktop_shortcuts);
+        assert!(req_deleted.create_start_menu_shortcuts);
+
+        // 3. 显式传入 --desktop-shortcut 覆盖不复活默认，强制重建桌面快捷方式。
+        let override_args =
+            RuntimeCliArgs::parse_args(["--silent", "--upgrade", "--desktop-shortcut"])
+                .expect("parse");
+        let req_override =
+            build_silent_install_request(&override_args, &mock, manifest.clone(), None)
+                .expect("build silent upgrade with explicit override");
+        assert!(req_override.create_desktop_shortcuts);
+        assert!(req_override.create_start_menu_shortcuts);
+
+        // 4. 历史旧收据缺失 shortcut_locations_offered 且无桌面快捷方式：静默升级保守不突袭新增桌面图标。
+        receipt.shortcuts = vec![start_lnk];
+        receipt.shortcut_locations_offered.clear();
+        receipt.save_to_adapter(&mock).expect("save legacy receipt");
+        let req_legacy = build_silent_install_request(&args, &mock, manifest, None)
+            .expect("build silent upgrade for legacy receipt");
+        assert!(!req_legacy.create_desktop_shortcuts);
+        assert!(req_legacy.create_start_menu_shortcuts);
     }
 }
