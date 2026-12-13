@@ -16,7 +16,7 @@ use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
 use unbound_app::{
     AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, MultiWindowConfig,
-    TitleBarSlots, ViewBuilder, WidgetSpec, WindowCommand, run_multi_window_with_config,
+    TitleBarSlots, ViewBuilder, WindowCommand, run_multi_window_with_config,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -29,8 +29,9 @@ use unbound_platform::{
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
-    ContextClose, ContextMenuState, ImageDesc, MenuDesc, MenuItem, ObjectFit, PathPickerDesc,
-    ProgressDesc, Severity, TerminalViewDesc, TitleBarDesc, WindowCaptionLabels,
+    ContextClose, ContextMenuState, ControlState, ImageDesc, MenuDesc, MenuItem, ObjectFit,
+    PathPickerDesc, ProgressDesc, Severity, TerminalViewDesc, TextCtx, TitleBarDesc, UiWidget,
+    WidgetInputEvent, WidgetOutput, WidgetReduceCtx, WidgetReduceOutcome, WindowCaptionLabels,
     append_subdir_if_missing,
 };
 
@@ -1803,11 +1804,52 @@ impl InstallerApp {
     }
 }
 
+/// 受控复选框包装器：每帧以外部 [`CheckboxDesc::state`] 同步内部状态，避免与视图模型不同步。
+#[derive(Clone, Debug)]
+struct ControlledCheckboxWidget(CheckboxDesc);
+
+impl UiWidget for ControlledCheckboxWidget {
+    type State = CheckState;
+
+    fn initial_state(&self) -> Self::State {
+        self.0.state
+    }
+
+    fn sync_state(&self, state: &mut Self::State) {
+        *state = self.0.state;
+    }
+
+    fn intrinsic_size(&self, text_ctx: &mut TextCtx<'_>) -> Vec2 {
+        self.0.intrinsic_size(text_ctx)
+    }
+
+    fn reduce(
+        &self,
+        state: &mut Self::State,
+        rect: Rect,
+        event: &WidgetInputEvent,
+        ctx: &WidgetReduceCtx,
+    ) -> WidgetReduceOutcome {
+        self.0.reduce(state, rect, event, ctx)
+    }
+
+    fn emit_laid_out(
+        &self,
+        node: u64,
+        rect: Rect,
+        control: ControlState,
+        state: &Self::State,
+        text_ctx: &mut TextCtx<'_>,
+    ) -> WidgetOutput {
+        self.0.emit_laid_out(node, rect, control, state, text_ctx)
+    }
+}
+
 /// 发射完全受控的复选框（直接按每帧 `CheckboxDesc::state` 渲染，避免内部缓存状态与视图模型不同步）。
 fn controlled_checkbox(ui: &mut ViewBuilder<'_>, key: u64, desc: CheckboxDesc) {
     let mut layout = RawNodeDesc::container();
     layout.flex_shrink = 0.0;
-    ui.widget(key, layout, WidgetSpec::Checkbox(desc));
+    ui.add_with_layout(key, layout, ControlledCheckboxWidget(desc));
 }
 
 /// 将应用展示名清洗为安全的单级目录名片段（用于自动补全安装路径）。
