@@ -24,3 +24,8 @@ Issue 存放在本仓库的 GitHub Issues（`unbound-ui/unbound-installer`），
 ### Domain docs
 
 single-context 布局：仓库根目录 `GLOSSARY.md` + `docs/adr/`。详见 `docs/agents/domain.md`。
+
+### 界面密度档位与设计决策指针（Spacious 安装向导）
+
+- **默认密度档位**：`unbound-installer-ui` 采用 **Spacious** 轻量向导档位（`8 / 16px` 呼吸距、`32px` 控件、`Mica` / `MicaAlt` 壳层 + 清晰分组卡片，遵循 `unbound-ui` 上游 `.agents/skills/unbound-ui-design-guide/` 与 `win11-settings-design/`；日志展开区可局部降档 **Compact**）。
+- **图标分层与色彩真源**：遵循 `unbound-ui` 上游 `docs/icon-style-guide.md` 的 T0–T4 五层克制分层与语义 Token 红线（禁止硬编码 RGB）。
