@@ -207,6 +207,20 @@ pub enum ShortcutLocation {
     StartMenuProgramFolder,
 }
 
+impl ShortcutLocation {
+    /// 判断该位置是否属于桌面快捷方式。
+    #[must_use]
+    pub const fn is_desktop(self) -> bool {
+        matches!(self, Self::Desktop)
+    }
+
+    /// 判断该位置是否属于开始菜单快捷方式（含根目录与应用子文件夹）。
+    #[must_use]
+    pub const fn is_start_menu(self) -> bool {
+        matches!(self, Self::StartMenu | Self::StartMenuProgramFolder)
+    }
+}
+
 /// 快捷方式声明。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutSpec {
@@ -440,6 +454,34 @@ impl InstallerManifest {
                 self.app.version
             ))
         })
+    }
+
+    /// 判断清单是否声明了至少一个开始菜单快捷方式（含应用子文件夹）。
+    #[must_use]
+    pub fn has_start_menu_shortcuts(&self) -> bool {
+        self.shortcuts.iter().any(|s| s.location.is_start_menu())
+    }
+
+    /// 判断清单是否声明了至少一个桌面快捷方式。
+    #[must_use]
+    pub fn has_desktop_shortcuts(&self) -> bool {
+        self.shortcuts.iter().any(|s| s.location.is_desktop())
+    }
+
+    /// 根据清单条目计算开始菜单快捷方式开关的默认勾选状态。
+    #[must_use]
+    pub fn default_start_menu_shortcuts_enabled(&self) -> bool {
+        self.shortcuts
+            .iter()
+            .any(|s| s.location.is_start_menu() && (s.default_enabled || !s.optional))
+    }
+
+    /// 根据清单条目计算桌面快捷方式开关的默认勾选状态。
+    #[must_use]
+    pub fn default_desktop_shortcuts_enabled(&self) -> bool {
+        self.shortcuts
+            .iter()
+            .any(|s| s.location.is_desktop() && (s.default_enabled || !s.optional))
     }
 
     /// 根据安装作用域返回对应的默认目录模板。

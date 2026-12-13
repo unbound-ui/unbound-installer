@@ -22,7 +22,7 @@ use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
 #[cfg(feature = "gui")]
 use unbound_installer_ui::{
     DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, SplashConfig,
-    WizardExtension, WorkerCompletion, run_installer_gui,
+    UninstallSizeScannerFn, WizardExtension, WorkerCompletion, run_installer_gui,
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
 
@@ -669,11 +669,25 @@ fn run_silent(
     request.scope = scope;
     request.install_dir = args.dir.clone().or(fallback_dir).or(uninstall_receipt_dir);
     request.selected_components = args.components.clone().unwrap_or_default();
-    request.create_shortcuts = !args.no_shortcuts;
+    let default_start_menu = if args.no_shortcuts {
+        false
+    } else {
+        request.create_start_menu_shortcuts
+    };
+    let default_desktop = if args.no_shortcuts {
+        false
+    } else {
+        request.create_desktop_shortcuts
+    };
+    request.create_start_menu_shortcuts = args.start_menu_shortcut.unwrap_or(default_start_menu);
+    request.create_desktop_shortcuts = args.desktop_shortcut.unwrap_or(default_desktop);
     request.add_to_path = !args.no_path;
     request.dry_run = args.dry_run;
     request.force = args.force;
     request.close_running_processes = args.close_running;
+    request.remove_cache = !args.keep_cache;
+    request.remove_data = args.remove_data;
+    request.remove_categories = args.remove_categories.clone();
 
     let logger = LogSink::new(args.log.as_deref())?;
     let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
@@ -682,6 +696,9 @@ fn run_silent(
 
     match engine.execute(request, payload_ref, &logger, &cancel) {
         Ok(outcome) => {
+            for warning in &outcome.warnings {
+                logger.write_line(&format!("Warning: {warning}"));
+            }
             logger.write_line(&format!(
                 "Completed {:?} in {}",
                 outcome.action,
@@ -730,13 +747,8 @@ fn build_launch_context(
         } else {
             args.action
         };
-    let uninstall_breakdown = if initial_action == Some(InstallAction::Uninstall)
-        || !matches!(existing_state, ExistingInstallState::NotInstalled)
-    {
-        engine.calculate_uninstall_sizes(&default_dir).ok()
-    } else {
-        None
-    };
+    // 卸载确认页体积扫描改由 GUI 启动后在后台线程异步执行，避免大媒体库目录阻塞窗口首帧弹出。
+    let uninstall_breakdown = None;
 
     Ok(RuntimeLaunchContext {
         args: args.clone(),
@@ -822,6 +834,9 @@ fn prepare_gui_launch_config_with_options(
         let completion = match engine.execute(request, payload_ref, &combined_sink, &cancel) {
             Ok(outcome) => {
                 if let Some(logger) = &file_logger {
+                    for warning in &outcome.warnings {
+                        logger.write_line(&format!("Warning: {warning}"));
+                    }
                     logger.write_line(&format!(
                         "Completed {:?} in {}",
                         outcome.action,
@@ -864,6 +879,12 @@ fn prepare_gui_launch_config_with_options(
             .spawn();
     });
 
+    let sys_scanner = Arc::clone(&ctx.sys);
+    let uninstall_size_scanner: UninstallSizeScannerFn = Arc::new(move |install_dir| {
+        let engine = InstallEngine::new(sys_scanner.as_ref());
+        engine.calculate_uninstall_sizes(install_dir)
+    });
+
     Ok(GuiLaunchConfig {
         manifest: ctx.manifest,
         existing_state: ctx.existing_state,
@@ -873,6 +894,7 @@ fn prepare_gui_launch_config_with_options(
         on_launch_app: Some(on_launch_app),
         initial_action: ctx.initial_action,
         uninstall_breakdown: ctx.uninstall_breakdown,
+        uninstall_size_scanner: Some(uninstall_size_scanner),
         extension,
         splash,
     })
@@ -1150,9 +1172,14 @@ mod tests {
         )
         .expect("prepare gui launch config");
         assert_eq!(gui_cfg.initial_action, Some(InstallAction::Uninstall));
-        let breakdown = gui_cfg
-            .uninstall_breakdown
-            .expect("uninstall breakdown populated");
+        assert!(
+            gui_cfg.uninstall_breakdown.is_none(),
+            "startup should not block main thread with synchronous uninstall size scan"
+        );
+        let scanner = gui_cfg
+            .uninstall_size_scanner
+            .expect("async uninstall size scanner wired");
+        let breakdown = scanner(&gui_cfg.default_dir).expect("async scanner computes breakdown");
         assert_eq!(breakdown.cache_bytes, 512);
         assert_eq!(breakdown.data_bytes, 1024);
 
@@ -1179,7 +1206,11 @@ mod tests {
         )
         .expect("prepare fallback uninstall gui config");
         assert_eq!(fallback_cfg.initial_action, Some(InstallAction::Uninstall));
-        assert!(fallback_cfg.uninstall_breakdown.is_some());
+        assert!(fallback_cfg.uninstall_breakdown.is_none());
+        let fallback_scanner = fallback_cfg
+            .uninstall_size_scanner
+            .expect("fallback uninstall size scanner wired");
+        assert!(fallback_scanner(&fallback_cfg.default_dir).is_ok());
     }
 
     #[test]

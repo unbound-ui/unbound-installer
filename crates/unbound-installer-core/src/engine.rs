@@ -122,8 +122,10 @@ pub struct InstallRequest {
     pub install_dir: Option<PathBuf>,
     /// 用户请求的组件 ID 列表；为空时自动选取默认勾选与必选组件。
     pub selected_components: Vec<String>,
-    /// 是否创建清单中声明的快捷方式。
-    pub create_shortcuts: bool,
+    /// 是否创建清单中声明的开始菜单快捷方式（含应用子文件夹）。
+    pub create_start_menu_shortcuts: bool,
+    /// 是否创建清单中声明的桌面快捷方式。
+    pub create_desktop_shortcuts: bool,
     /// 是否将清单中的 PATH 条目写入环境变量。
     pub add_to_path: bool,
     /// 当需要提权时是否允许自动调用 `relaunch_elevated`。
@@ -136,10 +138,12 @@ pub struct InstallRequest {
     pub force: bool,
     /// 触发提权重启时透传给新进程的命令行参数。
     pub elevation_args: Vec<String>,
-    /// 卸载时是否一并清理缓存目录（默认 `true`）。
+    /// 卸载时是否一并清理可再生资产目录（默认 `true`）。
     pub remove_cache: bool,
-    /// 卸载时是否一并清理用户数据目录（默认 `false`）。
+    /// 卸载时是否一并清理用户数据与配置目录（默认 `false`）。
     pub remove_data: bool,
+    /// 卸载时显式指定要清理的存储分类列表；为 `Some` 时按显式分类集合过滤。
+    pub remove_categories: Option<Vec<StorageCategory>>,
     /// 检测到目标应用进程仍在运行时，是否自动终止这些进程后再继续。
     pub close_running_processes: bool,
 }
@@ -149,13 +153,16 @@ impl InstallRequest {
     #[must_use]
     pub fn for_manifest(manifest: InstallerManifest, action: InstallAction) -> Self {
         let scope = manifest.install.default_scope;
+        let create_start_menu_shortcuts = manifest.default_start_menu_shortcuts_enabled();
+        let create_desktop_shortcuts = manifest.default_desktop_shortcuts_enabled();
         Self {
             manifest,
             action,
             scope,
             install_dir: None,
             selected_components: Vec::new(),
-            create_shortcuts: true,
+            create_start_menu_shortcuts,
+            create_desktop_shortcuts,
             add_to_path: true,
             allow_elevation: false,
             allow_downgrade: false,
@@ -164,6 +171,7 @@ impl InstallRequest {
             elevation_args: Vec::new(),
             remove_cache: true,
             remove_data: false,
+            remove_categories: None,
             close_running_processes: false,
         }
     }
@@ -1045,9 +1053,17 @@ impl<'a> InstallEngine<'a> {
             cancel,
         )?;
 
-        // 阶段 4：创建快捷方式。
+        // 阶段 4：按桌面与开始菜单双独立开关创建快捷方式，并在 Upgrade/Modify 时差量清理旧快捷方式。
         let mut created_shortcuts: Vec<PathBuf> = Vec::new();
-        if request.create_shortcuts {
+        let any_shortcut_requested =
+            request.create_start_menu_shortcuts || request.create_desktop_shortcuts;
+        let has_existing_shortcuts = existing_receipt.is_some_and(|r| !r.shortcuts.is_empty());
+        if any_shortcut_requested
+            || (matches!(
+                request.action,
+                InstallAction::Upgrade | InstallAction::Modify
+            ) && has_existing_shortcuts)
+        {
             progress.on_progress(InstallProgress::new(
                 InstallStage::CreatingShortcuts,
                 75,
@@ -1057,6 +1073,14 @@ impl<'a> InstallEngine<'a> {
             for spec in &manifest.shortcuts {
                 cancel.check()?;
                 if !component_is_active(&spec.component, &selected_set) {
+                    continue;
+                }
+                let enabled_for_location = if spec.location.is_desktop() {
+                    request.create_desktop_shortcuts
+                } else {
+                    request.create_start_menu_shortcuts
+                };
+                if !enabled_for_location {
                     continue;
                 }
                 let target_path = install_dir.join(&spec.target);
@@ -1077,11 +1101,54 @@ impl<'a> InstallEngine<'a> {
                     program_folder: Some(manifest.app.name.clone()),
                 };
                 let shortcut_path = self.sys.create_shortcut(&req)?;
-                if !(preserve_existing_integrations && existing_shortcuts.contains(&shortcut_path))
+                if !(preserve_existing_integrations
+                    && existing_shortcuts
+                        .iter()
+                        .any(|old| paths_equivalent_case_insensitive(old, &shortcut_path)))
                 {
                     journal.record(JournalEntry::CreatedShortcut(shortcut_path.clone()));
                 }
                 created_shortcuts.push(shortcut_path);
+            }
+
+            // Upgrade / Modify 差量删除被取消或因作用域切换失效的旧快捷方式，并登记备份以支持 LIFO 回滚。
+            if matches!(
+                request.action,
+                InstallAction::Upgrade | InstallAction::Modify
+            ) && let Some(old_receipt) = existing_receipt
+            {
+                for old_shortcut in &old_receipt.shortcuts {
+                    cancel.check()?;
+                    let still_active = created_shortcuts
+                        .iter()
+                        .any(|cur| paths_equivalent_case_insensitive(cur, old_shortcut));
+                    if still_active {
+                        continue;
+                    }
+                    if self.sys.path_exists(old_shortcut) && !self.sys.is_dir(old_shortcut) {
+                        if !self.sys.is_dir(backup_root) {
+                            self.sys.create_dir_all(backup_root)?;
+                        }
+                        let backup_path = backup_root.join(format!("shortcut_{backup_index}.bak"));
+                        backup_index += 1;
+                        self.sys.copy_file(old_shortcut, &backup_path)?;
+                        journal.record(JournalEntry::BackedUpFile {
+                            original: old_shortcut.clone(),
+                            backup: backup_path,
+                        });
+                        self.sys.remove_shortcut(old_shortcut)?;
+                        if let Some(parent) = old_shortcut.parent()
+                            && is_start_menu_app_subfolder(parent)
+                            && self.sys.is_dir(parent)
+                            && self
+                                .sys
+                                .list_dir_entries(parent)
+                                .is_ok_and(|entries| entries.is_empty())
+                        {
+                            let _ = self.sys.remove_dir(parent);
+                        }
+                    }
+                }
             }
         }
 
@@ -1739,6 +1806,7 @@ impl<'a> InstallEngine<'a> {
             &merged_storage,
             request.remove_cache,
             request.remove_data,
+            request.remove_categories.as_deref(),
         );
 
         // 7. 删除已安装业务文件与收据文件（遇外部锁降级 MoveFileExW 重启删除并上报 warnings）。
@@ -1819,6 +1887,7 @@ impl<'a> InstallEngine<'a> {
             &merged_storage,
             request.remove_cache,
             request.remove_data,
+            request.remove_categories.as_deref(),
             cancel,
             &mut warnings,
         )?;
@@ -2192,17 +2261,25 @@ fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
     normalize(lhs) == normalize(rhs)
 }
 
-/// 判断单条存储路径在当前卸载勾选状态下是否应当被清理。
+/// 判断单条存储路径在当前卸载勾选状态或显式分类过滤下是否应当被清理。
 fn should_remove_storage_entry(
     entry: &ResolvedStoragePath,
     remove_cache: bool,
     remove_data: bool,
+    remove_categories: Option<&[StorageCategory]>,
 ) -> bool {
     match entry.cleanup_policy {
         CleanupPolicy::AlwaysRemove => true,
         CleanupPolicy::NeverRemove => false,
-        CleanupPolicy::RemoveByDefault => remove_cache,
-        CleanupPolicy::KeepByDefault => remove_data,
+        CleanupPolicy::RemoveByDefault | CleanupPolicy::KeepByDefault => {
+            if let Some(categories) = remove_categories {
+                categories.contains(&entry.category)
+            } else if entry.cleanup_policy == CleanupPolicy::RemoveByDefault {
+                remove_cache
+            } else {
+                remove_data
+            }
+        }
     }
 }
 
@@ -2211,11 +2288,12 @@ fn collect_preserved_storage_dirs(
     entries: &[ResolvedStoragePath],
     remove_cache: bool,
     remove_data: bool,
+    remove_categories: Option<&[StorageCategory]>,
 ) -> Vec<PathBuf> {
     entries
         .iter()
         .filter(|entry| {
-            !should_remove_storage_entry(entry, remove_cache, remove_data)
+            !should_remove_storage_entry(entry, remove_cache, remove_data, remove_categories)
                 && entry.match_glob.is_none()
                 && !entry.path.as_os_str().is_empty()
         })
@@ -2440,14 +2518,16 @@ fn remove_storage_paths(
     entries: &[ResolvedStoragePath],
     remove_cache: bool,
     remove_data: bool,
+    remove_categories: Option<&[StorageCategory]>,
     cancel: &CancellationToken,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let mut to_remove: Vec<&ResolvedStoragePath> = Vec::new();
-    let to_preserve = collect_preserved_storage_dirs(entries, remove_cache, remove_data);
+    let to_preserve =
+        collect_preserved_storage_dirs(entries, remove_cache, remove_data, remove_categories);
 
     for entry in entries {
-        if should_remove_storage_entry(entry, remove_cache, remove_data) {
+        if should_remove_storage_entry(entry, remove_cache, remove_data, remove_categories) {
             to_remove.push(entry);
         }
     }

@@ -1340,8 +1340,8 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
         {
             let count = (trans_bytes as usize) / 4;
             let raw = core::slice::from_raw_parts(trans_ptr.cast::<u16>(), count * 2);
-            for chunk in raw.chunks_exact(2) {
-                lang_pairs.push((chunk[0], chunk[1]));
+            for &[lang, cp] in raw.as_chunks::<2>().0 {
+                lang_pairs.push((lang, cp));
             }
         }
         if !lang_pairs.contains(&(0x0409, 0x04B0)) {

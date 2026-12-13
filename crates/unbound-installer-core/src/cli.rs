@@ -3,9 +3,12 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use std::str::FromStr;
+
 use crate::engine::InstallAction;
 use crate::error::{InstallerError, Result};
 use crate::manifest::InstallScope;
+use crate::storage::StorageCategory;
 
 /// 标准化安装程序进程退出码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,8 +61,18 @@ pub struct RuntimeCliArgs {
     pub components: Option<Vec<String>>,
     /// 显式指定的生命周期动作。
     pub action: Option<InstallAction>,
-    /// 禁止创建快捷方式。
+    /// 禁止创建所有快捷方式（总开关）。
     pub no_shortcuts: bool,
+    /// 显式控制是否创建桌面快捷方式（`Some(true)` 启用、`Some(false)` 禁用、`None` 遵循清单默认值）。
+    pub desktop_shortcut: Option<bool>,
+    /// 显式控制是否创建开始菜单快捷方式（`Some(true)` 启用、`Some(false)` 禁用、`None` 遵循清单默认值）。
+    pub start_menu_shortcut: Option<bool>,
+    /// 卸载时一并清理用户数据与配置（对应 GUI 第二档，默认 `false`）。
+    pub remove_data: bool,
+    /// 卸载时保留可再生资产（缓存/日志/崩溃转储等，默认 `false` 即默认清理）。
+    pub keep_cache: bool,
+    /// 卸载时显式指定需要清理的存储分类列表（覆盖两档默认开关）。
+    pub remove_categories: Option<Vec<StorageCategory>>,
     /// 禁止修改 PATH 环境变量。
     pub no_path: bool,
     /// 演练模式：仅执行前置校验与计划推演，不写入系统副作用。
@@ -99,6 +112,17 @@ impl RuntimeCliArgs {
             match arg.as_ref() {
                 "--silent" | "-S" => parsed.silent = true,
                 "--no-shortcuts" => parsed.no_shortcuts = true,
+                "--desktop-shortcut" => parsed.desktop_shortcut = Some(true),
+                "--no-desktop-shortcut" => parsed.desktop_shortcut = Some(false),
+                "--start-menu-shortcut" => parsed.start_menu_shortcut = Some(true),
+                "--no-start-menu-shortcut" => parsed.start_menu_shortcut = Some(false),
+                "--remove-data" => parsed.remove_data = true,
+                "--keep-cache" => parsed.keep_cache = true,
+                "--remove-categories" => {
+                    let val = next_value(&mut iter, "--remove-categories")?;
+                    parsed.remove_categories =
+                        Some(parse_storage_categories(&val.to_string_lossy())?);
+                }
                 "--no-path" => parsed.no_path = true,
                 "--dry-run" => parsed.dry_run = true,
                 "--force" => parsed.force = true,
@@ -171,6 +195,8 @@ impl RuntimeCliArgs {
                             ));
                         }
                         parsed.package = Some(PathBuf::from(val));
+                    } else if let Some(val) = other.strip_prefix("--remove-categories=") {
+                        parsed.remove_categories = Some(parse_storage_categories(val)?);
                     } else if let Some(val) = other.strip_prefix("--cleanup-dir=") {
                         if val.is_empty() {
                             return Err(InstallerError::InvalidArguments(
@@ -204,7 +230,14 @@ impl RuntimeCliArgs {
                    --repair                 Repair existing installation\n\
                    --upgrade                Upgrade existing installation\n\
                    --modify                 Modify installed components\n\
-                   --no-shortcuts           Skip creating shortcuts\n\
+                   --no-shortcuts           Skip creating all shortcuts\n\
+                   --desktop-shortcut       Force creating desktop shortcuts\n\
+                   --no-desktop-shortcut    Skip creating desktop shortcuts\n\
+                   --start-menu-shortcut    Force creating start menu shortcuts\n\
+                   --no-start-menu-shortcut Skip creating start menu shortcuts\n\
+                   --remove-data            Also remove user data and config on uninstall\n\
+                   --keep-cache             Keep regenerable cache/log directories on uninstall\n\
+                   --remove-categories <L>  Comma-separated storage categories to remove on uninstall\n\
                    --no-path                Skip modifying PATH\n\
                    --dry-run                Validate and simulate without modifying system\n\
                    --force                  Force operation even if warnings/conflicts exist\n\
@@ -274,4 +307,25 @@ fn parse_pid(value: &str, flag: &str) -> Result<u32> {
             "option {flag} requires a valid numeric process id, got '{value}'"
         ))
     })
+}
+
+/// 解析逗号分隔的存储分类列表（如 `cache,logs,temp`）。
+fn parse_storage_categories(value: &str) -> Result<Vec<StorageCategory>> {
+    let mut categories = Vec::new();
+    for raw in value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let cat = StorageCategory::from_str(raw)?;
+        if !categories.contains(&cat) {
+            categories.push(cat);
+        }
+    }
+    if categories.is_empty() {
+        return Err(InstallerError::InvalidArguments(
+            "--remove-categories requires at least one storage category".to_owned(),
+        ));
+    }
+    Ok(categories)
 }

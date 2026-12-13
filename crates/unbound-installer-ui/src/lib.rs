@@ -14,9 +14,10 @@ pub use unbound_app::splash::SplashConfig;
 
 pub use crate::app::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DefaultDirResolverFn, EVT_DRAIN_QUEUE,
-    GuiLaunchConfig, InstallWorkerFn, InstallerApp, InstallerState, LaunchAppFn, WorkerCompletion,
-    WorkerDoneFn, keys, parse_hex_accent, run_installer_gui,
+    GuiLaunchConfig, InstallWorkerFn, InstallerApp, InstallerState, LaunchAppFn,
+    UninstallSizeScannerFn, WorkerCompletion, WorkerDoneFn, keys, parse_hex_accent,
+    run_installer_gui,
 };
 pub use crate::extension::{CustomPageSpec, WizardExtension};
 pub use crate::i18n::{Language, UiStrings};
-pub use crate::view_model::{WizardPage, WizardViewModel, format_bytes};
+pub use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};

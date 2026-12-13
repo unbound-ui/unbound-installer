@@ -1,0 +1,70 @@
+name: Windows 真机 E2E 门禁
+
+on:
+  pull_request:
+    paths:
+      - "crates/unbound-installer-core/**"
+      - "crates/unbound-installer-pack/**"
+      - "crates/unbound-installer-win/**"
+      - "crates/unbound-installer-cli/**"
+      - "src/**"
+      - "scripts/e2e-windows.ps1"
+      - ".github/workflows/windows-e2e.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_PROGRESS_WHEN: never
+
+jobs:
+  windows-e2e:
+    name: windows-e2e (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Rust nightly 工具链
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt
+
+      - name: 复用 Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: unbound-installer-windows-e2e
+          cache-on-failure: true
+
+      - name: 安装 cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: 运行 Clippy 静态检查
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 运行工作区单元测试与集成测试（nextest）
+        shell: bash
+        run: cargo nextest run --workspace
+
+      - name: 构建 CLI 与安装器 Stub
+        shell: bash
+        run: cargo build -p unbound-installer-cli -p unbound-installer
+
+      - name: 运行 Windows 真机静默 E2E 回归脚本
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-windows.ps1 `
+            -CliExe target/debug/unbound-installer-cli.exe `
+            -StubExe target/debug/unbound-installer.exe

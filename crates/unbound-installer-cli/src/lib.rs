@@ -211,6 +211,16 @@ name = "{name}"
 target = "{exe_slug}.exe"
 location = "start_menu_program_folder"
 component = "core"
+default_enabled = true
+optional = true
+
+[[shortcuts]]
+name = "{name}"
+target = "{exe_slug}.exe"
+location = "desktop"
+component = "core"
+default_enabled = true
+optional = true
 
 [theme]
 mode = "system"
@@ -524,5 +534,16 @@ mod tests {
             reader.icon_png_bytes().expect("decode icon"),
             Some(png_bytes)
         );
+    }
+
+    #[test]
+    fn init_template_includes_start_menu_and_desktop_shortcuts() {
+        let toml = super::render_manifest_template("com.example.dual", "Dual App", "1.0.0")
+            .expect("render template");
+        let manifest = super::InstallerManifest::from_toml_str(&toml).expect("parse template");
+        assert!(manifest.has_start_menu_shortcuts());
+        assert!(manifest.has_desktop_shortcuts());
+        assert!(manifest.default_start_menu_shortcuts_enabled());
+        assert!(manifest.default_desktop_shortcuts_enabled());
     }
 }
