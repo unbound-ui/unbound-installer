@@ -899,13 +899,16 @@ impl InstallerApp {
                         .with_browse_tooltip(s.btn_browse);
                     card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
-                    card.row_start(1408, 16.0, |opts| {
+                    let mut opts_col = RawNodeDesc::container().column().gap(8.0);
+                    opts_col.min_width = Dim::px(0.0);
+                    card.container(1408, opts_col, |opts| {
                         if vm.has_start_menu_shortcuts() {
                             controlled_checkbox(
                                 opts,
                                 keys::CHECK_START_MENU_SHORTCUTS,
                                 CheckboxDesc::new(Rect::ZERO, s.opt_create_start_menu_shortcuts)
-                                    .with_checked(vm.create_start_menu_shortcuts()),
+                                    .with_checked(vm.create_start_menu_shortcuts())
+                                    .with_disabled(vm.is_start_menu_shortcut_locked()),
                             );
                         }
                         if vm.has_desktop_shortcuts() {
@@ -913,7 +916,8 @@ impl InstallerApp {
                                 opts,
                                 keys::CHECK_DESKTOP_SHORTCUTS,
                                 CheckboxDesc::new(Rect::ZERO, s.opt_create_desktop_shortcuts)
-                                    .with_checked(vm.create_desktop_shortcuts()),
+                                    .with_checked(vm.create_desktop_shortcuts())
+                                    .with_disabled(vm.is_desktop_shortcut_locked()),
                             );
                         }
                         controlled_checkbox(
@@ -1798,14 +1802,18 @@ impl InstallerApp {
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             keys::CHECK_START_MENU_SHORTCUTS => {
-                let next = !state.vm.create_start_menu_shortcuts();
-                state.vm.set_create_start_menu_shortcuts(next);
-                return EventOutcome::new(DirtyFlags::PAINT);
+                if !state.vm.is_start_menu_shortcut_locked() {
+                    let next = !state.vm.create_start_menu_shortcuts();
+                    state.vm.set_create_start_menu_shortcuts(next);
+                    return EventOutcome::new(DirtyFlags::PAINT);
+                }
             }
             keys::CHECK_DESKTOP_SHORTCUTS => {
-                let next = !state.vm.create_desktop_shortcuts();
-                state.vm.set_create_desktop_shortcuts(next);
-                return EventOutcome::new(DirtyFlags::PAINT);
+                if !state.vm.is_desktop_shortcut_locked() {
+                    let next = !state.vm.create_desktop_shortcuts();
+                    state.vm.set_create_desktop_shortcuts(next);
+                    return EventOutcome::new(DirtyFlags::PAINT);
+                }
             }
             keys::CHECK_PATH => {
                 let next = !state.vm.add_to_path();
@@ -2936,5 +2944,226 @@ mod tests {
         let breakdown = vm.uninstall_breakdown().expect("breakdown populated");
         assert_eq!(breakdown.skipped_entries, 3);
         assert_eq!(breakdown.app_bytes, 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn options_page_stacks_shortcut_and_path_checkboxes_vertically_with_8px_gap_across_languages() {
+        use unbound_installer_core::{ShortcutLocation, ShortcutSpec};
+
+        let mut manifest = test_manifest(false, ThemeSpec::default());
+        manifest.shortcuts = vec![
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: None,
+                default_enabled: true,
+                optional: true,
+            },
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::Desktop,
+                component: None,
+                default_enabled: true,
+                optional: true,
+            },
+        ];
+
+        for &lang in Language::all() {
+            let cfg = test_config(manifest.clone(), noop_worker());
+            let (app, _) = InstallerApp::new(cfg);
+            let mut harness = HeadlessTestHarness::new(
+                app.with_language(lang),
+                MIN_WINDOW_WIDTH,
+                MIN_WINDOW_HEIGHT,
+            );
+            let _ = harness.step_frame(1.0 / 60.0);
+
+            // Welcome -> Options（无许可页）。
+            click_widget(&mut harness, keys::BTN_NEXT);
+            assert_eq!(
+                harness.runtime().state().view_model().page(),
+                WizardPage::Options
+            );
+
+            let start_rect = harness
+                .runtime()
+                .widget_rect(keys::CHECK_START_MENU_SHORTCUTS)
+                .expect("start menu checkbox rect");
+            let desktop_rect = harness
+                .runtime()
+                .widget_rect(keys::CHECK_DESKTOP_SHORTCUTS)
+                .expect("desktop checkbox rect");
+            let path_rect = harness
+                .runtime()
+                .widget_rect(keys::CHECK_PATH)
+                .expect("path checkbox rect");
+
+            // 垂直堆叠顺序与左对齐校验。
+            assert!(
+                desktop_rect.min().y > start_rect.max().y,
+                "{lang:?}: desktop checkbox should be below start menu checkbox: {start_rect:?} vs {desktop_rect:?}"
+            );
+            assert!(
+                path_rect.min().y > desktop_rect.max().y,
+                "{lang:?}: path checkbox should be below desktop checkbox: {desktop_rect:?} vs {path_rect:?}"
+            );
+            assert!(
+                (desktop_rect.min().x - start_rect.min().x).abs() <= 0.5
+                    && (path_rect.min().x - desktop_rect.min().x).abs() <= 0.5,
+                "{lang:?}: vertical option checkboxes should share left edge: start={start_rect:?}, desktop={desktop_rect:?}, path={path_rect:?}"
+            );
+
+            // Spacious 8px 垂直间距校验。
+            let gap_first = desktop_rect.min().y - start_rect.max().y;
+            let gap_second = path_rect.min().y - desktop_rect.max().y;
+            assert!(
+                (gap_first - 8.0).abs() <= 0.5 && (gap_second - 8.0).abs() <= 0.5,
+                "{lang:?}: expected 8px vertical spacing, got gap1={gap_first}, gap2={gap_second}"
+            );
+
+            // 最小窗口宽度下六语种均不水平溢出窗口右边界。
+            let max_x = MIN_WINDOW_WIDTH as f32;
+            for (name, rect) in [
+                ("start_menu", start_rect),
+                ("desktop", desktop_rect),
+                ("path", path_rect),
+            ] {
+                assert!(
+                    rect.max().x <= max_x,
+                    "{lang:?}: {name} checkbox overflowed window width {max_x}: {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn options_page_locks_all_required_shortcuts_and_allows_mixed_toggle() {
+        use unbound_installer_core::{ShortcutLocation, ShortcutSpec};
+
+        let mut manifest = test_manifest(false, ThemeSpec::default());
+        manifest.shortcuts = vec![
+            // 开始菜单：必选 + 可选混合，允许用户点击切换以控制可选条目。
+            ShortcutSpec {
+                name: "Demo Required".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: None,
+                default_enabled: true,
+                optional: false,
+            },
+            ShortcutSpec {
+                name: "Demo Optional".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: None,
+                default_enabled: true,
+                optional: true,
+            },
+            // 桌面：全必选，强制勾选且禁用不可取消。
+            ShortcutSpec {
+                name: "Demo Desktop".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::Desktop,
+                component: None,
+                default_enabled: false,
+                optional: false,
+            },
+        ];
+
+        let cfg = test_config(manifest, noop_worker());
+        let (app, _) = InstallerApp::new(cfg);
+        let mut harness = HeadlessTestHarness::new(
+            app.with_language(Language::En),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        click_widget(&mut harness, keys::BTN_NEXT);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Options
+        );
+
+        let vm = harness.runtime().state().view_model();
+        assert!(vm.is_desktop_shortcut_locked());
+        assert!(vm.create_desktop_shortcuts());
+        assert!(!vm.is_start_menu_shortcut_locked());
+        assert!(vm.create_start_menu_shortcuts());
+
+        // 点击全必选桌面复选框应被禁用拦截，维持勾选态。
+        click_widget(&mut harness, keys::CHECK_DESKTOP_SHORTCUTS);
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_desktop_shortcuts()
+        );
+
+        // 点击混合开始菜单复选框可正常取消与恢复。
+        click_widget(&mut harness, keys::CHECK_START_MENU_SHORTCUTS);
+        assert!(
+            !harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_start_menu_shortcuts()
+        );
+        click_widget(&mut harness, keys::CHECK_START_MENU_SHORTCUTS);
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_start_menu_shortcuts()
+        );
     }
 }
