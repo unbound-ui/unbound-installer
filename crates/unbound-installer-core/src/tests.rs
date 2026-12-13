@@ -2011,3 +2011,197 @@ fn parse_loose_semver_handles_pe_cli_and_arp_formats() {
     assert_eq!(parse_loose_semver("0.0.0.0"), None);
     assert_eq!(parse_loose_semver("no version here"), None);
 }
+
+#[test]
+fn cli_parses_dual_shortcut_and_uninstall_cleanup_flags() {
+    let args = RuntimeCliArgs::parse_args([
+        "--silent",
+        "--no-desktop-shortcut",
+        "--start-menu-shortcut",
+        "--uninstall",
+        "--remove-data",
+        "--keep-cache",
+        "--remove-categories",
+        "cache, logs, temp",
+    ])
+    .expect("parse dual shortcut and cleanup flags");
+    assert!(args.silent);
+    assert_eq!(args.desktop_shortcut, Some(false));
+    assert_eq!(args.start_menu_shortcut, Some(true));
+    assert!(args.remove_data);
+    assert!(args.keep_cache);
+    assert_eq!(
+        args.remove_categories,
+        Some(vec![
+            StorageCategory::Cache,
+            StorageCategory::Logs,
+            StorageCategory::Temp,
+        ])
+    );
+
+    let eq_args = RuntimeCliArgs::parse_args([
+        "--desktop-shortcut",
+        "--no-start-menu-shortcut",
+        "--remove-categories=user_data,config",
+    ])
+    .expect("parse equals form");
+    assert_eq!(eq_args.desktop_shortcut, Some(true));
+    assert_eq!(eq_args.start_menu_shortcut, Some(false));
+    assert_eq!(
+        eq_args.remove_categories,
+        Some(vec![StorageCategory::UserData, StorageCategory::Config])
+    );
+
+    let invalid = RuntimeCliArgs::parse_args(["--remove-categories", "nonexistent"]);
+    assert!(invalid.is_err());
+}
+
+#[test]
+fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.shortcuts = vec![
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            location: ShortcutLocation::StartMenuProgramFolder,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+        ShortcutSpec {
+            name: "Demo App".to_owned(),
+            target: "bin/demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            location: ShortcutLocation::Desktop,
+            component: Some("core".to_owned()),
+            default_enabled: true,
+            optional: true,
+        },
+    ];
+
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let sink = NoopProgressSink;
+    let cancel = CancellationToken::new();
+
+    // 1. 首次安装同时创建开始菜单与桌面双快捷方式。
+    let install_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    assert!(install_req.create_start_menu_shortcuts);
+    assert!(install_req.create_desktop_shortcuts);
+    let outcome = engine
+        .execute(install_req, Some(&payload), &sink, &cancel)
+        .expect("initial install");
+    let receipt = outcome.receipt.expect("receipt created");
+    assert_eq!(receipt.shortcuts.len(), 2);
+    let desktop_lnk = receipt
+        .shortcuts
+        .iter()
+        .find(|p| p.to_string_lossy().contains("Desktop"))
+        .expect("desktop shortcut")
+        .clone();
+    let start_menu_lnk = receipt
+        .shortcuts
+        .iter()
+        .find(|p| p.to_string_lossy().contains("StartMenu"))
+        .expect("start menu shortcut")
+        .clone();
+    assert!(sys.path_exists(&desktop_lnk));
+    assert!(sys.path_exists(&start_menu_lnk));
+
+    // 2. Upgrade 取消桌面快捷方式并注入后续注册表写入失败，验证 LIFO 回滚还原被删的旧桌面快捷方式。
+    let mut manifest_v2 = manifest.clone();
+    manifest_v2.app.version = "2.0.0".to_owned();
+    let payload_v2 = StubPayload::new(&sys, manifest_v2.clone(), "v2");
+    let mut failing_upgrade =
+        InstallRequest::for_manifest(manifest_v2.clone(), InstallAction::Upgrade);
+    failing_upgrade.create_desktop_shortcuts = false;
+    failing_upgrade.create_start_menu_shortcuts = true;
+    sys.state.lock().expect("lock").fail_on_registry_value = Some("InstallDir".to_owned());
+    let err = engine
+        .execute(failing_upgrade, Some(&payload_v2), &sink, &cancel)
+        .expect_err("upgrade should fail on injected registry error");
+    assert!(matches!(err, InstallerError::System { .. }));
+    assert!(
+        sys.path_exists(&desktop_lnk),
+        "LIFO rollback must restore removed desktop shortcut"
+    );
+    assert!(sys.path_exists(&start_menu_lnk));
+
+    // 3. 再次 Upgrade 取消桌面快捷方式且不注入故障，验证桌面快捷方式被差量删除、开始菜单快捷方式保留。
+    sys.state.lock().expect("lock").fail_on_registry_value = None;
+    let mut upgrade_req = InstallRequest::for_manifest(manifest_v2, InstallAction::Upgrade);
+    upgrade_req.create_desktop_shortcuts = false;
+    upgrade_req.create_start_menu_shortcuts = true;
+    let upgraded = engine
+        .execute(upgrade_req, Some(&payload_v2), &sink, &cancel)
+        .expect("upgrade succeeds");
+    assert!(!sys.path_exists(&desktop_lnk));
+    assert!(sys.path_exists(&start_menu_lnk));
+    let upgraded_receipt = upgraded.receipt.expect("upgraded receipt");
+    assert_eq!(upgraded_receipt.shortcuts, vec![start_menu_lnk]);
+}
+
+#[test]
+fn uninstall_remove_categories_filters_exact_categories() {
+    let sys = StubSystem::new();
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.storage_paths = vec![
+        StoragePathSpec {
+            path: "/virtual/cache_dir".to_owned(),
+            category: StorageCategory::Cache,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "/virtual/logs_dir".to_owned(),
+            category: StorageCategory::Logs,
+            cleanup_policy: CleanupPolicy::RemoveByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+        StoragePathSpec {
+            path: "/virtual/data_dir".to_owned(),
+            category: StorageCategory::UserData,
+            cleanup_policy: CleanupPolicy::KeepByDefault,
+            prune_empty_parent: false,
+            match_glob: None,
+        },
+    ];
+
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let sink = NoopProgressSink;
+    let cancel = CancellationToken::new();
+
+    let install_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+    engine
+        .execute(install_req, Some(&payload), &sink, &cancel)
+        .expect("install");
+
+    sys.create_dir_all(Path::new("/virtual/cache_dir")).unwrap();
+    sys.write_file(Path::new("/virtual/cache_dir/c.bin"), b"CACHE")
+        .unwrap();
+    sys.create_dir_all(Path::new("/virtual/logs_dir")).unwrap();
+    sys.write_file(Path::new("/virtual/logs_dir/app.log"), b"LOG")
+        .unwrap();
+    sys.create_dir_all(Path::new("/virtual/data_dir")).unwrap();
+    sys.write_file(Path::new("/virtual/data_dir/db.sqlite"), b"DATA")
+        .unwrap();
+
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.remove_categories = Some(vec![StorageCategory::Logs]);
+    engine
+        .execute(uninstall_req, None, &sink, &cancel)
+        .expect("uninstall with explicit remove_categories");
+
+    assert!(!sys.path_exists(Path::new("/virtual/logs_dir")));
+    assert!(sys.path_exists(Path::new("/virtual/cache_dir/c.bin")));
+    assert!(sys.path_exists(Path::new("/virtual/data_dir/db.sqlite")));
+}

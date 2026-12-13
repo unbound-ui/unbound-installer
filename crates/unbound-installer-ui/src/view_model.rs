@@ -58,6 +58,20 @@ impl WizardPage {
     }
 }
 
+/// 卸载确认页后台异步磁盘体积扫描状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UninstallScanState {
+    /// 尚未触发扫描。
+    #[default]
+    Idle,
+    /// 后台线程正在异步扫描磁盘占用。
+    Scanning,
+    /// 扫描已完成并已回填去重体积明细。
+    Ready,
+    /// 扫描失败（无法取得体积明细）。
+    Failed,
+}
+
 /// 与渲染解耦的安装向导视图模型与状态机。
 #[derive(Debug, Clone)]
 pub struct WizardViewModel {
@@ -77,8 +91,10 @@ pub struct WizardViewModel {
     install_dir: PathBuf,
     /// 已勾选的组件 ID 集合。
     selected_components: HashSet<String>,
-    /// 是否创建清单声明的快捷方式。
-    create_shortcuts: bool,
+    /// 是否创建清单声明的开始菜单快捷方式（含应用子文件夹）。
+    create_start_menu_shortcuts: bool,
+    /// 是否创建清单声明的桌面快捷方式。
+    create_desktop_shortcuts: bool,
     /// 是否将清单声明的目录加入 PATH。
     add_to_path: bool,
     /// 安装完成后是否启动主应用。
@@ -107,6 +123,8 @@ pub struct WizardViewModel {
     remove_data: bool,
     /// 可选的卸载前分类磁盘体积明细。
     uninstall_breakdown: Option<UninstallSizeBreakdown>,
+    /// 卸载前后台异步磁盘体积扫描状态。
+    uninstall_scan_state: UninstallScanState,
     /// 树形组件列表是否处于展开状态。
     components_tree_expanded: bool,
     /// 已折叠的组件节点 ID 集合（默认空，即所有节点默认展开）。
@@ -168,6 +186,8 @@ impl WizardViewModel {
             }
         }
 
+        let create_start_menu_shortcuts = manifest.default_start_menu_shortcuts_enabled();
+        let create_desktop_shortcuts = manifest.default_desktop_shortcuts_enabled();
         let mut vm = Self {
             manifest,
             existing_state,
@@ -177,7 +197,8 @@ impl WizardViewModel {
             scope,
             install_dir,
             selected_components,
-            create_shortcuts: true,
+            create_start_menu_shortcuts,
+            create_desktop_shortcuts,
             add_to_path: true,
             launch_after_finish: true,
             progress_percent: 0,
@@ -192,6 +213,7 @@ impl WizardViewModel {
             remove_cache: true,
             remove_data: false,
             uninstall_breakdown: None,
+            uninstall_scan_state: UninstallScanState::Idle,
             components_tree_expanded: true,
             collapsed_components: HashSet::new(),
             custom_pages: Vec::new(),
@@ -212,15 +234,36 @@ impl WizardViewModel {
         }
     }
 
-    /// 注入卸载前预计算的分类磁盘体积明细。
+    /// 注入卸载前计算完成的分类磁盘体积明细，并将异步扫描状态置为就绪。
     pub fn set_uninstall_breakdown(&mut self, breakdown: UninstallSizeBreakdown) {
         self.uninstall_breakdown = Some(breakdown);
+        self.uninstall_scan_state = UninstallScanState::Ready;
     }
 
     /// 返回卸载前分类磁盘体积明细引用。
     #[must_use]
     pub const fn uninstall_breakdown(&self) -> Option<&UninstallSizeBreakdown> {
         self.uninstall_breakdown.as_ref()
+    }
+
+    /// 返回卸载前后台异步体积扫描状态。
+    #[must_use]
+    pub const fn uninstall_scan_state(&self) -> UninstallScanState {
+        self.uninstall_scan_state
+    }
+
+    /// 标记后台异步磁盘体积扫描已启动。
+    pub fn mark_uninstall_scan_started(&mut self) {
+        if self.uninstall_breakdown.is_none() {
+            self.uninstall_scan_state = UninstallScanState::Scanning;
+        }
+    }
+
+    /// 标记后台异步磁盘体积扫描失败。
+    pub fn mark_uninstall_scan_failed(&mut self) {
+        if self.uninstall_breakdown.is_none() {
+            self.uninstall_scan_state = UninstallScanState::Failed;
+        }
     }
 
     /// 返回卸载时是否清理缓存目录。
@@ -395,10 +438,28 @@ impl WizardViewModel {
         self.selected_components.contains(id)
     }
 
-    /// 返回是否创建快捷方式。
+    /// 判断清单是否声明了开始菜单快捷方式条目。
     #[must_use]
-    pub const fn create_shortcuts(&self) -> bool {
-        self.create_shortcuts
+    pub fn has_start_menu_shortcuts(&self) -> bool {
+        self.manifest.has_start_menu_shortcuts()
+    }
+
+    /// 判断清单是否声明了桌面快捷方式条目。
+    #[must_use]
+    pub fn has_desktop_shortcuts(&self) -> bool {
+        self.manifest.has_desktop_shortcuts()
+    }
+
+    /// 返回是否创建开始菜单快捷方式。
+    #[must_use]
+    pub const fn create_start_menu_shortcuts(&self) -> bool {
+        self.create_start_menu_shortcuts
+    }
+
+    /// 返回是否创建桌面快捷方式。
+    #[must_use]
+    pub const fn create_desktop_shortcuts(&self) -> bool {
+        self.create_desktop_shortcuts
     }
 
     /// 返回是否更新 PATH 环境变量。
@@ -824,9 +885,14 @@ impl WizardViewModel {
         }
     }
 
-    /// 设置是否创建快捷方式。
-    pub fn set_create_shortcuts(&mut self, enabled: bool) {
-        self.create_shortcuts = enabled;
+    /// 设置是否创建开始菜单快捷方式。
+    pub fn set_create_start_menu_shortcuts(&mut self, enabled: bool) {
+        self.create_start_menu_shortcuts = enabled;
+    }
+
+    /// 设置是否创建桌面快捷方式。
+    pub fn set_create_desktop_shortcuts(&mut self, enabled: bool) {
+        self.create_desktop_shortcuts = enabled;
     }
 
     /// 设置是否写入 PATH 环境变量。
@@ -861,7 +927,8 @@ impl WizardViewModel {
             scope: self.scope,
             install_dir: Some(self.install_dir.clone()),
             selected_components: self.selected_components(),
-            create_shortcuts: self.create_shortcuts,
+            create_start_menu_shortcuts: self.create_start_menu_shortcuts,
+            create_desktop_shortcuts: self.create_desktop_shortcuts,
             add_to_path: self.add_to_path,
             allow_elevation: matches!(self.scope, InstallScope::PerMachine),
             allow_downgrade: false,
@@ -870,6 +937,7 @@ impl WizardViewModel {
             elevation_args: Vec::new(),
             remove_cache: self.remove_cache,
             remove_data: self.remove_data,
+            remove_categories: None,
             close_running_processes: self.close_running_processes,
         }
     }
@@ -1271,14 +1339,16 @@ mod tests {
         vm.set_scope(InstallScope::PerMachine, "/program-files/demo");
         assert_eq!(vm.scope(), InstallScope::PerMachine);
         assert_eq!(vm.install_dir(), Path::new("/program-files/demo"));
-        vm.set_create_shortcuts(false);
+        vm.set_create_start_menu_shortcuts(false);
+        vm.set_create_desktop_shortcuts(false);
         vm.set_add_to_path(false);
 
         let req = vm.build_install_request();
         assert_eq!(req.action, InstallAction::Install);
         assert_eq!(req.scope, InstallScope::PerMachine);
         assert_eq!(req.install_dir, Some(PathBuf::from("/program-files/demo")));
-        assert!(!req.create_shortcuts);
+        assert!(!req.create_start_menu_shortcuts);
+        assert!(!req.create_desktop_shortcuts);
         assert!(!req.add_to_path);
         assert!(req.allow_elevation);
 
@@ -1683,5 +1753,69 @@ mod tests {
                 assert!(vm.is_component_selected(locked_id));
             }
         }
+    }
+
+    #[test]
+    fn dual_shortcut_defaults_and_visibility_follow_manifest() {
+        use unbound_installer_core::{ShortcutLocation, ShortcutSpec};
+
+        let mut manifest = sample_manifest(true);
+        manifest.shortcuts = vec![
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: None,
+                default_enabled: true,
+                optional: true,
+            },
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                location: ShortcutLocation::Desktop,
+                component: None,
+                default_enabled: false,
+                optional: true,
+            },
+        ];
+
+        let mut vm = WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "C:\\Demo");
+        assert!(vm.has_start_menu_shortcuts());
+        assert!(vm.has_desktop_shortcuts());
+        assert!(vm.create_start_menu_shortcuts());
+        assert!(!vm.create_desktop_shortcuts());
+
+        vm.set_create_desktop_shortcuts(true);
+        vm.set_create_start_menu_shortcuts(false);
+        let req = vm.build_install_request();
+        assert!(!req.create_start_menu_shortcuts);
+        assert!(req.create_desktop_shortcuts);
+    }
+
+    #[test]
+    fn uninstall_scan_state_transitions_cleanly() {
+        let manifest = sample_manifest(true);
+        let mut vm = WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "C:\\Demo");
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Idle);
+        vm.mark_uninstall_scan_started();
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Scanning);
+        vm.set_uninstall_breakdown(UninstallSizeBreakdown {
+            app_bytes: 1024,
+            cache_bytes: 2048,
+            data_bytes: 4096,
+            skipped_entries: 2,
+            ..UninstallSizeBreakdown::default()
+        });
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Ready);
+        assert_eq!(
+            vm.uninstall_breakdown().expect("breakdown").skipped_entries,
+            2
+        );
     }
 }

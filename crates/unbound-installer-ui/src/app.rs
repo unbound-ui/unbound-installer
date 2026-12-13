@@ -6,7 +6,7 @@
 //! 卸载分类体积确认，并通过 `AppEventSender::send_custom` + 线程安全队列安全承接后台安装线程进度。
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,7 @@ use unbound_installer_core::{
 
 use crate::extension::WizardExtension;
 use crate::i18n::{Language, UiStrings};
-use crate::view_model::{WizardPage, WizardViewModel, format_bytes};
+use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};
 
 /// 向导默认逻辑窗口宽度（像素）。
 pub const DEFAULT_WINDOW_WIDTH: u32 = 780;
@@ -108,8 +108,8 @@ pub mod keys {
 
     /// 许可协议同意复选框键。
     pub const CHECK_LICENSE: u64 = 300;
-    /// 快捷方式复选框键。
-    pub const CHECK_SHORTCUTS: u64 = 301;
+    /// 开始菜单快捷方式复选框键。
+    pub const CHECK_START_MENU_SHORTCUTS: u64 = 301;
     /// 加入 PATH 复选框键。
     pub const CHECK_PATH: u64 = 302;
     /// 安装完成后启动应用复选框键。
@@ -118,6 +118,8 @@ pub mod keys {
     pub const CHECK_REMOVE_CACHE: u64 = 304;
     /// 卸载确认页：清理用户数据复选框键（默认不勾选）。
     pub const CHECK_REMOVE_DATA: u64 = 305;
+    /// 桌面快捷方式复选框键。
+    pub const CHECK_DESKTOP_SHORTCUTS: u64 = 306;
 
     /// 树形组件：展开/折叠按钮键。
     pub const TREE_TOGGLE_EXPAND: u64 = 310;
@@ -199,6 +201,10 @@ pub type DefaultDirResolverFn = Arc<dyn Fn(InstallScope) -> PathBuf + Send + Syn
 /// 点击 Finish 且勾选“Launch App”时的回调签名。
 pub type LaunchAppFn = Arc<dyn Fn(&InstallOutcome) + Send + Sync>;
 
+/// 卸载确认页后台异步磁盘体积扫描回调签名。
+pub type UninstallSizeScannerFn =
+    Arc<dyn Fn(&Path) -> Result<UninstallSizeBreakdown> + Send + Sync>;
+
 /// 启动 Win11 Fluent 图形安装向导所需的完整配置。
 pub struct GuiLaunchConfig {
     /// 已校验的安装清单。
@@ -215,8 +221,10 @@ pub struct GuiLaunchConfig {
     pub on_launch_app: Option<LaunchAppFn>,
     /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时传入 `Some(InstallAction::Uninstall)`）。
     pub initial_action: Option<InstallAction>,
-    /// 可选的卸载前分类磁盘体积明细（供向导展示本体/缓存/用户数据占用）。
+    /// 可选的卸载前分类磁盘体积明细（供向导展示本体/缓存/用户数据占用；未预填时可由异步扫描器后台回填）。
     pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
+    /// 可选的卸载确认页后台异步体积扫描器（窗口立即弹出后在后台线程执行，避免阻塞启动）。
+    pub uninstall_size_scanner: Option<UninstallSizeScannerFn>,
     /// 可选的 L2 向导扩展（覆写内置页或插入自定义步骤页）。
     pub extension: Option<Arc<dyn WizardExtension>>,
     /// 可选的启动画面配置；为 `None` 时默认启用 `SplashConfig::default()`。
@@ -232,6 +240,8 @@ enum WorkerMessage {
     Completed(WorkerCompletion),
     /// 原生文件夹选择器返回的目录路径。
     FolderPicked(PathBuf),
+    /// 后台异步磁盘体积扫描结果（`None` 表示扫描失败）。
+    UninstallBreakdownReady(Option<UninstallSizeBreakdown>),
 }
 
 /// `InstallerApp` 内部运行时状态（由 `unbound-app` 状态机托管）。
@@ -315,6 +325,8 @@ pub struct InstallerApp {
     default_dir_resolver: Option<DefaultDirResolverFn>,
     /// 可选的安装后启动回调。
     on_launch_app: Option<LaunchAppFn>,
+    /// 可选的卸载确认页后台异步体积扫描器。
+    uninstall_size_scanner: Option<UninstallSizeScannerFn>,
     /// 可选的 L2 向导扩展（覆写内置页或插入自定义步骤页）。
     extension: Option<Arc<dyn WizardExtension>>,
     /// 缓存的应用图标资产句柄（首帧申请一次并跨帧复用，避免逐帧重建导致图片无法就绪）。
@@ -347,6 +359,7 @@ impl InstallerApp {
             worker: config.worker,
             default_dir_resolver: config.default_dir_resolver,
             on_launch_app: config.on_launch_app,
+            uninstall_size_scanner: config.uninstall_size_scanner,
             extension: config.extension,
             cached_icon_asset: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -384,6 +397,45 @@ impl InstallerApp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push_back(WorkerMessage::Completed(completion));
+    }
+
+    /// 供无头测试或宿主直接向异步队列注入一条卸载体积扫描结果。
+    pub fn enqueue_uninstall_breakdown(&self, breakdown: Option<UninstallSizeBreakdown>) {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_back(WorkerMessage::UninstallBreakdownReady(breakdown));
+    }
+
+    /// 若尚未启动卸载磁盘体积扫描且已配置扫描器，则在独立后台线程异步计算并回填卸载体积明细。
+    fn start_uninstall_scan(&self, state: &mut InstallerState, ctx: &AppContext) {
+        if state.vm.uninstall_breakdown().is_some()
+            || state.vm.uninstall_scan_state() != UninstallScanState::Idle
+        {
+            return;
+        }
+        let Some(scanner) = self.uninstall_size_scanner.clone() else {
+            return;
+        };
+        state.vm.mark_uninstall_scan_started();
+        let install_dir = state.vm.install_dir().to_path_buf();
+        let queue = Arc::clone(&self.queue);
+        let sender = ctx.event_sender();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scanner(&install_dir).ok()
+            }))
+            .ok()
+            .flatten();
+            let mut guard = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_back(WorkerMessage::UninstallBreakdownReady(result));
+            if let Some(tx) = &sender {
+                let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+            }
+        });
     }
 
     /// 将当前清单的主题偏好与可选强调色应用到 `AppContext`。
@@ -536,6 +588,12 @@ impl InstallerApp {
                     state.vm.set_install_dir(&completed);
                     state.dir_input_cache.clone_from(&completed);
                     ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, completed);
+                }
+                WorkerMessage::UninstallBreakdownReady(Some(breakdown)) => {
+                    state.vm.set_uninstall_breakdown(breakdown);
+                }
+                WorkerMessage::UninstallBreakdownReady(None) => {
+                    state.vm.mark_uninstall_scan_failed();
                 }
             }
         }
@@ -842,12 +900,22 @@ impl InstallerApp {
                     card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
                     card.row_start(1408, 16.0, |opts| {
-                        controlled_checkbox(
-                            opts,
-                            keys::CHECK_SHORTCUTS,
-                            CheckboxDesc::new(Rect::ZERO, s.opt_create_shortcuts)
-                                .with_checked(vm.create_shortcuts()),
-                        );
+                        if vm.has_start_menu_shortcuts() {
+                            controlled_checkbox(
+                                opts,
+                                keys::CHECK_START_MENU_SHORTCUTS,
+                                CheckboxDesc::new(Rect::ZERO, s.opt_create_start_menu_shortcuts)
+                                    .with_checked(vm.create_start_menu_shortcuts()),
+                            );
+                        }
+                        if vm.has_desktop_shortcuts() {
+                            controlled_checkbox(
+                                opts,
+                                keys::CHECK_DESKTOP_SHORTCUTS,
+                                CheckboxDesc::new(Rect::ZERO, s.opt_create_desktop_shortcuts)
+                                    .with_checked(vm.create_desktop_shortcuts()),
+                            );
+                        }
                         controlled_checkbox(
                             opts,
                             keys::CHECK_PATH,
@@ -1010,20 +1078,25 @@ impl InstallerApp {
     /// 渲染卸载确认页（软件本体必选 + 缓存默认勾选 + 用户数据默认不勾选及分类体积统计）。
     fn view_uninstall_confirm(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let breakdown = vm.uninstall_breakdown();
+        let fallback_size_label = if vm.uninstall_scan_state() == UninstallScanState::Scanning {
+            s.uninstall_size_calculating
+        } else {
+            s.uninstall_size_unknown
+        };
         let app_size_text = breakdown.map_or_else(
-            || s.uninstall_size_unknown.to_owned(),
+            || fallback_size_label.to_owned(),
             |b| format_bytes(b.app_bytes),
         );
         let cache_size_text = breakdown.map_or_else(
-            || s.uninstall_size_unknown.to_owned(),
+            || fallback_size_label.to_owned(),
             |b| format_bytes(b.cache_bytes),
         );
         let data_size_text = breakdown.map_or_else(
-            || s.uninstall_size_unknown.to_owned(),
+            || fallback_size_label.to_owned(),
             |b| format_bytes(b.data_bytes),
         );
         let total_reclaim_text = breakdown.map_or_else(
-            || s.uninstall_size_unknown.to_owned(),
+            || fallback_size_label.to_owned(),
             |b| format_bytes(b.total_selected_bytes(vm.remove_cache(), vm.remove_data())),
         );
 
@@ -1080,6 +1153,15 @@ impl InstallerApp {
                         AlertDesc::new(Rect::ZERO, Severity::Warning, s.uninstall_user_data_title)
                             .with_message(s.uninstall_user_data_warning),
                     );
+                }
+
+                if let Some(b) = breakdown
+                    && b.skipped_entries > 0
+                {
+                    let partial_msg = s
+                        .uninstall_size_partial_note
+                        .replace("{count}", &b.skipped_entries.to_string());
+                    card.text_wrapped_muted(1467, partial_msg, 12.0);
                 }
 
                 card.row_between(1464, |summary| {
@@ -1368,7 +1450,7 @@ impl Application for InstallerApp {
         let initial_dir = vm.install_dir().display().to_string();
         ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, initial_dir.clone());
 
-        InstallerState {
+        let mut state = InstallerState {
             vm,
             language: self.initial_language,
             lang_menu: ContextMenuState::default(),
@@ -1377,7 +1459,16 @@ impl Application for InstallerApp {
             worker_running: false,
             dir_input_cache: initial_dir,
             shared_exit_code: Arc::clone(&self.shared_exit_code),
+        };
+        if state.vm.page() == WizardPage::UninstallConfirm
+            || !matches!(
+                state.vm.existing_state(),
+                ExistingInstallState::NotInstalled
+            )
+        {
+            self.start_uninstall_scan(&mut state, ctx);
         }
+        state
     }
 
     fn reduce(
@@ -1652,6 +1743,8 @@ impl InstallerApp {
                             let display = state.vm.install_dir().display().to_string();
                             state.dir_input_cache.clone_from(&display);
                             ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, display);
+                        } else if state.vm.page() == WizardPage::UninstallConfirm {
+                            self.start_uninstall_scan(state, ctx);
                         } else if state.vm.page() == WizardPage::Installing {
                             self.start_worker(state, ctx);
                         }
@@ -1704,9 +1797,14 @@ impl InstallerApp {
                 state.vm.set_license_accepted(next);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
-            keys::CHECK_SHORTCUTS => {
-                let next = !state.vm.create_shortcuts();
-                state.vm.set_create_shortcuts(next);
+            keys::CHECK_START_MENU_SHORTCUTS => {
+                let next = !state.vm.create_start_menu_shortcuts();
+                state.vm.set_create_start_menu_shortcuts(next);
+                return EventOutcome::new(DirtyFlags::PAINT);
+            }
+            keys::CHECK_DESKTOP_SHORTCUTS => {
+                let next = !state.vm.create_desktop_shortcuts();
+                state.vm.set_create_desktop_shortcuts(next);
                 return EventOutcome::new(DirtyFlags::PAINT);
             }
             keys::CHECK_PATH => {
@@ -2023,6 +2121,7 @@ mod tests {
             on_launch_app: None,
             initial_action: None,
             uninstall_breakdown: None,
+            uninstall_size_scanner: None,
             extension: None,
             splash: None,
         }
@@ -2681,5 +2780,148 @@ mod tests {
                 "selected button {target_key} should stay wider than unselected buttons: selected={selected_w}, unselected=({unselected_a}, {unselected_b})"
             );
         }
+    }
+
+    #[test]
+    fn options_page_renders_and_toggles_dual_shortcut_checkboxes_independently() {
+        use unbound_installer_core::{ShortcutLocation, ShortcutSpec};
+
+        let mut manifest = test_manifest(true, ThemeSpec::default());
+        manifest.shortcuts = vec![
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                location: ShortcutLocation::StartMenuProgramFolder,
+                component: None,
+                default_enabled: true,
+                optional: true,
+            },
+            ShortcutSpec {
+                name: "Demo".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: None,
+                icon: None,
+                location: ShortcutLocation::Desktop,
+                component: None,
+                default_enabled: false,
+                optional: true,
+            },
+        ];
+
+        let cfg = test_config(manifest, noop_worker());
+        let (app, _) = InstallerApp::new(cfg);
+        let mut harness = HeadlessTestHarness::new(
+            app.with_language(Language::En),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        // Welcome -> License -> Options
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::CHECK_LICENSE);
+        click_widget(&mut harness, keys::BTN_NEXT);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Options
+        );
+
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_start_menu_shortcuts()
+        );
+        assert!(
+            !harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_desktop_shortcuts()
+        );
+
+        click_widget(&mut harness, keys::CHECK_DESKTOP_SHORTCUTS);
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_desktop_shortcuts()
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_start_menu_shortcuts()
+        );
+
+        click_widget(&mut harness, keys::CHECK_START_MENU_SHORTCUTS);
+        assert!(
+            !harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_start_menu_shortcuts()
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .create_desktop_shortcuts()
+        );
+    }
+
+    #[test]
+    fn uninstall_confirm_shows_async_scan_and_partial_skip_without_blocking() {
+        let manifest = test_manifest(true, ThemeSpec::default());
+        let mut cfg = test_config(manifest, noop_worker());
+        cfg.initial_action = Some(InstallAction::Uninstall);
+        let (app, _) = InstallerApp::new(cfg);
+        let app_handle = app.clone();
+        let mut harness = HeadlessTestHarness::new(
+            app.with_language(Language::En),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::UninstallConfirm
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .view_model()
+                .uninstall_breakdown()
+                .is_none()
+        );
+
+        app_handle.enqueue_uninstall_breakdown(Some(UninstallSizeBreakdown {
+            app_bytes: 10 * 1024 * 1024,
+            cache_bytes: 4 * 1024 * 1024,
+            data_bytes: 2 * 1024 * 1024,
+            skipped_entries: 3,
+            ..UninstallSizeBreakdown::default()
+        }));
+        let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
+            id: EVT_DRAIN_QUEUE,
+            payload: String::new(),
+        });
+        let _ = harness.step_frame(1.0 / 60.0);
+
+        let vm = harness.runtime().state().view_model();
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Ready);
+        let breakdown = vm.uninstall_breakdown().expect("breakdown populated");
+        assert_eq!(breakdown.skipped_entries, 3);
+        assert_eq!(breakdown.app_bytes, 10 * 1024 * 1024);
     }
 }

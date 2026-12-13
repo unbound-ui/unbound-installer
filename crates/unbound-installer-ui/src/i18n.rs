@@ -287,8 +287,10 @@ pub struct UiStrings {
     pub destination_placeholder: &'static str,
     /// 目录浏览按钮文案。
     pub btn_browse: &'static str,
-    /// 创建快捷方式复选框文案。
-    pub opt_create_shortcuts: &'static str,
+    /// 创建开始菜单快捷方式复选框文案。
+    pub opt_create_start_menu_shortcuts: &'static str,
+    /// 创建桌面快捷方式复选框文案。
+    pub opt_create_desktop_shortcuts: &'static str,
     /// 加入 PATH 复选框文案。
     pub opt_add_to_path: &'static str,
     /// 组件列表区域标题。
@@ -357,6 +359,8 @@ pub struct UiStrings {
     pub uninstall_size_calculating: &'static str,
     /// 目录大小无法读取时的占位提示。
     pub uninstall_size_unknown: &'static str,
+    /// 扫描遇到局部权限拒绝跳过部分条目时的提示模板（包含 `{count}` 占位符）。
+    pub uninstall_size_partial_note: &'static str,
 
     // --- 安装执行页 ---
     /// 准备安装阶段文案。
@@ -776,7 +780,8 @@ const STRINGS_EN: UiStrings = UiStrings {
     destination_heading: "Destination Folder",
     destination_placeholder: "Select installation directory...",
     btn_browse: "Browse...",
-    opt_create_shortcuts: "Create shortcuts",
+    opt_create_start_menu_shortcuts: "Create Start Menu shortcut",
+    opt_create_desktop_shortcuts: "Create Desktop shortcut",
     opt_add_to_path: "Add to PATH",
     components_heading: "Components",
     estimated_space_label: "Estimated space:",
@@ -811,6 +816,7 @@ const STRINGS_EN: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "Estimated space to free:",
     uninstall_size_calculating: "Calculating...",
     uninstall_size_unknown: "Size unavailable",
+    uninstall_size_partial_note: "Skipped {count} inaccessible item(s); shown sizes are partial totals.",
 
     stage_preparing_install: "Preparing installation...",
     stage_preparing_upgrade: "Preparing upgrade...",
@@ -913,7 +919,8 @@ const STRINGS_ZH_CN: UiStrings = UiStrings {
     destination_heading: "目标安装目录",
     destination_placeholder: "请选择安装目录...",
     btn_browse: "浏览...",
-    opt_create_shortcuts: "创建快捷方式",
+    opt_create_start_menu_shortcuts: "创建开始菜单快捷方式",
+    opt_create_desktop_shortcuts: "创建桌面快捷方式",
     opt_add_to_path: "添加到 PATH 环境变量",
     components_heading: "安装组件",
     estimated_space_label: "预计占用空间：",
@@ -948,6 +955,7 @@ const STRINGS_ZH_CN: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "预计释放空间：",
     uninstall_size_calculating: "正在计算大小...",
     uninstall_size_unknown: "大小未知",
+    uninstall_size_partial_note: "已跳过 {count} 个无权限访问的条目，当前显示为已统计到的局部体积。",
 
     stage_preparing_install: "正在准备安装...",
     stage_preparing_upgrade: "正在准备升级...",
@@ -1050,7 +1058,8 @@ const STRINGS_ZH_TW: UiStrings = UiStrings {
     destination_heading: "目標安裝資料夾",
     destination_placeholder: "請選擇安裝目錄...",
     btn_browse: "瀏覽...",
-    opt_create_shortcuts: "建立捷徑",
+    opt_create_start_menu_shortcuts: "建立開始功能表捷徑",
+    opt_create_desktop_shortcuts: "建立桌面捷徑",
     opt_add_to_path: "加入 PATH 環境變數",
     components_heading: "安裝元件",
     estimated_space_label: "預估所需空間：",
@@ -1085,6 +1094,7 @@ const STRINGS_ZH_TW: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "預估釋放空間：",
     uninstall_size_calculating: "正在計算大小...",
     uninstall_size_unknown: "無法取得大小",
+    uninstall_size_partial_note: "已略過 {count} 個無法存取的項目，目前顯示為已統計的局部大小。",
 
     stage_preparing_install: "正在準備安裝...",
     stage_preparing_upgrade: "正在準備升級...",
@@ -1187,7 +1197,8 @@ const STRINGS_JA: UiStrings = UiStrings {
     destination_heading: "インストール先フォルダー",
     destination_placeholder: "インストール先ディレクトリを選択...",
     btn_browse: "参照...",
-    opt_create_shortcuts: "ショートカットを作成",
+    opt_create_start_menu_shortcuts: "スタートメニューにショートカットを作成",
+    opt_create_desktop_shortcuts: "デスクトップにショートカットを作成",
     opt_add_to_path: "PATH 環境変数に追加",
     components_heading: "コンポーネント",
     estimated_space_label: "推定必要容量:",
@@ -1222,6 +1233,7 @@ const STRINGS_JA: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "解放予定容量:",
     uninstall_size_calculating: "計算中...",
     uninstall_size_unknown: "サイズ不明",
+    uninstall_size_partial_note: "アクセスできない {count} 件の項目をスキップしました。表示サイズは部分的な合計です。",
 
     stage_preparing_install: "インストールを準備しています...",
     stage_preparing_upgrade: "アップグレードを準備しています...",
@@ -1324,7 +1336,8 @@ const STRINGS_DE: UiStrings = UiStrings {
     destination_heading: "Zielordner",
     destination_placeholder: "Installationsverzeichnis auswählen...",
     btn_browse: "Durchsuchen...",
-    opt_create_shortcuts: "Verknüpfungen erstellen",
+    opt_create_start_menu_shortcuts: "Startmenü-Verknüpfung erstellen",
+    opt_create_desktop_shortcuts: "Desktop-Verknüpfung erstellen",
     opt_add_to_path: "Zu PATH hinzufügen",
     components_heading: "Komponenten",
     estimated_space_label: "Geschätzter Speicherplatz:",
@@ -1359,6 +1372,7 @@ const STRINGS_DE: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "Voraussichtlich freigegebener Speicher:",
     uninstall_size_calculating: "Wird berechnet...",
     uninstall_size_unknown: "Größe nicht verfügbar",
+    uninstall_size_partial_note: "{count} nicht zugängliche Einträge übersprungen; angezeigte Größen sind Teilsummen.",
 
     stage_preparing_install: "Installation wird vorbereitet...",
     stage_preparing_upgrade: "Aktualisierung wird vorbereitet...",
@@ -1461,7 +1475,8 @@ const STRINGS_FR: UiStrings = UiStrings {
     destination_heading: "Dossier de destination",
     destination_placeholder: "Sélectionner le répertoire d'installation...",
     btn_browse: "Parcourir...",
-    opt_create_shortcuts: "Créer des raccourcis",
+    opt_create_start_menu_shortcuts: "Créer un raccourci dans le menu Démarrer",
+    opt_create_desktop_shortcuts: "Créer un raccourci sur le Bureau",
     opt_add_to_path: "Ajouter au PATH",
     components_heading: "Composants",
     estimated_space_label: "Espace estimé :",
@@ -1496,6 +1511,7 @@ const STRINGS_FR: UiStrings = UiStrings {
     uninstall_total_reclaim_label: "Espace libéré estimé :",
     uninstall_size_calculating: "Calcul en cours...",
     uninstall_size_unknown: "Taille indisponible",
+    uninstall_size_partial_note: "{count} élément(s) inaccessible(s) ignoré(s) ; les tailles affichées sont partielles.",
 
     stage_preparing_install: "Préparation de l'installation...",
     stage_preparing_upgrade: "Préparation de la mise à niveau...",
