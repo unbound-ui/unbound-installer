@@ -12,9 +12,11 @@ use unbound_widgets::{ConsoleBuffer, LogLevel, LogStream};
 use crate::extension::CustomPageSpec;
 
 use unbound_installer_core::{
-    ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
-    InstallRequest, InstallScope, InstallStage, InstallerManifest, ScopePolicy,
-    UninstallSizeBreakdown,
+    ArpEntry, CommandOutput, ComponentSpec, ExistingInstallState, ExitCode, FileAssociationRequest,
+    InstallAction, InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallStage,
+    InstallerError, InstallerManifest, RegistryHive, RegistryValue, ResolvedShortcutDefaults,
+    Result, ScopePolicy, ShortcutRequest, ShortcutRequirement, ShortcutResolveMode, SystemAdapter,
+    UninstallSizeBreakdown, resolve_shortcut_defaults,
 };
 
 /// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
@@ -141,11 +143,25 @@ pub struct WizardViewModel {
 
 impl WizardViewModel {
     /// 使用安装清单、既有安装状态与默认安装目录初始化向导状态机。
+    ///
+    /// 默认通过只读宿主文件系统探针调用 `resolve_shortcut_defaults(..., ShortcutResolveMode::Interactive)`，
+    /// 在 Upgrade / Repair / Modify 场景下落实“磁盘实存不复活”与历史旧收据 GUI 过渡策略。
     #[must_use]
     pub fn new(
         manifest: InstallerManifest,
         existing_state: ExistingInstallState,
         default_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new_with_system(manifest, existing_state, default_dir, &HostFsShortcutProbe)
+    }
+
+    /// 使用显式注入的 `SystemAdapter` 初始化向导状态机（供宿主或单测精确控制磁盘与根目录探测）。
+    #[must_use]
+    pub fn new_with_system(
+        manifest: InstallerManifest,
+        existing_state: ExistingInstallState,
+        default_dir: impl Into<PathBuf>,
+        sys: &dyn SystemAdapter,
     ) -> Self {
         let mut scope = manifest.install.default_scope;
         let mut install_dir = default_dir.into();
@@ -186,8 +202,13 @@ impl WizardViewModel {
             }
         }
 
-        let create_start_menu_shortcuts = manifest.default_start_menu_shortcuts_enabled();
-        let create_desktop_shortcuts = manifest.default_desktop_shortcuts_enabled();
+        let shortcut_defaults = resolve_shortcut_defaults(
+            &manifest,
+            action,
+            receipt_opt,
+            sys,
+            ShortcutResolveMode::Interactive,
+        );
         let mut vm = Self {
             manifest,
             existing_state,
@@ -197,8 +218,8 @@ impl WizardViewModel {
             scope,
             install_dir,
             selected_components,
-            create_start_menu_shortcuts,
-            create_desktop_shortcuts,
+            create_start_menu_shortcuts: shortcut_defaults.start_menu,
+            create_desktop_shortcuts: shortcut_defaults.desktop,
             add_to_path: true,
             launch_after_finish: true,
             progress_percent: 0,
@@ -223,6 +244,13 @@ impl WizardViewModel {
         };
         vm.enforce_component_invariants();
         vm
+    }
+
+    /// 显式应用快捷方式默认启用状态并立即执行全必选锁定不变量。
+    pub fn apply_shortcut_defaults(&mut self, defaults: ResolvedShortcutDefaults) {
+        self.create_start_menu_shortcuts = defaults.start_menu;
+        self.create_desktop_shortcuts = defaults.desktop;
+        self.enforce_shortcut_invariants();
     }
 
     /// 应用启动器指定的初始生命周期动作（例如双击 `uninstall.exe` 时直接切入卸载确认页）。
@@ -438,16 +466,43 @@ impl WizardViewModel {
         self.selected_components.contains(id)
     }
 
-    /// 判断清单是否声明了开始菜单快捷方式条目。
+    /// 评估当前选中组件集合下开始菜单快捷方式的必选/可选组合状态。
     #[must_use]
-    pub fn has_start_menu_shortcuts(&self) -> bool {
-        self.manifest.has_start_menu_shortcuts()
+    pub fn start_menu_shortcut_requirement(&self) -> ShortcutRequirement {
+        let selected = self.selected_components();
+        self.manifest
+            .start_menu_shortcut_requirement(Some(&selected))
     }
 
-    /// 判断清单是否声明了桌面快捷方式条目。
+    /// 评估当前选中组件集合下桌面快捷方式的必选/可选组合状态。
+    #[must_use]
+    pub fn desktop_shortcut_requirement(&self) -> ShortcutRequirement {
+        let selected = self.selected_components();
+        self.manifest.desktop_shortcut_requirement(Some(&selected))
+    }
+
+    /// 判断当前选中组件下是否激活了开始菜单快捷方式条目。
+    #[must_use]
+    pub fn has_start_menu_shortcuts(&self) -> bool {
+        self.start_menu_shortcut_requirement().has_any()
+    }
+
+    /// 判断当前选中组件下是否激活了桌面快捷方式条目。
     #[must_use]
     pub fn has_desktop_shortcuts(&self) -> bool {
-        self.manifest.has_desktop_shortcuts()
+        self.desktop_shortcut_requirement().has_any()
+    }
+
+    /// 判断开始菜单快捷方式复选框是否因全为 `optional = false` 而锁定为强制勾选且禁用。
+    #[must_use]
+    pub fn is_start_menu_shortcut_locked(&self) -> bool {
+        self.start_menu_shortcut_requirement().is_locked_required()
+    }
+
+    /// 判断桌面快捷方式复选框是否因全为 `optional = false` 而锁定为强制勾选且禁用。
+    #[must_use]
+    pub fn is_desktop_shortcut_locked(&self) -> bool {
+        self.desktop_shortcut_requirement().is_locked_required()
     }
 
     /// 返回是否创建开始菜单快捷方式。
@@ -885,13 +940,21 @@ impl WizardViewModel {
         }
     }
 
-    /// 设置是否创建开始菜单快捷方式。
+    /// 设置是否创建开始菜单快捷方式（全必选锁定时拦截取消操作并维持 `true`）。
     pub fn set_create_start_menu_shortcuts(&mut self, enabled: bool) {
+        if !enabled && self.is_start_menu_shortcut_locked() {
+            self.create_start_menu_shortcuts = true;
+            return;
+        }
         self.create_start_menu_shortcuts = enabled;
     }
 
-    /// 设置是否创建桌面快捷方式。
+    /// 设置是否创建桌面快捷方式（全必选锁定时拦截取消操作并维持 `true`）。
     pub fn set_create_desktop_shortcuts(&mut self, enabled: bool) {
+        if !enabled && self.is_desktop_shortcut_locked() {
+            self.create_desktop_shortcuts = true;
+            return;
+        }
         self.create_desktop_shortcuts = enabled;
     }
 
@@ -918,23 +981,95 @@ impl WizardViewModel {
         }
     }
 
+    /// 构造 UAC 提权重启时透传给子进程的完整命令行参数列表（保证与 `RuntimeCliArgs` 无损对齐）。
+    #[must_use]
+    pub fn build_elevation_args(&self) -> Vec<String> {
+        // 附带 `--silent` 续装标志，确保提权子进程直接按向导已选参数续装而非重新弹出欢迎页。
+        let mut args = vec!["--silent".to_owned()];
+
+        match self.action {
+            InstallAction::Install => {}
+            InstallAction::Upgrade => args.push("--upgrade".to_owned()),
+            InstallAction::Repair => args.push("--repair".to_owned()),
+            InstallAction::Modify => args.push("--modify".to_owned()),
+            InstallAction::Uninstall => args.push("--uninstall".to_owned()),
+        }
+
+        let scope_arg = match self.scope {
+            InstallScope::PerUser => "user",
+            InstallScope::PerMachine => "machine",
+        };
+        args.push("--scope".to_owned());
+        args.push(scope_arg.to_owned());
+
+        if !self.install_dir.as_os_str().is_empty() {
+            args.push("--dir".to_owned());
+            args.push(self.install_dir.to_string_lossy().into_owned());
+        }
+
+        if self.action == InstallAction::Uninstall {
+            if !self.remove_cache {
+                args.push("--keep-cache".to_owned());
+            }
+            if self.remove_data {
+                args.push("--remove-data".to_owned());
+            }
+        } else {
+            let selected = self.selected_components();
+            if !selected.is_empty() {
+                args.push("--components".to_owned());
+                args.push(selected.join(","));
+            }
+
+            let effective_start_menu =
+                self.create_start_menu_shortcuts || self.is_start_menu_shortcut_locked();
+            args.push(if effective_start_menu {
+                "--start-menu-shortcut".to_owned()
+            } else {
+                "--no-start-menu-shortcut".to_owned()
+            });
+
+            let effective_desktop =
+                self.create_desktop_shortcuts || self.is_desktop_shortcut_locked();
+            args.push(if effective_desktop {
+                "--desktop-shortcut".to_owned()
+            } else {
+                "--no-desktop-shortcut".to_owned()
+            });
+
+            if !self.add_to_path {
+                args.push("--no-path".to_owned());
+            }
+        }
+
+        if self.close_running_processes {
+            args.push("--close-running".to_owned());
+        }
+
+        args
+    }
+
     /// 根据当前向导配置构造可直接提交给 `InstallEngine::execute` 的 `InstallRequest`。
     #[must_use]
     pub fn build_install_request(&self) -> InstallRequest {
+        let create_start_menu_shortcuts =
+            self.create_start_menu_shortcuts || self.is_start_menu_shortcut_locked();
+        let create_desktop_shortcuts =
+            self.create_desktop_shortcuts || self.is_desktop_shortcut_locked();
         InstallRequest {
             manifest: self.manifest.clone(),
             action: self.action,
             scope: self.scope,
             install_dir: Some(self.install_dir.clone()),
             selected_components: self.selected_components(),
-            create_start_menu_shortcuts: self.create_start_menu_shortcuts,
-            create_desktop_shortcuts: self.create_desktop_shortcuts,
+            create_start_menu_shortcuts,
+            create_desktop_shortcuts,
             add_to_path: self.add_to_path,
             allow_elevation: matches!(self.scope, InstallScope::PerMachine),
             allow_downgrade: false,
             dry_run: false,
             force: false,
-            elevation_args: Vec::new(),
+            elevation_args: self.build_elevation_args(),
             remove_cache: self.remove_cache,
             remove_data: self.remove_data,
             remove_categories: None,
@@ -1163,6 +1298,17 @@ impl WizardViewModel {
                 }
             }
         }
+        self.enforce_shortcut_invariants();
+    }
+
+    /// 强制维持全必选快捷方式（`optional = false`）的勾选状态。
+    fn enforce_shortcut_invariants(&mut self) {
+        if self.is_start_menu_shortcut_locked() {
+            self.create_start_menu_shortcuts = true;
+        }
+        if self.is_desktop_shortcut_locked() {
+            self.create_desktop_shortcuts = true;
+        }
     }
 
     /// 收集所有直接或间接依赖指定组件 ID 的组件集合。
@@ -1201,6 +1347,171 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", value / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// 仅供 `WizardViewModel::new` 读取环境变量与检测旧收据快捷方式磁盘实存的只读探针适配器。
+struct HostFsShortcutProbe;
+
+impl HostFsShortcutProbe {
+    /// 构造只读探针不支持写入操作的统一错误。
+    fn unsupported(operation: &str) -> InstallerError {
+        InstallerError::System {
+            operation: operation.to_owned(),
+            detail: "read-only shortcut probe does not perform system mutations".to_owned(),
+        }
+    }
+}
+
+impl SystemAdapter for HostFsShortcutProbe {
+    fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn available_disk_space(&self, _path: &Path) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn is_elevated(&self) -> bool {
+        false
+    }
+
+    fn relaunch_elevated(&self, _args: &[String]) -> Result<()> {
+        Err(Self::unsupported("relaunch_elevated"))
+    }
+
+    fn create_dir_all(&self, _path: &Path) -> Result<()> {
+        Err(Self::unsupported("create_dir_all"))
+    }
+
+    fn remove_dir(&self, _path: &Path) -> Result<()> {
+        Err(Self::unsupported("remove_dir"))
+    }
+
+    fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+        Err(Self::unsupported("remove_dir_all"))
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
+        Err(Self::unsupported("read_file"))
+    }
+
+    fn write_file(&self, _path: &Path, _content: &[u8]) -> Result<()> {
+        Err(Self::unsupported("write_file"))
+    }
+
+    fn copy_file(&self, _from: &Path, _to: &Path) -> Result<()> {
+        Err(Self::unsupported("copy_file"))
+    }
+
+    fn remove_file(&self, _path: &Path) -> Result<()> {
+        Err(Self::unsupported("remove_file"))
+    }
+
+    fn current_executable(&self) -> Result<PathBuf> {
+        Err(Self::unsupported("current_executable"))
+    }
+
+    fn read_registry(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+        _value_name: &str,
+    ) -> Result<Option<RegistryValue>> {
+        Ok(None)
+    }
+
+    fn write_registry(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+        _value_name: &str,
+        _value: &RegistryValue,
+    ) -> Result<()> {
+        Err(Self::unsupported("write_registry"))
+    }
+
+    fn delete_registry_value(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+        _value_name: &str,
+    ) -> Result<()> {
+        Err(Self::unsupported("delete_registry_value"))
+    }
+
+    fn delete_registry_key(
+        &self,
+        _hive: RegistryHive,
+        _scope: InstallScope,
+        _subkey: &str,
+    ) -> Result<()> {
+        Err(Self::unsupported("delete_registry_key"))
+    }
+
+    fn register_arp(&self, _entry: &ArpEntry) -> Result<()> {
+        Err(Self::unsupported("register_arp"))
+    }
+
+    fn unregister_arp(&self, _app_id: &str, _scope: InstallScope) -> Result<()> {
+        Err(Self::unsupported("unregister_arp"))
+    }
+
+    fn create_shortcut(&self, _req: &ShortcutRequest) -> Result<PathBuf> {
+        Err(Self::unsupported("create_shortcut"))
+    }
+
+    fn remove_shortcut(&self, _path: &Path) -> Result<()> {
+        Err(Self::unsupported("remove_shortcut"))
+    }
+
+    fn add_to_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
+        Err(Self::unsupported("add_to_path"))
+    }
+
+    fn remove_from_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
+        Err(Self::unsupported("remove_from_path"))
+    }
+
+    fn broadcast_environment_change(&self) -> Result<()> {
+        Err(Self::unsupported("broadcast_environment_change"))
+    }
+
+    fn register_file_association(&self, _req: &FileAssociationRequest) -> Result<()> {
+        Err(Self::unsupported("register_file_association"))
+    }
+
+    fn unregister_file_association(
+        &self,
+        _extension: &str,
+        _prog_id: &str,
+        _scope: InstallScope,
+    ) -> Result<()> {
+        Err(Self::unsupported("unregister_file_association"))
+    }
+
+    fn find_running_processes(&self, _names: &[String]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn run_command(
+        &self,
+        _program: &str,
+        _args: &[String],
+        _working_dir: Option<&Path>,
+    ) -> Result<CommandOutput> {
+        Err(Self::unsupported("run_command"))
     }
 }
 
@@ -1830,5 +2141,463 @@ mod tests {
             vm.uninstall_breakdown().expect("breakdown").skipped_entries,
             2
         );
+    }
+
+    /// 供视图模型单测使用的内存文件系统与平台根目录替身适配器。
+    struct MemoryShortcutProbe {
+        existing_paths: HashSet<PathBuf>,
+        desktop_roots: Vec<PathBuf>,
+        start_menu_roots: Vec<PathBuf>,
+    }
+
+    impl MemoryShortcutProbe {
+        fn new(
+            existing_paths: impl IntoIterator<Item = PathBuf>,
+            desktop_roots: Vec<PathBuf>,
+            start_menu_roots: Vec<PathBuf>,
+        ) -> Self {
+            Self {
+                existing_paths: existing_paths.into_iter().collect(),
+                desktop_roots,
+                start_menu_roots,
+            }
+        }
+    }
+
+    impl SystemAdapter for MemoryShortcutProbe {
+        fn env_var(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn available_disk_space(&self, _path: &Path) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn is_elevated(&self) -> bool {
+            false
+        }
+
+        fn relaunch_elevated(&self, _args: &[String]) -> Result<()> {
+            Ok(())
+        }
+
+        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_dir(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn path_exists(&self, path: &Path) -> bool {
+            self.existing_paths.contains(path)
+        }
+
+        fn is_dir(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn write_file(&self, _path: &Path, _content: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn copy_file(&self, _from: &Path, _to: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_file(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn current_executable(&self) -> Result<PathBuf> {
+            Ok(PathBuf::from("installer.exe"))
+        }
+
+        fn read_registry(
+            &self,
+            _hive: RegistryHive,
+            _scope: InstallScope,
+            _subkey: &str,
+            _value_name: &str,
+        ) -> Result<Option<RegistryValue>> {
+            Ok(None)
+        }
+
+        fn write_registry(
+            &self,
+            _hive: RegistryHive,
+            _scope: InstallScope,
+            _subkey: &str,
+            _value_name: &str,
+            _value: &RegistryValue,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete_registry_value(
+            &self,
+            _hive: RegistryHive,
+            _scope: InstallScope,
+            _subkey: &str,
+            _value_name: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete_registry_key(
+            &self,
+            _hive: RegistryHive,
+            _scope: InstallScope,
+            _subkey: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn register_arp(&self, _entry: &ArpEntry) -> Result<()> {
+            Ok(())
+        }
+
+        fn unregister_arp(&self, _app_id: &str, _scope: InstallScope) -> Result<()> {
+            Ok(())
+        }
+
+        fn create_shortcut(&self, _req: &ShortcutRequest) -> Result<PathBuf> {
+            Ok(PathBuf::new())
+        }
+
+        fn remove_shortcut(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn start_menu_roots(&self, _scope: InstallScope) -> Vec<PathBuf> {
+            self.start_menu_roots.clone()
+        }
+
+        fn desktop_roots(&self, _scope: InstallScope) -> Vec<PathBuf> {
+            self.desktop_roots.clone()
+        }
+
+        fn add_to_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn remove_from_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn broadcast_environment_change(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn register_file_association(&self, _req: &FileAssociationRequest) -> Result<()> {
+            Ok(())
+        }
+
+        fn unregister_file_association(
+            &self,
+            _extension: &str,
+            _prog_id: &str,
+            _scope: InstallScope,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn find_running_processes(&self, _names: &[String]) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[String],
+            _working_dir: Option<&Path>,
+        ) -> Result<CommandOutput> {
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn make_shortcut(
+        name: &str,
+        location: unbound_installer_core::ShortcutLocation,
+        default_enabled: bool,
+        optional: bool,
+        component: Option<&str>,
+    ) -> unbound_installer_core::ShortcutSpec {
+        unbound_installer_core::ShortcutSpec {
+            name: name.to_owned(),
+            target: "demo.exe".to_owned(),
+            arguments: None,
+            description: None,
+            icon: None,
+            icon_index: 0,
+            working_dir: None,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location,
+            component: component.map(ToOwned::to_owned),
+            default_enabled,
+            optional,
+        }
+    }
+
+    #[test]
+    fn upgrade_and_modify_inherit_shortcut_non_resurrection_and_legacy_gui_defaults() {
+        use semver::Version;
+        use unbound_installer_core::ShortcutLocation;
+
+        let desktop_root = PathBuf::from("C:/Users/Alice/Desktop");
+        let start_root =
+            PathBuf::from("C:/Users/Alice/AppData/Roaming/Microsoft/Windows/Start Menu/Programs");
+        let desktop_lnk = desktop_root.join("Demo.lnk");
+        let start_lnk = start_root.join("Demo").join("Demo.lnk");
+
+        let mut manifest = sample_manifest(false);
+        manifest.shortcuts = vec![
+            make_shortcut(
+                "Demo",
+                ShortcutLocation::StartMenuProgramFolder,
+                true,
+                true,
+                None,
+            ),
+            make_shortcut("Demo", ShortcutLocation::Desktop, true, true, None),
+        ];
+
+        // 1) 磁盘上桌面与开始菜单快捷方式均存在：Upgrade 继承 true/true。
+        let mut receipt_both = sample_receipt("1.0.0");
+        receipt_both.shortcuts = vec![start_lnk.clone(), desktop_lnk.clone()];
+        receipt_both.shortcut_locations_offered = vec![
+            ShortcutLocation::StartMenuProgramFolder,
+            ShortcutLocation::Desktop,
+        ];
+        let probe_present = MemoryShortcutProbe::new(
+            [start_lnk.clone(), desktop_lnk.clone()],
+            vec![desktop_root.clone()],
+            vec![start_root.clone()],
+        );
+        let vm_present = WizardViewModel::new_with_system(
+            manifest.clone(),
+            ExistingInstallState::UpgradeAvailable {
+                current: Version::new(1, 0, 0),
+                target: Version::new(1, 2, 0),
+                receipt: Box::new(receipt_both.clone()),
+            },
+            "C:/Demo",
+            &probe_present,
+        );
+        assert!(vm_present.create_start_menu_shortcuts());
+        assert!(vm_present.create_desktop_shortcuts());
+
+        // 2) 用户手动删除了桌面图标（磁盘缺失）：Upgrade/Modify 严禁复活桌面快捷方式。
+        let probe_deleted_desktop = MemoryShortcutProbe::new(
+            [start_lnk.clone()],
+            vec![desktop_root.clone()],
+            vec![start_root.clone()],
+        );
+        let vm_upgrade_deleted = WizardViewModel::new_with_system(
+            manifest.clone(),
+            ExistingInstallState::UpgradeAvailable {
+                current: Version::new(1, 0, 0),
+                target: Version::new(1, 2, 0),
+                receipt: Box::new(receipt_both.clone()),
+            },
+            "C:/Demo",
+            &probe_deleted_desktop,
+        );
+        assert!(vm_upgrade_deleted.create_start_menu_shortcuts());
+        assert!(!vm_upgrade_deleted.create_desktop_shortcuts());
+
+        let mut vm_modify_deleted = WizardViewModel::new_with_system(
+            manifest.clone(),
+            ExistingInstallState::SameVersion {
+                version: Version::new(1, 2, 0),
+                receipt: Box::new(receipt_both),
+            },
+            "C:/Demo",
+            &probe_deleted_desktop,
+        );
+        vm_modify_deleted.select_maintenance_action(InstallAction::Modify);
+        assert!(vm_modify_deleted.create_start_menu_shortcuts());
+        assert!(!vm_modify_deleted.create_desktop_shortcuts());
+
+        // 3) 旧收据 offered 已包含 Desktop 但 shortcuts 无桌面路径（上次主动取消）：继承 false。
+        let mut receipt_opted_out = sample_receipt("1.0.0");
+        receipt_opted_out.shortcuts = vec![start_lnk.clone()];
+        receipt_opted_out.shortcut_locations_offered = vec![
+            ShortcutLocation::StartMenuProgramFolder,
+            ShortcutLocation::Desktop,
+        ];
+        let vm_opted_out = WizardViewModel::new_with_system(
+            manifest.clone(),
+            ExistingInstallState::UpgradeAvailable {
+                current: Version::new(1, 0, 0),
+                target: Version::new(1, 2, 0),
+                receipt: Box::new(receipt_opted_out),
+            },
+            "C:/Demo",
+            &probe_deleted_desktop,
+        );
+        assert!(vm_opted_out.create_start_menu_shortcuts());
+        assert!(!vm_opted_out.create_desktop_shortcuts());
+
+        // 4) 历史旧收据（shortcut_locations_offered 为空且无桌面路径）：GUI Interactive 模式默认勾选可控。
+        let mut receipt_legacy = sample_receipt("1.0.0");
+        receipt_legacy.shortcuts = vec![start_lnk];
+        receipt_legacy.shortcut_locations_offered = Vec::new();
+        let mut vm_legacy = WizardViewModel::new_with_system(
+            manifest,
+            ExistingInstallState::UpgradeAvailable {
+                current: Version::new(1, 0, 0),
+                target: Version::new(1, 2, 0),
+                receipt: Box::new(receipt_legacy),
+            },
+            "C:/Demo",
+            &probe_deleted_desktop,
+        );
+        assert!(vm_legacy.create_start_menu_shortcuts());
+        assert!(vm_legacy.create_desktop_shortcuts());
+        // 用户可在 GUI 中主动取消勾选。
+        vm_legacy.set_create_desktop_shortcuts(false);
+        assert!(!vm_legacy.create_desktop_shortcuts());
+    }
+
+    #[test]
+    fn required_shortcuts_lock_checkbox_and_mixed_only_controls_optional() {
+        use unbound_installer_core::ShortcutLocation;
+
+        let mut manifest = sample_manifest(false);
+        manifest.shortcuts = vec![
+            // 开始菜单：必选 + 可选混合（可选绑定在 cli 组件上）。
+            make_shortcut(
+                "Demo Core",
+                ShortcutLocation::StartMenuProgramFolder,
+                true,
+                false,
+                Some("core"),
+            ),
+            make_shortcut(
+                "Demo CLI",
+                ShortcutLocation::StartMenuProgramFolder,
+                true,
+                true,
+                Some("cli"),
+            ),
+            // 桌面：全部为必选（optional = false）。
+            make_shortcut("Demo", ShortcutLocation::Desktop, false, false, None),
+        ];
+
+        let mut vm = WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "C:/Demo");
+        // 先勾选可选组件 cli，使开始菜单同时激活必选 core 与可选 cli 条目（Mixed）。
+        assert!(vm.toggle_component("cli"));
+        assert_eq!(
+            vm.start_menu_shortcut_requirement(),
+            ShortcutRequirement::Mixed
+        );
+        assert!(!vm.is_start_menu_shortcut_locked());
+        assert_eq!(
+            vm.desktop_shortcut_requirement(),
+            ShortcutRequirement::AllRequired
+        );
+        assert!(vm.is_desktop_shortcut_locked());
+        assert!(vm.create_desktop_shortcuts());
+
+        // 尝试取消全必选桌面快捷方式应被拦截。
+        vm.set_create_desktop_shortcuts(false);
+        assert!(vm.create_desktop_shortcuts());
+
+        // 混合开始菜单允许取消勾选（仅控制可选条目）。
+        vm.set_create_start_menu_shortcuts(false);
+        assert!(!vm.create_start_menu_shortcuts());
+        let req = vm.build_install_request();
+        assert!(!req.create_start_menu_shortcuts);
+        assert!(req.create_desktop_shortcuts);
+
+        // 取消勾选 cli 可选组件后，开始菜单仅剩必选核心条目，应自动升级为 AllRequired 并拉回 true。
+        assert!(vm.toggle_component("cli"));
+        assert_eq!(
+            vm.start_menu_shortcut_requirement(),
+            ShortcutRequirement::AllRequired
+        );
+        assert!(vm.is_start_menu_shortcut_locked());
+        assert!(vm.create_start_menu_shortcuts());
+        vm.set_create_start_menu_shortcuts(false);
+        assert!(vm.create_start_menu_shortcuts());
+    }
+
+    #[test]
+    fn build_install_request_populates_full_elevation_args_roundtrip() {
+        use unbound_installer_core::{RuntimeCliArgs, ShortcutLocation};
+
+        let mut manifest = sample_manifest(false);
+        manifest.shortcuts = vec![
+            make_shortcut(
+                "Demo",
+                ShortcutLocation::StartMenuProgramFolder,
+                true,
+                true,
+                None,
+            ),
+            make_shortcut("Demo", ShortcutLocation::Desktop, true, true, None),
+        ];
+
+        let mut vm = WizardViewModel::new(manifest, ExistingInstallState::NotInstalled, "C:/Demo");
+        vm.set_scope(InstallScope::PerMachine, "C:/Program Files/Unbound Demo");
+        vm.set_install_dir("D:/Apps/Unbound Demo");
+        assert!(vm.toggle_component("shell-ext"));
+        vm.set_create_start_menu_shortcuts(true);
+        vm.set_create_desktop_shortcuts(false);
+        vm.set_add_to_path(false);
+        vm.apply_initial_action(InstallAction::Upgrade);
+        vm.finish_error_with_processes("running", false, vec!["demo.exe".to_owned()]);
+        assert!(vm.retry_with_close_running());
+
+        let req = vm.build_install_request();
+        assert!(req.allow_elevation);
+        assert!(!req.elevation_args.is_empty());
+
+        let parsed = RuntimeCliArgs::parse_args(&req.elevation_args)
+            .expect("elevation_args must parse cleanly with RuntimeCliArgs");
+        assert!(parsed.silent);
+        assert_eq!(parsed.action, Some(InstallAction::Upgrade));
+        assert_eq!(parsed.scope, Some(InstallScope::PerMachine));
+        assert_eq!(parsed.dir, Some(PathBuf::from("D:/Apps/Unbound Demo")));
+        assert_eq!(
+            parsed.components,
+            Some(vec![
+                "core".to_owned(),
+                "cli".to_owned(),
+                "shell-ext".to_owned(),
+            ])
+        );
+        assert_eq!(parsed.start_menu_shortcut, Some(true));
+        assert_eq!(parsed.desktop_shortcut, Some(false));
+        assert!(parsed.no_path);
+        assert!(parsed.close_running);
+
+        // 卸载场景：透传 --uninstall / --keep-cache / --remove-data。
+        vm.apply_initial_action(InstallAction::Uninstall);
+        vm.set_remove_cache(false);
+        vm.set_remove_data(true);
+        let uninstall_req = vm.build_install_request();
+        let parsed_uninstall = RuntimeCliArgs::parse_args(&uninstall_req.elevation_args)
+            .expect("uninstall elevation_args must parse cleanly");
+        assert!(parsed_uninstall.silent);
+        assert_eq!(parsed_uninstall.action, Some(InstallAction::Uninstall));
+        assert!(parsed_uninstall.keep_cache);
+        assert!(parsed_uninstall.remove_data);
     }
 }
