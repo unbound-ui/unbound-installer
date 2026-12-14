@@ -4,8 +4,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "gui")]
-use std::process::Command;
-#[cfg(feature = "gui")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -911,12 +909,18 @@ fn prepare_gui_launch_config_with_options(
         engine.resolve_install_dir(&manifest_resolver, scope, None)
     });
 
+    let sys_launch = Arc::clone(&ctx.sys);
     let executable = ctx.manifest.app.executable.clone();
+    let launch_log_path = ctx.args.log.clone();
     let on_launch_app: LaunchAppFn = Arc::new(move |outcome| {
         let exe_path = outcome.install_dir.join(&executable);
-        let _ = Command::new(&exe_path)
-            .current_dir(&outcome.install_dir)
-            .spawn();
+        if let Err(err) = sys_launch.launch_application(&exe_path, &outcome.install_dir) {
+            let line = format!("Warning: failed to launch '{}': {err}", exe_path.display());
+            eprintln!("{line}");
+            if let Some(log_path) = &launch_log_path {
+                let _ = append_log_line(log_path, &line);
+            }
+        }
     });
 
     let sys_scanner = Arc::clone(&ctx.sys);
@@ -1784,5 +1788,105 @@ mod tests {
             .expect("build silent upgrade for legacy receipt");
         assert!(!req_legacy.create_desktop_shortcuts);
         assert!(req_legacy.create_start_menu_shortcuts);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn gui_on_launch_app_delegates_to_system_adapter_and_logs_failures() {
+        use std::path::PathBuf;
+
+        use tempfile::TempDir;
+        use unbound_installer_core::{
+            AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, InstallConfig, InstallOutcome,
+            InstallScope, InstallerManifest, SystemAdapter, ThemeSpec,
+        };
+
+        use super::prepare_gui_launch_config;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let log_file = tmp.path().join("launch.log");
+        let install_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/LaunchDemo");
+
+        let manifest = InstallerManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app: AppMetadata {
+                id: "com.unbound.launch-demo".to_owned(),
+                name: "Launch Demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                publisher: "Unbound".to_owned(),
+                description: None,
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: None,
+                executable: "bin/demo.exe".to_owned(),
+                icon: None,
+                version_probe_args: Vec::new(),
+            },
+            install: InstallConfig::default(),
+            components: vec![ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 1024,
+                depends_on: Vec::new(),
+                payload_prefix: String::new(),
+                parent: None,
+            }],
+            storage_paths: Vec::new(),
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        };
+
+        let mock = Arc::new(MockSystemAdapter::new());
+        let sys_dyn: Arc<dyn SystemAdapter> = mock.clone();
+        let args = RuntimeCliArgs {
+            log: Some(log_file.clone()),
+            ..RuntimeCliArgs::default()
+        };
+
+        let cfg = prepare_gui_launch_config(&args, sys_dyn, manifest, None, None)
+            .expect("prepare gui launch config");
+        let on_launch = cfg.on_launch_app.expect("on_launch_app should be wired");
+
+        let outcome = InstallOutcome {
+            action: InstallAction::Install,
+            install_dir: install_dir.clone(),
+            scope: InstallScope::PerUser,
+            dry_run: false,
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("bin/demo.exe")],
+            removed_files: Vec::new(),
+            receipt: None,
+            warnings: Vec::new(),
+        };
+
+        // 正常路径应经 SystemAdapter::launch_application 传入完整可执行路径与安装目录。
+        on_launch(&outcome);
+        assert_eq!(
+            mock.launched_applications(),
+            vec![(
+                PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/LaunchDemo/bin/demo.exe"),
+                PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/LaunchDemo"),
+            )]
+        );
+        assert!(
+            !log_file.exists(),
+            "successful launch should not emit warning log"
+        );
+
+        // 失败路径不应静默吞错，应将告警写入指定日志文件。
+        mock.inject_fail_on_launch_application();
+        on_launch(&outcome);
+        let logged = std::fs::read_to_string(&log_file).expect("failure should be logged");
+        assert!(logged.contains("Warning: failed to launch"));
+        assert!(logged.contains("demo.exe"));
+        assert!(logged.contains("injected launch_application failure"));
     }
 }

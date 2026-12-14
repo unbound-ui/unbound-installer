@@ -3184,4 +3184,136 @@ mod tests {
                 .create_start_menu_shortcuts()
         );
     }
+
+    #[test]
+    fn headless_complete_page_finish_respects_launch_checkbox_state() {
+        let expected_dir = PathBuf::from("/opt/unbound-wizard-launch");
+
+        // 1. 默认勾选状态下点击 BTN_FINISH 应触发 on_launch_app 并传入正确安装目录。
+        let launched_checked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let launched_checked_cb = Arc::clone(&launched_checked);
+        let dir_for_worker = expected_dir.clone();
+        let worker_checked: InstallWorkerFn = Arc::new(move |req, _sink, _cancel, done| {
+            done(WorkerCompletion::Succeeded(Box::new(InstallOutcome {
+                action: req.action,
+                install_dir: dir_for_worker.clone(),
+                scope: req.scope,
+                dry_run: false,
+                installed_components: req.selected_components,
+                installed_files: vec![dir_for_worker.join("wizard.exe")],
+                removed_files: Vec::new(),
+                receipt: None,
+                warnings: Vec::new(),
+            })));
+        });
+
+        let mut cfg_checked =
+            test_config(test_manifest(false, ThemeSpec::default()), worker_checked);
+        cfg_checked.default_dir = expected_dir.clone();
+        cfg_checked.on_launch_app = Some(Arc::new(move |outcome| {
+            launched_checked_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(outcome.install_dir.clone());
+        }));
+
+        let (app_checked, _) = InstallerApp::new(cfg_checked);
+        let mut harness = HeadlessTestHarness::new(
+            app_checked.with_language(Language::En),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        let _ = harness.step_frame(1.0 / 60.0);
+        click_widget(&mut harness, keys::BTN_NEXT); // Options
+        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+
+        for _ in 0..100 {
+            let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
+                id: EVT_DRAIN_QUEUE,
+                payload: String::new(),
+            });
+            let _ = harness.step_frame(1.0 / 60.0);
+            if harness.runtime().state().view_model().page() == WizardPage::Complete {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::Complete
+        );
+        assert!(harness.runtime().state().view_model().launch_after_finish());
+        click_widget(&mut harness, keys::BTN_FINISH);
+        assert_eq!(
+            *launched_checked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![expected_dir.clone()]
+        );
+
+        // 2. 取消勾选后点击 BTN_FINISH 不应触发 on_launch_app 回调。
+        let launched_unchecked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let launched_unchecked_cb = Arc::clone(&launched_unchecked);
+        let dir_for_worker2 = expected_dir.clone();
+        let worker_unchecked: InstallWorkerFn = Arc::new(move |req, _sink, _cancel, done| {
+            done(WorkerCompletion::Succeeded(Box::new(InstallOutcome {
+                action: req.action,
+                install_dir: dir_for_worker2.clone(),
+                scope: req.scope,
+                dry_run: false,
+                installed_components: req.selected_components,
+                installed_files: vec![dir_for_worker2.join("wizard.exe")],
+                removed_files: Vec::new(),
+                receipt: None,
+                warnings: Vec::new(),
+            })));
+        });
+
+        let mut cfg_unchecked =
+            test_config(test_manifest(false, ThemeSpec::default()), worker_unchecked);
+        cfg_unchecked.default_dir = expected_dir;
+        cfg_unchecked.on_launch_app = Some(Arc::new(move |outcome| {
+            launched_unchecked_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(outcome.install_dir.clone());
+        }));
+
+        let (app_unchecked, _) = InstallerApp::new(cfg_unchecked);
+        let mut harness2 = HeadlessTestHarness::new(
+            app_unchecked.with_language(Language::En),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        let _ = harness2.step_frame(1.0 / 60.0);
+        click_widget(&mut harness2, keys::BTN_NEXT); // Options
+        click_widget(&mut harness2, keys::BTN_NEXT); // Installing
+
+        for _ in 0..100 {
+            let _ = harness2.runtime_mut().dispatch(AppEvent::Custom {
+                id: EVT_DRAIN_QUEUE,
+                payload: String::new(),
+            });
+            let _ = harness2.step_frame(1.0 / 60.0);
+            if harness2.runtime().state().view_model().page() == WizardPage::Complete {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            harness2.runtime().state().view_model().page(),
+            WizardPage::Complete
+        );
+        click_widget(&mut harness2, keys::CHECK_LAUNCH);
+        assert!(!harness2.runtime().state().view_model().launch_after_finish());
+        click_widget(&mut harness2, keys::BTN_FINISH);
+        assert!(
+            launched_unchecked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
 }

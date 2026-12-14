@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -745,6 +745,20 @@ impl SystemAdapter for NativeSystemAdapter {
         Ok(())
     }
 
+    fn launch_application(&self, exe_path: &Path, working_dir: &Path) -> Result<()> {
+        Command::new(exe_path)
+            .current_dir(working_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| InstallerError::System {
+                operation: "launch_application".to_owned(),
+                detail: format!("failed to launch '{}': {err}", exe_path.display()),
+            })?;
+        Ok(())
+    }
+
     fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
         if exe_path.exists() {
             fs::remove_file(exe_path)?;
@@ -778,7 +792,6 @@ impl SystemAdapter for NativeSystemAdapter {
         timeout_ms: u64,
     ) -> Result<Option<String>> {
         use std::io::Read as _;
-        use std::process::Stdio;
         use std::time::{Duration, Instant};
 
         let Ok(mut child) = Command::new(exe_path)
@@ -2054,5 +2067,46 @@ mod tests {
                 sys_apps.to_string_lossy().into_owned(),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_launch_application_sets_working_dir_and_reports_spawn_error() {
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let work_dir = tmp.path().join("work_dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let marker = tmp.path().join("cwd_marker.txt");
+        let bin_dir = tmp.path().join("bin");
+        let script = write_executable_script(
+            &bin_dir,
+            "launch_probe.sh",
+            &format!("#!/bin/sh\npwd > \"{}\"\n", marker.display()),
+        );
+
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"));
+        adapter
+            .launch_application(&script, &work_dir)
+            .expect("launch_application should spawn executable script");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !marker.exists() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let recorded = fs::read_to_string(&marker).expect("script should write cwd marker");
+        let recorded_path = fs::canonicalize(recorded.trim()).expect("canonicalize recorded cwd");
+        let expected_path = fs::canonicalize(&work_dir).expect("canonicalize expected cwd");
+        assert_eq!(recorded_path, expected_path);
+
+        let missing = tmp.path().join("nonexistent_binary");
+        let err = adapter
+            .launch_application(&missing, &work_dir)
+            .expect_err("missing binary should return InstallerError::System");
+        assert!(matches!(
+            err,
+            InstallerError::System { ref operation, .. } if operation == "launch_application"
+        ));
     }
 }

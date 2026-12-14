@@ -385,6 +385,12 @@ pub trait SystemAdapter: Send + Sync {
         Ok(())
     }
 
+    /// 启动已安装的目标应用程序（Windows 经 Shell `"open"` 动词拉起以支持 `requireAdministrator` 自动 UAC 提权）。
+    fn launch_application(&self, exe_path: &Path, working_dir: &Path) -> Result<()> {
+        let _ = (exe_path, working_dir);
+        Ok(())
+    }
+
     /// 安排当前位于临时目录中的接力/孤儿卸载器进程在自身退出后彻底自删。
     fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
         let _ = exe_path;
