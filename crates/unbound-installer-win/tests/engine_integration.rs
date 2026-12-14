@@ -1968,3 +1968,229 @@ fn detect_existing_install_falls_back_to_newer_arp_display_version() {
         other => panic!("expected DowngradeDetected(0.1.31 -> 0.1.30), got {other:?}"),
     }
 }
+
+#[test]
+fn shortcut_create_preserves_aumid_icon_index_working_dir_and_refreshes_cache() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let mut manifest = build_sample_manifest("1.0.0");
+    // 桌面快捷方式保留默认派生 AUMID，设置非零 icon_index 与自定义 working_dir。
+    manifest.shortcuts[0].icon_index = 2;
+    manifest.shortcuts[0].working_dir = Some("{install_dir}/bin".to_owned());
+    manifest.shortcuts[0].app_user_model_id = None;
+    // 开始菜单快捷方式显式配置自定义 AUMID 与 icon_index。
+    manifest.shortcuts[1].icon_index = 3;
+    manifest.shortcuts[1].app_user_model_id = Some("Unbound.Demo.StartMenu".to_owned());
+
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+    let outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let shortcuts = sys.shortcuts();
+    let desktop = shortcuts
+        .values()
+        .find(|s| s.location == ShortcutLocation::Desktop)
+        .expect("desktop shortcut should exist");
+    assert_eq!(desktop.icon_index, 2);
+    assert_eq!(desktop.working_dir, outcome.install_dir.join("bin"));
+    assert_eq!(
+        desktop.app_user_model_id.as_deref(),
+        Some("com.unbound.demo")
+    );
+
+    let start_menu = shortcuts
+        .values()
+        .find(|s| s.location == ShortcutLocation::StartMenuProgramFolder)
+        .expect("start menu shortcut should exist");
+    assert_eq!(start_menu.icon_index, 3);
+    assert_eq!(
+        start_menu.app_user_model_id.as_deref(),
+        Some("Unbound.Demo.StartMenu")
+    );
+    assert_eq!(sys.shortcut_cache_refreshes(), vec![InstallScope::PerUser]);
+
+    // 卸载后应再次触发快捷方式缓存刷新。
+    engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall should succeed");
+    assert_eq!(
+        sys.shortcut_cache_refreshes(),
+        vec![InstallScope::PerUser, InstallScope::PerUser]
+    );
+}
+
+#[test]
+fn upgrade_shortcut_overwrite_rolls_back_previous_shortcut_on_failure() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+
+    let v1_manifest = build_sample_manifest("1.0.0");
+    let v1_payload = InMemoryPayload::new(v1_manifest.clone(), build_v1_payload_files(), &sys);
+    engine
+        .execute(
+            InstallRequest::for_manifest(v1_manifest, InstallAction::Install),
+            Some(&v1_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v1 install should succeed");
+
+    let desktop_lnk = sys
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::Desktop)
+        .map(|(p, _)| p.clone())
+        .expect("v1 desktop shortcut should exist");
+    let v1_bytes = sys
+        .read_file(&desktop_lnk)
+        .expect("v1 shortcut bytes should exist");
+
+    // 升级到 v2 修改桌面快捷方式参数、图标索引与 AUMID，并在 ARP 阶段注入失败触发回滚。
+    let mut v2_manifest = build_sample_manifest("2.0.0");
+    v2_manifest.shortcuts[0].arguments = Some("--v2-updated".to_owned());
+    v2_manifest.shortcuts[0].icon_index = 4;
+    v2_manifest.shortcuts[0].app_user_model_id = Some("Unbound.Demo.V2".to_owned());
+    let v2_payload = InMemoryPayload::new(v2_manifest.clone(), build_v2_payload_files(), &sys);
+    sys.inject_fail_on_arp();
+
+    let err = engine
+        .execute(
+            InstallRequest::for_manifest(v2_manifest, InstallAction::Upgrade),
+            Some(&v2_payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect_err("upgrade should fail on injected ARP fault");
+    assert!(matches!(
+        err,
+        InstallerError::System { ref operation, .. } if operation == "register_arp"
+    ));
+
+    // 回滚后原桌面 `.lnk` 字节内容必须完整复原为 v1 状态。
+    let restored_bytes = sys
+        .read_file(&desktop_lnk)
+        .expect("v1 shortcut bytes should be restored after rollback");
+    assert_eq!(restored_bytes, v1_bytes);
+}
+
+#[test]
+fn per_user_cross_account_elevation_emits_diagnostic_warning() {
+    let sys = MockSystemAdapter::new();
+    let expected_warning =
+        "Per-user installation is running elevated under a different Windows account".to_owned();
+    sys.set_cross_account_elevation_warning(Some(expected_warning.clone()));
+
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("per-user install should succeed with warning");
+
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains(&expected_warning)),
+        "expected cross-account elevation warning in {:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
+fn locked_shortcut_removal_falls_back_to_reboot_delete_or_warns() {
+    // 场景 1：允许登记重启删除时，锁定的快捷方式应进入 reboot_delete_paths 且卸载成功。
+    let sys_reboot = MockSystemAdapter::new();
+    let engine_reboot = InstallEngine::new(&sys_reboot);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys_reboot);
+    engine_reboot
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let desktop_lnk = sys_reboot
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::Desktop)
+        .map(|(p, _)| p.clone())
+        .expect("desktop shortcut should exist");
+    sys_reboot.add_locked_path(&desktop_lnk);
+
+    let uninst_reboot = engine_reboot
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Uninstall),
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall should succeed with reboot fallback");
+    assert!(
+        sys_reboot
+            .reboot_delete_paths()
+            .iter()
+            .any(|p| p == &desktop_lnk),
+        "locked shortcut should be scheduled for reboot deletion"
+    );
+    assert!(uninst_reboot.warnings.is_empty());
+
+    // 场景 2：无管理员权限登记重启删除时，卸载不中断并记录告警。
+    let sys_warn = MockSystemAdapter::new();
+    let engine_warn = InstallEngine::new(&sys_warn);
+    let payload_warn = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys_warn);
+    engine_warn
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload_warn),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let desktop_lnk_warn = sys_warn
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::Desktop)
+        .map(|(p, _)| p.clone())
+        .expect("desktop shortcut should exist");
+    sys_warn.add_locked_path(&desktop_lnk_warn);
+    sys_warn.set_reboot_delete_access_denied(true);
+
+    let uninst_warn = engine_warn
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall should succeed with warning when reboot delete denied");
+    assert!(
+        uninst_warn
+            .warnings
+            .iter()
+            .any(|w| w.contains("failed to remove shortcut")),
+        "expected shortcut removal warning, got {:?}",
+        uninst_warn.warnings
+    );
+}

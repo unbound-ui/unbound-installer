@@ -12,17 +12,24 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use unbound_installer_core::{
     ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter, is_safe_cleanup_path,
+    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter, derive_default_aumid,
+    is_safe_cleanup_path,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NOT_SAME_DEVICE,
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, RPC_E_CHANGED_MODE,
     WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    EqualSid, GetTokenInformation, TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenLinkedToken, TokenUser,
+};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
@@ -30,6 +37,7 @@ use windows::Win32::Storage::FileSystem::{
     INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
     OPEN_EXISTING, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW, SetFileInformationByHandle,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -44,19 +52,25 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
     RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSQuerySessionInformationW,
+    WTSUserName,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_Programs,
     FOLDERID_PublicDesktop, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
-    SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
+    SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{HRESULT, Interface, PCWSTR, PWSTR, w};
 
 /// 用户级环境变量注册表子键路径。
 const USER_ENV_SUBKEY: &str = "Environment";
@@ -75,6 +89,9 @@ const BROADCAST_TIMEOUT_MS: u32 = 5_000;
 
 /// 注册表读取遇 `ERROR_MORE_DATA`（并发写入扩容）时的最大重试次数。
 const MAX_REGISTRY_READ_RETRIES: usize = 8;
+
+/// 快捷方式写入/删除遇 OneDrive 同步锁或杀软短暂占用时的指数退避重试间隔（毫秒）。
+const SHORTCUT_IO_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 400, 800];
 
 /// Windows 平台原生 [`SystemAdapter`] 实现，直接集成真实 Win32 API。
 #[derive(Debug, Default, Clone, Copy)]
@@ -713,6 +730,7 @@ impl SystemAdapter for WindowsSystemAdapter {
         fs::create_dir_all(&dir)?;
 
         let lnk_path = dir.join(format!("{}.lnk", req.name));
+        let existed_before = lnk_path.exists();
         let target_wide = path_to_wide_null(&req.target);
         let working_dir_wide = path_to_wide_null(&req.working_dir);
         let lnk_wide = path_to_wide_null(&lnk_path);
@@ -759,10 +777,38 @@ impl SystemAdapter for WindowsSystemAdapter {
             if let Some(icon) = &req.icon {
                 let icon_wide = path_to_wide_null(icon);
                 shell_link
-                    .SetIconLocation(PCWSTR(icon_wide.as_ptr()), 0)
+                    .SetIconLocation(PCWSTR(icon_wide.as_ptr()), req.icon_index)
                     .map_err(|err| {
                         sys_err("create_shortcut", format!("SetIconLocation failed: {err}"))
                     })?;
+            }
+        }
+
+        // 在保存前经 IPropertyStore 写入 System.AppUserModel.ID，支持 Win10/11 Toast 通知与任务栏分组。
+        if let Some(aumid) = resolve_effective_aumid(req) {
+            let property_store: IPropertyStore = shell_link.cast().map_err(|err| {
+                sys_err(
+                    "create_shortcut",
+                    format!("QueryInterface(IPropertyStore) failed: {err}"),
+                )
+            })?;
+            let prop_value = PROPVARIANT::from(aumid.as_str());
+            // SAFETY: `PKEY_AppUserModel_ID` 与 `prop_value` 在调用期间有效，`PROPVARIANT` 离开作用域自动释放。
+            unsafe {
+                property_store
+                    .SetValue(&PKEY_AppUserModel_ID, &prop_value)
+                    .map_err(|err| {
+                        sys_err(
+                            "create_shortcut",
+                            format!("IPropertyStore::SetValue(PKEY_AppUserModel_ID) failed: {err}"),
+                        )
+                    })?;
+                property_store.Commit().map_err(|err| {
+                    sys_err(
+                        "create_shortcut",
+                        format!("IPropertyStore::Commit failed: {err}"),
+                    )
+                })?;
             }
         }
 
@@ -773,25 +819,175 @@ impl SystemAdapter for WindowsSystemAdapter {
             )
         })?;
 
-        // SAFETY: `lnk_wide` 为以 NUL 结尾的有效目标文件路径。
-        unsafe { persist_file.Save(PCWSTR(lnk_wide.as_ptr()), true) }.map_err(|err| {
-            sys_err(
+        // 保存 `.lnk` 前清除只读位并实施短退避重试，抵抗 OneDrive 同步与杀毒软件瞬时占用。
+        let mut last_err = None;
+        for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
+            if lnk_path.exists() {
+                clear_readonly_attribute(&lnk_path);
+            }
+            // SAFETY: `lnk_wide` 为以 NUL 结尾的有效目标文件路径。
+            match unsafe { persist_file.Save(PCWSTR(lnk_wide.as_ptr()), true) } {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = is_retryable_hresult(err.code());
+                    last_err = Some(err);
+                    if retryable && let Some(&delay_ms) = SHORTCUT_IO_RETRY_DELAYS_MS.get(attempt) {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(sys_err(
                 "create_shortcut",
                 format!(
                     "IPersistFile::Save failed for '{}': {err}",
                     lnk_path.display()
                 ),
-            )
-        })?;
+            ));
+        }
+
+        let change_event = if existed_before {
+            SHCNE_UPDATEITEM
+        } else {
+            SHCNE_CREATE
+        };
+        notify_shortcut_shell_change(&lnk_path, change_event);
 
         Ok(lnk_path)
     }
 
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            fs::remove_file(path)?;
+        if !path.exists() {
+            return Ok(());
+        }
+
+        let mut last_err = None;
+        for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
+            clear_readonly_attribute(path);
+            match fs::remove_file(path) {
+                Ok(()) => {
+                    notify_shortcut_shell_change(path, SHCNE_DELETE);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    notify_shortcut_shell_change(path, SHCNE_DELETE);
+                    return Ok(());
+                }
+                Err(err) => {
+                    let retryable = is_retryable_io_error(&err);
+                    last_err = Some(err);
+                    if retryable && let Some(&delay_ms) = SHORTCUT_IO_RETRY_DELAYS_MS.get(attempt) {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            if is_retryable_io_error(&err) && self.schedule_delete_on_reboot(path).unwrap_or(false)
+            {
+                notify_shortcut_shell_change(path, SHCNE_DELETE);
+                return Ok(());
+            }
+            return Err(err.into());
         }
         Ok(())
+    }
+
+    fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        if let Ok(programs_dir) =
+            resolve_known_folder(ShortcutLocation::StartMenuProgramFolder, scope)
+        {
+            return vec![programs_dir];
+        }
+        let mut roots = Vec::new();
+        match scope {
+            InstallScope::PerUser => {
+                if let Some(appdata) = self.env_var("APPDATA")
+                    && !appdata.trim().is_empty()
+                {
+                    roots.push(
+                        PathBuf::from(appdata)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Start Menu")
+                            .join("Programs"),
+                    );
+                }
+            }
+            InstallScope::PerMachine => {
+                if let Some(program_data) = self.env_var("PROGRAMDATA")
+                    && !program_data.trim().is_empty()
+                {
+                    roots.push(
+                        PathBuf::from(program_data)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Start Menu")
+                            .join("Programs"),
+                    );
+                }
+            }
+        }
+        roots
+    }
+
+    fn desktop_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        if let Ok(desktop_dir) = resolve_known_folder(ShortcutLocation::Desktop, scope) {
+            return vec![desktop_dir];
+        }
+        let mut roots = Vec::new();
+        match scope {
+            InstallScope::PerUser => {
+                if let Some(profile) = self.env_var("USERPROFILE")
+                    && !profile.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(profile).join("Desktop"));
+                }
+            }
+            InstallScope::PerMachine => {
+                if let Some(public_dir) = self.env_var("PUBLIC")
+                    && !public_dir.trim().is_empty()
+                {
+                    roots.push(PathBuf::from(public_dir).join("Desktop"));
+                }
+            }
+        }
+        roots
+    }
+
+    fn refresh_shortcut_cache(&self, scope: InstallScope) -> Result<()> {
+        for dir in self
+            .desktop_roots(scope)
+            .into_iter()
+            .chain(self.start_menu_roots(scope))
+        {
+            if dir.exists() {
+                notify_shell_dir_updated(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cross_account_elevation_warning(&self, scope: InstallScope) -> Option<String> {
+        if scope != InstallScope::PerUser || !self.is_elevated() {
+            return None;
+        }
+        if is_cross_account_elevated() {
+            return Some(
+                "Per-user installation is running elevated under a different Windows account than the interactive user; shortcuts will be written to the elevated account's profile rather than the original user's desktop."
+                    .to_owned(),
+            );
+        }
+        None
     }
 
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
@@ -1735,5 +1931,346 @@ fn try_ntfs_self_delete_via_ads(exe_path: &Path) -> bool {
             u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
         )
         .is_ok()
+    }
+}
+
+/// 解析快捷方式生效的 Windows `System.AppUserModel.ID`（显式配置优先，缺省由 `app_id` 合规派生）。
+fn resolve_effective_aumid(req: &ShortcutRequest) -> Option<String> {
+    if let Some(explicit) = req
+        .app_user_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
+    let trimmed_id = req.app_id.trim();
+    if trimmed_id.is_empty() {
+        None
+    } else {
+        Some(derive_default_aumid(trimmed_id))
+    }
+}
+
+/// 通知 Windows Shell 刷新指定快捷方式条目及其父目录的图标与展示缓存。
+fn notify_shortcut_shell_change(path: &Path, event: SHCNE_ID) {
+    let path_wide = path_to_wide_null(path);
+    // SAFETY: `path_wide` 以 NUL 结尾，符合 `SHCNF_PATHW` 指针约定。
+    unsafe {
+        SHChangeNotify(
+            event,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            Some(path_wide.as_ptr().cast::<c_void>()),
+            None,
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        notify_shell_dir_updated(parent);
+    }
+}
+
+/// 通知 Windows Shell 刷新指定目录的视图与图标缓存。
+fn notify_shell_dir_updated(dir: &Path) {
+    let dir_wide = path_to_wide_null(dir);
+    // SAFETY: `dir_wide` 以 NUL 结尾，符合 `SHCNF_PATHW` 指针约定。
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            Some(dir_wide.as_ptr().cast::<c_void>()),
+            None,
+        );
+    }
+}
+
+/// 判断 COM `HRESULT` 是否源于瞬时文件锁定、共享违例或访问拒绝（适合短退避重试）。
+fn is_retryable_hresult(hr: HRESULT) -> bool {
+    const E_ACCESS_DENIED_U32: u32 = 0x8007_0005;
+    const E_SHARING_VIOLATION_U32: u32 = 0x8007_0020;
+    const E_LOCK_VIOLATION_U32: u32 = 0x8007_0021;
+    const STG_E_ACCESS_DENIED_U32: u32 = 0x8003_0005;
+    const STG_E_SHARE_VIOLATION_U32: u32 = 0x8003_0020;
+    const STG_E_LOCK_VIOLATION_U32: u32 = 0x8003_0021;
+
+    matches!(
+        hr.0 as u32,
+        E_ACCESS_DENIED_U32
+            | E_SHARING_VIOLATION_U32
+            | E_LOCK_VIOLATION_U32
+            | STG_E_ACCESS_DENIED_U32
+            | STG_E_SHARE_VIOLATION_U32
+            | STG_E_LOCK_VIOLATION_U32
+    )
+}
+
+/// 判断标准库 IO 错误是否源于 Windows 共享违例、文件锁或拒绝访问（适合短退避重试）。
+fn is_retryable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// 检测当前已提权进程是否运行在与交互式登录会话不同的 Windows 账号下（Over-the-Shoulder UAC 提权）。
+fn is_cross_account_elevated() -> bool {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` 返回伪句柄无需关闭，`raw_token` 为有效输出槽位。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.is_err() {
+        return false;
+    }
+    let token = OwnedHandle(raw_token);
+
+    // 优先通过 TokenLinkedToken 比较提权令牌与关联非提权令牌的 SID（精准零误报）。
+    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let mut ret_len: u32 = 0;
+    let linked_size = u32::try_from(size_of::<TOKEN_LINKED_TOKEN>()).unwrap_or(0);
+    // SAFETY: `token.0` 为有效令牌句柄，`linked` 缓冲区长度精确匹配。
+    let has_linked = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenLinkedToken,
+            Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast::<c_void>()),
+            linked_size,
+            &mut ret_len,
+        )
+    }
+    .is_ok()
+        && !linked.LinkedToken.is_invalid();
+
+    if has_linked {
+        let linked_handle = OwnedHandle(linked.LinkedToken);
+        if let (Some(cur_buf), Some(linked_buf)) = (
+            query_token_user_buffer(token.0),
+            query_token_user_buffer(linked_handle.0),
+        ) {
+            // SAFETY: 两个缓冲区均由 GetTokenInformation(TokenUser) 成功填充，头部为有效 TOKEN_USER。
+            let cur_sid = unsafe { (*cur_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+            let linked_sid = unsafe { (*linked_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+            // SAFETY: 两个 PSID 均指向对应缓冲区内的有效 SID 结构。
+            return unsafe { EqualSid(cur_sid, linked_sid) }.is_err();
+        }
+    }
+
+    // 回退检查：无 linked token 时（如独立管理员凭据 runas），比对交互会话用户名与当前进程 USERNAME。
+    if let (Some(session_user), Ok(process_user)) = (
+        query_interactive_session_username(),
+        std::env::var("USERNAME"),
+    ) {
+        let su = session_user.trim();
+        let pu = process_user.trim();
+        if !su.is_empty() && !pu.is_empty() && !su.eq_ignore_ascii_case(pu) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 查询指定访问令牌的 `TOKEN_USER` 原始缓冲区（保证内部 `PSID` 指针在缓冲区存活期间有效）。
+fn query_token_user_buffer(token: HANDLE) -> Option<Vec<u8>> {
+    let mut needed: u32 = 0;
+    // SAFETY: 首次调用仅查询所需缓冲区字节数。
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(needed).ok()?];
+    // SAFETY: `buf` 长度与 `needed` 精确匹配。
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            needed,
+            &mut needed,
+        )
+    }
+    .ok()?;
+    Some(buf)
+}
+
+/// 查询当前 WTS 交互会话的登录用户名。
+fn query_interactive_session_username() -> Option<String> {
+    let mut raw_ptr = PWSTR::null();
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: 查询当前会话用户名，成功返回的缓冲区通过 WTSFreeMemory 释放。
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSUserName,
+            &mut raw_ptr,
+            &mut bytes_returned,
+        )
+    }
+    .ok()?;
+
+    if raw_ptr.is_null() {
+        return None;
+    }
+
+    // SAFETY: `raw_ptr` 为 WTSQuerySessionInformationW 返回的以 NUL 结尾的 UTF-16 字符串。
+    let name = unsafe { raw_ptr.to_string() }.ok();
+    // SAFETY: 释放 WTS 分配的会话信息缓冲区。
+    unsafe { WTSFreeMemory(raw_ptr.0.cast::<c_void>()) };
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::STGM;
+
+    /// 退出作用域时兜底清理测试快捷方式文件的 RAII 守卫。
+    struct TempShortcutGuard(PathBuf);
+
+    impl Drop for TempShortcutGuard {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                clear_readonly_attribute(&self.0);
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    /// 通过 Win32 COM 读取 `.lnk` 的图标索引、工作目录、参数与 `PKEY_AppUserModel_ID`。
+    fn inspect_lnk_via_com(lnk_path: &Path) -> (String, String, String, i32, String) {
+        let _com = ComGuard::initialize().expect("COM initialize should succeed");
+        // SAFETY: 当前线程已完成 COM 初始化，CLSID_ShellLink 为系统内置进程内组件。
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                .expect("CoCreateInstance(ShellLink) should succeed");
+        let persist_file: IPersistFile = shell_link
+            .cast()
+            .expect("QueryInterface(IPersistFile) should succeed");
+        let lnk_wide = path_to_wide_null(lnk_path);
+        // SAFETY: `lnk_wide` 为有效 UTF-16 NUL 结尾路径，STGM(0) 表示只读打开。
+        unsafe { persist_file.Load(PCWSTR(lnk_wide.as_ptr()), STGM(0)) }
+            .expect("IPersistFile::Load should succeed");
+
+        let mut work_buf = [0u16; 1024];
+        let mut args_buf = [0u16; 1024];
+        let mut icon_buf = [0u16; 1024];
+        let mut icon_index: i32 = -1;
+        // SAFETY: 传入有效可写缓冲区及精确长度。
+        unsafe {
+            shell_link
+                .GetWorkingDirectory(&mut work_buf)
+                .expect("GetWorkingDirectory should succeed");
+            shell_link
+                .GetArguments(&mut args_buf)
+                .expect("GetArguments should succeed");
+            shell_link
+                .GetIconLocation(&mut icon_buf, &mut icon_index)
+                .expect("GetIconLocation should succeed");
+        }
+
+        let decode = |buf: &[u16]| -> String {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        };
+
+        let prop_store: IPropertyStore = shell_link
+            .cast()
+            .expect("QueryInterface(IPropertyStore) should succeed");
+        // SAFETY: 读取标准 PKEY_AppUserModel_ID 属性。
+        let prop = unsafe { prop_store.GetValue(&PKEY_AppUserModel_ID) }
+            .expect("IPropertyStore::GetValue(PKEY_AppUserModel_ID) should succeed");
+        let aumid = prop.to_string();
+
+        (
+            decode(&work_buf),
+            decode(&args_buf),
+            decode(&icon_buf),
+            icon_index,
+            aumid,
+        )
+    }
+
+    #[test]
+    fn windows_shortcut_writes_aumid_icon_index_working_dir_and_removes_readonly() {
+        let adapter = WindowsSystemAdapter::new();
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+        let target_exe = temp_dir.path().join("demo.exe");
+        let work_dir = temp_dir.path().join("work");
+        fs::create_dir_all(&work_dir).expect("create work dir should succeed");
+        fs::write(&target_exe, b"MZ_STUB").expect("write target exe should succeed");
+
+        let unique_name = format!("UnboundShortcutTest-{}", std::process::id());
+        let req = ShortcutRequest {
+            app_id: "com.unbound.wintest".to_owned(),
+            name: unique_name,
+            target: target_exe.clone(),
+            arguments: Some("--mode=test".to_owned()),
+            working_dir: work_dir.clone(),
+            description: Some("Win32 COM Shortcut Test".to_owned()),
+            icon: Some(target_exe.clone()),
+            icon_index: 2,
+            app_user_model_id: Some("Unbound.WinTest.Explicit".to_owned()),
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            scope: InstallScope::PerUser,
+            program_folder: None,
+        };
+
+        let lnk_path = adapter
+            .create_shortcut(&req)
+            .expect("create_shortcut should succeed");
+        let _guard = TempShortcutGuard(lnk_path.clone());
+        assert!(lnk_path.exists());
+
+        let (read_wd, read_args, read_icon, read_idx, read_aumid) = inspect_lnk_via_com(&lnk_path);
+        assert!(
+            read_wd.eq_ignore_ascii_case(&work_dir.to_string_lossy()),
+            "working_dir mismatch: got '{read_wd}', expected '{}'",
+            work_dir.display()
+        );
+        assert_eq!(read_args, "--mode=test");
+        assert!(
+            read_icon.eq_ignore_ascii_case(&target_exe.to_string_lossy()),
+            "icon path mismatch: got '{read_icon}', expected '{}'",
+            target_exe.display()
+        );
+        assert_eq!(read_idx, 2);
+        assert_eq!(read_aumid, "Unbound.WinTest.Explicit");
+
+        // 设为只读属性后，验证 remove_shortcut 自动清除只读位并成功删除。
+        let lnk_wide = path_to_wide_null(&lnk_path);
+        // SAFETY: `lnk_wide` 为有效 UTF-16 路径。
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(lnk_wide.as_ptr())) };
+        assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
+        // SAFETY: 附加 FILE_ATTRIBUTE_READONLY 标志模拟只读 `.lnk`。
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(lnk_wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_READONLY.0),
+            )
+            .expect("SetFileAttributesW(READONLY) should succeed");
+        }
+
+        adapter
+            .remove_shortcut(&lnk_path)
+            .expect("remove_shortcut should clear readonly and delete");
+        assert!(!lnk_path.exists());
+    }
+
+    #[test]
+    fn windows_known_folder_roots_return_non_empty_paths() {
+        let adapter = WindowsSystemAdapter::new();
+        assert!(!adapter.start_menu_roots(InstallScope::PerUser).is_empty());
+        assert!(
+            !adapter
+                .start_menu_roots(InstallScope::PerMachine)
+                .is_empty()
+        );
+        assert!(!adapter.desktop_roots(InstallScope::PerUser).is_empty());
+        assert!(!adapter.desktop_roots(InstallScope::PerMachine).is_empty());
+        adapter
+            .refresh_shortcut_cache(InstallScope::PerUser)
+            .expect("refresh_shortcut_cache should succeed");
     }
 }

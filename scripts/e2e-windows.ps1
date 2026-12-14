@@ -126,6 +126,227 @@ function ConvertTo-TomlString {
     return $Value.Replace('\', '\\').Replace('"', '\"')
 }
 
+# 加载原生 Unicode Win32 COM IShellLinkW + IPropertyStore 解析器，完整读取 `.lnk` 全部属性与 System.AppUserModel.ID（全面支持非 ASCII 路径与文件名）。
+if (-not ('UnboundE2E.ShellLinkInspector' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace UnboundE2E
+{
+    public sealed class ShortcutInfo
+    {
+        public string TargetPath { get; set; }
+        public string WorkingDirectory { get; set; }
+        public string Arguments { get; set; }
+        public string IconPath { get; set; }
+        public int IconIndex { get; set; }
+        public string Description { get; set; }
+        public string AppUserModelId { get; set; }
+    }
+
+    public static class ShellLinkInspector
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PROPERTYKEY
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PROPVARIANT
+        {
+            [FieldOffset(0)] public ushort vt;
+            [FieldOffset(8)] public IntPtr ptrVal;
+            [FieldOffset(16)] public ulong pad;
+        }
+
+        [ComImport]
+        [Guid("00021401-0000-0000-C000-000000000046")]
+        private class ShellLinkCoClass { }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("000214F9-0000-0000-C000-000000000046")]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out ushort pwHotkey);
+            void SetHotkey(ushort wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+            void Resolve(IntPtr hwnd, uint fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("0000010b-0000-0000-C000-000000000046")]
+        private interface IPersistFile
+        {
+            void GetClassID(out Guid pClassID);
+            [PreserveSig] int IsDirty();
+            void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+            void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+            void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+            void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+        private interface IPropertyStore
+        {
+            void GetCount(out uint cProps);
+            void GetAt(uint iProp, out PROPERTYKEY pkey);
+            void GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+            void SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+            void Commit();
+        }
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PROPVARIANT pvar);
+
+        public static ShortcutInfo ReadAll(string lnkPath)
+        {
+            object comObj = new ShellLinkCoClass();
+            try
+            {
+                var persist = (IPersistFile)comObj;
+                persist.Load(lnkPath, 0);
+
+                var link = (IShellLinkW)comObj;
+                var target = new StringBuilder(1024);
+                var workDir = new StringBuilder(1024);
+                var args = new StringBuilder(1024);
+                var iconPath = new StringBuilder(1024);
+                var desc = new StringBuilder(1024);
+                int iconIndex = 0;
+
+                // SLGP_RAWPATH = 0x4
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 4);
+                link.GetWorkingDirectory(workDir, workDir.Capacity);
+                link.GetArguments(args, args.Capacity);
+                link.GetIconLocation(iconPath, iconPath.Capacity, out iconIndex);
+                link.GetDescription(desc, desc.Capacity);
+
+                var store = (IPropertyStore)comObj;
+                var key = new PROPERTYKEY
+                {
+                    fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                    pid = 5
+                };
+                PROPVARIANT pv;
+                store.GetValue(ref key, out pv);
+                string aumid = string.Empty;
+                try
+                {
+                    if ((pv.vt == 31 || pv.vt == 8) && pv.ptrVal != IntPtr.Zero)
+                    {
+                        aumid = Marshal.PtrToStringUni(pv.ptrVal) ?? string.Empty;
+                    }
+                }
+                finally
+                {
+                    PropVariantClear(ref pv);
+                }
+
+                return new ShortcutInfo
+                {
+                    TargetPath = target.ToString(),
+                    WorkingDirectory = workDir.ToString(),
+                    Arguments = args.ToString(),
+                    IconPath = iconPath.ToString(),
+                    IconIndex = iconIndex,
+                    Description = desc.ToString(),
+                    AppUserModelId = aumid
+                };
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(comObj);
+            }
+        }
+    }
+}
+'@
+}
+
+# 通过原生 Unicode COM IShellLinkW + IPropertyStore 读取 `.lnk` 全部属性与 System.AppUserModel.ID。
+function Read-ShortcutProperties {
+    param([Parameter(Mandatory = $true)][string]$LnkPath)
+    Assert-True (Test-Path -LiteralPath $LnkPath) "Shortcut file does not exist: $LnkPath"
+    $info = [UnboundE2E.ShellLinkInspector]::ReadAll($LnkPath)
+    return [PSCustomObject]@{
+        TargetPath       = [string]$info.TargetPath
+        WorkingDirectory = [string]$info.WorkingDirectory
+        Arguments        = [string]$info.Arguments
+        IconLocation     = "$($info.IconPath),$($info.IconIndex)"
+        IconPath         = [string]$info.IconPath
+        IconIndex        = [int]$info.IconIndex
+        Description      = [string]$info.Description
+        AppUserModelId   = [string]$info.AppUserModelId
+    }
+}
+
+# 断言 `.lnk` 的目标路径、工作目录、启动参数、图标位置含索引、描述与 AUMID 全部精确匹配。
+function Assert-ShortcutMatches {
+    param(
+        [Parameter(Mandatory = $true)][string]$LnkPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedTarget,
+        [Parameter(Mandatory = $true)][string]$ExpectedWorkingDir,
+        [Parameter(Mandatory = $true)][string]$ExpectedArguments,
+        [Parameter(Mandatory = $true)][string]$ExpectedIconPath,
+        [Parameter(Mandatory = $true)][int]$ExpectedIconIndex,
+        [Parameter(Mandatory = $true)][string]$ExpectedDescription,
+        [Parameter(Mandatory = $true)][string]$ExpectedAumid,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $props = Read-ShortcutProperties -LnkPath $LnkPath
+    $norm = { param([string]$p) return $p.TrimEnd('\') }
+    Assert-True ((& $norm $props.TargetPath).Equals((& $norm $ExpectedTarget), [System.StringComparison]::OrdinalIgnoreCase)) `
+        "[$Label] TargetPath mismatch: expected '$ExpectedTarget', got '$($props.TargetPath)'"
+    Assert-True ((& $norm $props.WorkingDirectory).Equals((& $norm $ExpectedWorkingDir), [System.StringComparison]::OrdinalIgnoreCase)) `
+        "[$Label] WorkingDirectory mismatch: expected '$ExpectedWorkingDir', got '$($props.WorkingDirectory)'"
+    Assert-True ($props.Arguments -eq $ExpectedArguments) `
+        "[$Label] Arguments mismatch: expected '$ExpectedArguments', got '$($props.Arguments)'"
+    Assert-True ((& $norm $props.IconPath).Equals((& $norm $ExpectedIconPath), [System.StringComparison]::OrdinalIgnoreCase)) `
+        "[$Label] IconPath mismatch: expected '$ExpectedIconPath', got '$($props.IconPath)' (raw: '$($props.IconLocation)')"
+    Assert-True ($props.IconIndex -eq $ExpectedIconIndex) `
+        "[$Label] IconIndex mismatch: expected $ExpectedIconIndex, got $($props.IconIndex) (raw: '$($props.IconLocation)')"
+    Assert-True ($props.Description -eq $ExpectedDescription) `
+        "[$Label] Description mismatch: expected '$ExpectedDescription', got '$($props.Description)'"
+    Assert-True ($props.AppUserModelId -eq $ExpectedAumid) `
+        "[$Label] System.AppUserModel.ID mismatch: expected '$ExpectedAumid', got '$($props.AppUserModelId)'"
+}
+
+# 将指定文件标记为只读属性（用于验证只读 `.lnk` 清理）。
+function Set-FileReadOnly {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $attrs = [System.IO.File]::GetAttributes($Path)
+    [System.IO.File]::SetAttributes($Path, ($attrs -bor [System.IO.FileAttributes]::ReadOnly))
+}
+
+# 检测当前 PowerShell 进程是否具备管理员权限。
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 # 清理测试期间可能写入的 PendingFileRenameOperations 项（仅限本次 runId）。
 function Remove-TestPendingFileRenameEntries {
     param([string]$RunToken)
@@ -188,9 +409,27 @@ $lockLogPath = Join-Path $tempRoot 'locked-uninstall.log'
 
 $desktopDir = [Environment]::GetFolderPath('Desktop')
 $startMenuProgramsDir = [Environment]::GetFolderPath('Programs')
-$desktopShortcut = Join-Path $desktopDir "$appName.lnk"
+$desktopShortcutName = "$appName $cjkSuffix"
+$desktopShortcut = Join-Path $desktopDir "$desktopShortcutName.lnk"
 $startMenuFolder = Join-Path $startMenuProgramsDir $appName
 $startMenuShortcut = Join-Path $startMenuFolder "$appName.lnk"
+$startMenuCustomAumid = "Unbound.E2E.StartMenu.$runId"
+
+# V2 升级回滚测试与 PerMachine 公用桌面测试路径。
+$manifestV2FailPath = Join-Path $tempRoot 'installer-v2-fail.toml'
+$setupV2FailExe = Join-Path $tempRoot 'e2e-setup-v2-fail.exe'
+$machineAppId = "com.unbound-installer.e2emachine.$runId"
+$machineAppName = "Unbound E2E Machine $runId"
+$machineDesktopName = "$machineAppName $cjkSuffix"
+$machineInstallDir = Join-Path $tempRoot "MachineApp-$runId"
+$machineManifestPath = Join-Path $tempRoot 'installer-machine.toml'
+$machineSetupExe = Join-Path $tempRoot 'e2e-setup-machine.exe'
+$commonDesktopDir = [Environment]::GetFolderPath('CommonDesktopDirectory')
+$commonProgramsDir = [Environment]::GetFolderPath('CommonPrograms')
+$machineDesktopShortcut = Join-Path $commonDesktopDir "$machineDesktopName.lnk"
+$machineStartMenuFolder = Join-Path $commonProgramsDir $machineAppName
+$machineStartMenuShortcut = Join-Path $machineStartMenuFolder "$machineAppName.lnk"
+$machineArpKeyPath = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$machineAppId"
 
 $arpKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
 $customRegRoot = "HKCU:\Software\UnboundE2E_$runId"
@@ -264,14 +503,25 @@ prune_empty_parent = true
 [[shortcuts]]
 name = "$(ConvertTo-TomlString $appName)"
 target = "e2e-app.exe"
+arguments = "--from-start-menu"
+description = "Launch Unbound E2E Start Menu"
+icon = "e2e-app.exe"
+icon_index = 2
+working_dir = "{install_dir}\\data"
+app_user_model_id = "$(ConvertTo-TomlString $startMenuCustomAumid)"
 location = "start_menu_program_folder"
 component = "core"
 default_enabled = true
 optional = true
 
 [[shortcuts]]
-name = "$(ConvertTo-TomlString $appName)"
+name = "$(ConvertTo-TomlString $desktopShortcutName)"
 target = "e2e-app.exe"
+arguments = "--from-desktop"
+description = "Launch Unbound E2E Desktop"
+icon = "e2e-app.exe"
+icon_index = 1
+working_dir = "{install_dir}"
 location = "desktop"
 component = "core"
 default_enabled = true
@@ -332,16 +582,35 @@ data = "$runId"
     # 验证自定义多级注册表与双快捷方式均已创建。
     Assert-True (Test-Path -LiteralPath $customRegLeaf) "Custom registry key missing: $customRegLeaf"
     Assert-True ((Get-ItemProperty -LiteralPath $customRegLeaf).InstallTag -eq $runId) 'Custom registry value mismatch'
-    Assert-True (Test-Path -LiteralPath $desktopShortcut) "Desktop shortcut missing: $desktopShortcut"
-    Assert-True (Test-Path -LiteralPath $startMenuShortcut) "Start Menu shortcut missing: $startMenuShortcut"
-    Write-Host '  OK: dual shortcuts & multi-level registry verified'
+    Assert-ShortcutMatches `
+        -LnkPath $desktopShortcut `
+        -ExpectedTarget $installedExe `
+        -ExpectedWorkingDir $installDir `
+        -ExpectedArguments '--from-desktop' `
+        -ExpectedIconPath $installedExe `
+        -ExpectedIconIndex 1 `
+        -ExpectedDescription 'Launch Unbound E2E Desktop' `
+        -ExpectedAumid $appId `
+        -Label 'PerUser Desktop (non-ASCII + auto AUMID)'
+    Assert-ShortcutMatches `
+        -LnkPath $startMenuShortcut `
+        -ExpectedTarget $installedExe `
+        -ExpectedWorkingDir (Join-Path $installDir 'data') `
+        -ExpectedArguments '--from-start-menu' `
+        -ExpectedIconPath $installedExe `
+        -ExpectedIconIndex 2 `
+        -ExpectedDescription 'Launch Unbound E2E Start Menu' `
+        -ExpectedAumid $startMenuCustomAumid `
+        -Label 'PerUser StartMenu (explicit AUMID + icon_index=2 + custom working_dir)'
+    Write-Host '  OK: dual shortcuts (full COM properties + AUMID + non-ASCII name) & multi-level registry verified'
 
     # --- 阶段 C：双快捷方式 Upgrade 差量删除与开始菜单空子目录回收 ---
     Write-Host "[Step 3] Upgrade shortcut diff deletion & Start Menu folder pruning..."
-    # 关闭桌面快捷方式、保留开始菜单快捷方式。
+    # 将桌面快捷方式设为只读，验证升级差量删除能清除只读属性并成功删除。
+    Set-FileReadOnly -Path $desktopShortcut
     $upg1 = Invoke-ProcessExact -FilePath $setupExe -Arguments @('--silent', '--upgrade', '--scope', 'user', '--dir', $installDir, '--no-desktop-shortcut', '--start-menu-shortcut')
-    Assert-ExitCode $upg1 0 'upgrade remove desktop shortcut'
-    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Desktop shortcut should be removed on upgrade'
+    Assert-ExitCode $upg1 0 'upgrade remove readonly desktop shortcut'
+    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Read-only desktop shortcut should be removed on upgrade'
     Assert-True (Test-Path -LiteralPath $startMenuShortcut) 'Start Menu shortcut should be preserved on upgrade'
 
     # 恢复桌面快捷方式、关闭开始菜单快捷方式，并验证开始菜单应用子目录被自动回收。
@@ -351,12 +620,42 @@ data = "$runId"
     Assert-True (-not (Test-Path -LiteralPath $startMenuShortcut)) 'Start Menu shortcut should be removed on upgrade'
     Assert-True (-not (Test-Path -LiteralPath $startMenuFolder)) 'Empty Start Menu program folder should be pruned'
 
-    # 恢复双快捷方式，供后续卸载全量清理验证。
+    # 恢复双快捷方式，供升级回滚与卸载清理验证。
     $upg3 = Invoke-ProcessExact -FilePath $setupExe -Arguments @('--silent', '--upgrade', '--scope', 'user', '--dir', $installDir, '--desktop-shortcut', '--start-menu-shortcut')
     Assert-ExitCode $upg3 0 'upgrade restore both shortcuts'
     Assert-True (Test-Path -LiteralPath $desktopShortcut) 'Desktop shortcut should exist after restore'
     Assert-True (Test-Path -LiteralPath $startMenuShortcut) 'Start Menu shortcut should exist after restore'
-    Write-Host '  OK: dual shortcut upgrade diff & folder pruning verified'
+    Write-Host '  OK: dual shortcut upgrade diff (incl. read-only .lnk) & folder pruning verified'
+
+    # --- 阶段 C2：升级覆盖 `.lnk` 后置钩子失败触发 LIFO 回滚，验证原 v1 `.lnk` 属性完整复原 ---
+    Write-Host "[Step 3b] Upgrade failure rollback restores previous .lnk properties..."
+    $v2FailToml = $tomlContent.Replace('version = "1.2.3"', 'version = "1.2.4"')
+    $v2FailToml = $v2FailToml.Replace('arguments = "--from-desktop"', 'arguments = "--v2-should-rollback"')
+    $v2FailToml = $v2FailToml.Replace('description = "Launch Unbound E2E Desktop"', 'description = "V2 Rollback Probe"')
+    $v2FailToml = $v2FailToml.Replace('icon_index = 1', 'icon_index = 3')
+    $v2FailToml = $v2FailToml + @"
+
+[[hooks.post_install]]
+program = "cmd.exe"
+args = ["/C", "exit", "1"]
+ignore_failure = false
+"@
+    [System.IO.File]::WriteAllText($manifestV2FailPath, $v2FailToml, [System.Text.UTF8Encoding]::new($false))
+    Assert-ExitCode (Invoke-ProcessExact -FilePath $resolvedCli -Arguments @('pack', '--manifest', $manifestV2FailPath, '--source', $payloadDir, '--stub', $resolvedStub, '--output', $setupV2FailExe, '--level', '1')) 0 'cli pack v2 fail'
+
+    $upgRollback = Invoke-ProcessExact -FilePath $setupV2FailExe -Arguments @('--silent', '--upgrade', '--scope', 'user', '--dir', $installDir, '--desktop-shortcut', '--start-menu-shortcut')
+    Assert-True ($upgRollback.ExitCode -ne 0) "Expected v2 upgrade with failing post_install hook to fail, got exit code 0"
+    Assert-ShortcutMatches `
+        -LnkPath $desktopShortcut `
+        -ExpectedTarget $installedExe `
+        -ExpectedWorkingDir $installDir `
+        -ExpectedArguments '--from-desktop' `
+        -ExpectedIconPath $installedExe `
+        -ExpectedIconIndex 1 `
+        -ExpectedDescription 'Launch Unbound E2E Desktop' `
+        -ExpectedAumid $appId `
+        -Label 'Desktop shortcut restored after failed upgrade rollback'
+    Write-Host '  OK: failed upgrade rolled back .lnk properties to v1 cleanly'
 
     # 辅助函数：向指定安装目录及外部存储写入运行期脏文件、更新器通配符备份、嵌套存储资产与指针文件。
     $seedRuntimeAssets = {
@@ -411,6 +710,8 @@ data = "$runId"
     $actualWithNestedKb = [math]::Ceiling($actualWithNestedBytes / 1024.0)
     Assert-True ([math]::Abs([int64]$arpAfterSeed - $actualWithNestedKb) -le 96) "Nested ARP EstimatedSize ($arpAfterSeed KiB) should match deduplicated size ($actualWithNestedKb KiB)"
 
+    # 将桌面快捷方式设为只读，验证卸载路径自动清除只读位并彻底删净。
+    Set-FileReadOnly -Path $desktopShortcut
     $uninstKeep = Invoke-ProcessExact -FilePath $installedUninstaller -Arguments @('--silent', '--keep-cache')
     Assert-ExitCode $uninstKeep 0 'uninstall --keep-cache'
 
@@ -488,6 +789,105 @@ data = "$runId"
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDirT0 'assets\blob.bin'))) 'Unlocked sibling payload file should still be removed'
     Write-Host '  OK: external file lock fallback warning verified'
 
+    # --- 阶段 H：PerMachine 公用桌面 / 公用开始菜单全属性断言与只读卸载零残留验证 ---
+    if (Test-IsAdministrator) {
+        Write-Host "[Step 8] PerMachine PublicDesktop & CommonPrograms shortcut E2E..."
+        $machineAumid = "Unbound.E2E.Machine.$runId"
+        $machineToml = @"
+schema_version = 2
+
+[app]
+id = "$(ConvertTo-TomlString $machineAppId)"
+name = "$(ConvertTo-TomlString $machineAppName)"
+version = "1.0.0"
+publisher = "Unbound E2E Suite"
+description = "PerMachine shortcut E2E fixture"
+executable = "e2e-app.exe"
+
+[install]
+scope = "per_machine"
+default_scope = "per_machine"
+allow_dir_change = true
+allow_scope_change = false
+register_uninstaller = true
+
+[[components]]
+id = "core"
+name = "Core Application"
+required = true
+default_selected = true
+size_bytes = 0
+payload_prefix = ""
+
+[[shortcuts]]
+name = "$(ConvertTo-TomlString $machineDesktopName)"
+target = "e2e-app.exe"
+arguments = "--machine-desktop"
+description = "PerMachine Public Desktop Shortcut"
+icon = "e2e-app.exe"
+icon_index = 1
+working_dir = "{install_dir}"
+app_user_model_id = "$(ConvertTo-TomlString $machineAumid)"
+location = "desktop"
+component = "core"
+default_enabled = true
+optional = true
+
+[[shortcuts]]
+name = "$(ConvertTo-TomlString $machineAppName)"
+target = "e2e-app.exe"
+arguments = "--machine-start"
+description = "PerMachine Common Programs Shortcut"
+icon = "e2e-app.exe"
+icon_index = 0
+working_dir = "{install_dir}"
+location = "start_menu_program_folder"
+component = "core"
+default_enabled = true
+optional = true
+"@
+        [System.IO.File]::WriteAllText($machineManifestPath, $machineToml, [System.Text.UTF8Encoding]::new($false))
+        Assert-ExitCode (Invoke-ProcessExact -FilePath $resolvedCli -Arguments @('validate', $machineManifestPath)) 0 'cli validate machine'
+        Assert-ExitCode (Invoke-ProcessExact -FilePath $resolvedCli -Arguments @('pack', '--manifest', $machineManifestPath, '--source', $payloadDir, '--stub', $resolvedStub, '--output', $machineSetupExe, '--level', '1')) 0 'cli pack machine'
+
+        Assert-ExitCode (Invoke-ProcessExact -FilePath $machineSetupExe -Arguments @('--silent', '--scope', 'machine', '--dir', $machineInstallDir)) 0 'silent machine install'
+        $machineExe = Join-Path $machineInstallDir 'e2e-app.exe'
+        $machineUninstaller = Join-Path $machineInstallDir 'uninstall.exe'
+        Assert-True (Test-Path -LiteralPath $machineArpKeyPath) "HKLM ARP key missing: $machineArpKeyPath"
+
+        Assert-ShortcutMatches `
+            -LnkPath $machineDesktopShortcut `
+            -ExpectedTarget $machineExe `
+            -ExpectedWorkingDir $machineInstallDir `
+            -ExpectedArguments '--machine-desktop' `
+            -ExpectedIconPath $machineExe `
+            -ExpectedIconIndex 1 `
+            -ExpectedDescription 'PerMachine Public Desktop Shortcut' `
+            -ExpectedAumid $machineAumid `
+            -Label 'PerMachine PublicDesktop'
+        Assert-ShortcutMatches `
+            -LnkPath $machineStartMenuShortcut `
+            -ExpectedTarget $machineExe `
+            -ExpectedWorkingDir $machineInstallDir `
+            -ExpectedArguments '--machine-start' `
+            -ExpectedIconPath $machineExe `
+            -ExpectedIconIndex 0 `
+            -ExpectedDescription 'PerMachine Common Programs Shortcut' `
+            -ExpectedAumid $machineAppId `
+            -Label 'PerMachine CommonPrograms'
+
+        Set-FileReadOnly -Path $machineDesktopShortcut
+        Assert-ExitCode (Invoke-ProcessExact -FilePath $machineUninstaller -Arguments @('--silent', '--remove-data')) 0 'silent machine uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $machineDesktopShortcut)) 'PerMachine PublicDesktop shortcut should be deleted on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $machineStartMenuShortcut)) 'PerMachine CommonPrograms shortcut should be deleted on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $machineStartMenuFolder)) 'PerMachine CommonPrograms folder should be pruned on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $machineArpKeyPath)) 'HKLM ARP key should be deleted on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $machineInstallDir)) 'PerMachine install dir should be removed on uninstall'
+        Write-Host '  OK: PerMachine PublicDesktop & CommonPrograms E2E verified'
+    } else {
+        Write-Host '[Step 8] Skipped PerMachine PublicDesktop E2E (process is not elevated)'
+    }
+
     $stopwatch.Stop()
     Write-Host "=== ALL WINDOWS E2E CHECKS PASSED in $([math]::Round($stopwatch.Elapsed.TotalSeconds, 2))s ==="
 }
@@ -496,12 +896,17 @@ finally {
         try { $lockedStream.Dispose() } catch {}
     }
     Remove-TestPendingFileRenameEntries -RunToken $runId
-    foreach ($path in @($desktopShortcut, $startMenuFolder, $tempRoot)) {
+    foreach ($path in @($desktopShortcut, $startMenuFolder, $machineDesktopShortcut, $machineStartMenuFolder, $tempRoot)) {
         if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path)) {
+            try {
+                if ((Get-Item -LiteralPath $path -Force) -is [System.IO.FileInfo]) {
+                    [System.IO.File]::SetAttributes($path, [System.IO.FileAttributes]::Normal)
+                }
+            } catch {}
             Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    foreach ($regPath in @($arpKeyPath, $customRegRoot)) {
+    foreach ($regPath in @($arpKeyPath, $customRegRoot, $machineArpKeyPath)) {
         if (Test-Path -LiteralPath $regPath) {
             Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction SilentlyContinue
         }
