@@ -2132,7 +2132,7 @@ dependencies = [
 [[package]]
 name = "unbound-a11y"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "accesskit",
  "rustc-hash",
@@ -2142,7 +2142,7 @@ dependencies = [
 [[package]]
 name = "unbound-abi"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "bytemuck",
 ]
@@ -2150,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "unbound-anim"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "unbound-math",
 ]
@@ -2158,7 +2158,7 @@ dependencies = [
 [[package]]
 name = "unbound-app"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "accesskit",
  "ash",
@@ -2197,7 +2197,7 @@ dependencies = [
 [[package]]
 name = "unbound-asset"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "crossbeam-channel",
  "png",
@@ -2206,7 +2206,7 @@ dependencies = [
 [[package]]
 name = "unbound-backdrop"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "png",
  "windows",
@@ -2216,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "unbound-canvas"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "rustc-hash",
  "unbound-math",
@@ -2225,7 +2225,7 @@ dependencies = [
 [[package]]
 name = "unbound-devtools"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -2241,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "unbound-gpu"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "ash",
  "bytemuck",
@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "unbound-graph"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "rustc-hash",
 ]
@@ -2265,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "unbound-headless"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "postcard",
  "rkyv",
@@ -2280,7 +2280,7 @@ dependencies = [
 [[package]]
 name = "unbound-host"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "libloading 0.9.1",
  "rustc-hash",
@@ -2290,7 +2290,7 @@ dependencies = [
 [[package]]
 name = "unbound-icons"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "png",
  "resvg",
@@ -2303,7 +2303,7 @@ dependencies = [
 [[package]]
 name = "unbound-input"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -2394,7 +2394,7 @@ dependencies = [
 [[package]]
 name = "unbound-layout"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "rayon",
  "rustc-hash",
@@ -2407,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "unbound-math"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "bytemuck",
  "half",
@@ -2417,7 +2417,7 @@ dependencies = [
 [[package]]
 name = "unbound-mcp"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "getrandom",
  "serde",
@@ -2428,7 +2428,7 @@ dependencies = [
 [[package]]
 name = "unbound-platform"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2456,7 +2456,7 @@ dependencies = [
 [[package]]
 name = "unbound-text"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2472,16 +2472,17 @@ dependencies = [
 [[package]]
 name = "unbound-theme"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "serde",
+ "unbound-anim",
  "unbound-math",
 ]
 
 [[package]]
 name = "unbound-vector"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "bytemuck",
  "unbound-math",
@@ -2490,7 +2491,7 @@ dependencies = [
 [[package]]
 name = "unbound-widgets"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "accesskit",
  "rustc-hash",
@@ -2518,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "unbound-workspace"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "serde",
  "unbound-input",
@@ -2527,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "unbound-world"
 version = "0.1.0"
-source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=9de5540e60cacb39173b9a10fa9c1be2bce3294c#9de5540e60cacb39173b9a10fa9c1be2bce3294c"
+source = "git+https://github.com/unbound-ui/unbound-ui.git?rev=e6333124f0cb83d4634486f0852fbd4ce5a7a492#e6333124f0cb83d4634486f0852fbd4ce5a7a492"
 dependencies = [
  "bytemuck",
  "rustc-hash",
