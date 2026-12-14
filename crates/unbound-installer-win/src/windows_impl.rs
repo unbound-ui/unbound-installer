@@ -2120,8 +2120,21 @@ fn query_interactive_session_username() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use windows::Win32::System::Com::STGM;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use unbound_installer_core::{InstallScope, ShortcutLocation, ShortcutRequest, SystemAdapter};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+        INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    use super::{ComGuard, WindowsSystemAdapter, clear_readonly_attribute, path_to_wide_null};
 
     /// 退出作用域时兜底清理测试快捷方式文件的 RAII 守卫。
     struct TempShortcutGuard(PathBuf);

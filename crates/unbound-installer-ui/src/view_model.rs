@@ -12,11 +12,10 @@ use unbound_widgets::{ConsoleBuffer, LogLevel, LogStream};
 use crate::extension::CustomPageSpec;
 
 use unbound_installer_core::{
-    ArpEntry, CommandOutput, ComponentSpec, ExistingInstallState, ExitCode, FileAssociationRequest,
-    InstallAction, InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallStage,
-    InstallerError, InstallerManifest, RegistryHive, RegistryValue, ResolvedShortcutDefaults,
-    Result, ScopePolicy, ShortcutRequest, ShortcutRequirement, ShortcutResolveMode, SystemAdapter,
-    UninstallSizeBreakdown, resolve_shortcut_defaults,
+    ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
+    InstallRequest, InstallScope, InstallStage, InstallerManifest, ResolvedShortcutDefaults,
+    ScopePolicy, ShortcutRequirement, ShortcutResolveMode, SystemAdapter, UninstallSizeBreakdown,
+    resolve_shortcut_defaults,
 };
 
 /// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
@@ -144,7 +143,7 @@ pub struct WizardViewModel {
 impl WizardViewModel {
     /// 使用安装清单、既有安装状态与默认安装目录初始化向导状态机。
     ///
-    /// 默认通过只读宿主文件系统探针调用 `resolve_shortcut_defaults(..., ShortcutResolveMode::Interactive)`，
+    /// 默认使用当前平台的 `default_system_adapter()` 调用 `resolve_shortcut_defaults(..., ShortcutResolveMode::Interactive)`，
     /// 在 Upgrade / Repair / Modify 场景下落实“磁盘实存不复活”与历史旧收据 GUI 过渡策略。
     #[must_use]
     pub fn new(
@@ -152,7 +151,8 @@ impl WizardViewModel {
         existing_state: ExistingInstallState,
         default_dir: impl Into<PathBuf>,
     ) -> Self {
-        Self::new_with_system(manifest, existing_state, default_dir, &HostFsShortcutProbe)
+        let sys = unbound_installer_win::default_system_adapter();
+        Self::new_with_system(manifest, existing_state, default_dir, sys.as_ref())
     }
 
     /// 使用显式注入的 `SystemAdapter` 初始化向导状态机（供宿主或单测精确控制磁盘与根目录探测）。
@@ -1350,176 +1350,12 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 仅供 `WizardViewModel::new` 读取环境变量与检测旧收据快捷方式磁盘实存的只读探针适配器。
-struct HostFsShortcutProbe;
-
-impl HostFsShortcutProbe {
-    /// 构造只读探针不支持写入操作的统一错误。
-    fn unsupported(operation: &str) -> InstallerError {
-        InstallerError::System {
-            operation: operation.to_owned(),
-            detail: "read-only shortcut probe does not perform system mutations".to_owned(),
-        }
-    }
-}
-
-impl SystemAdapter for HostFsShortcutProbe {
-    fn env_var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
-    }
-
-    fn available_disk_space(&self, _path: &Path) -> Result<u64> {
-        Ok(0)
-    }
-
-    fn is_elevated(&self) -> bool {
-        false
-    }
-
-    fn relaunch_elevated(&self, _args: &[String]) -> Result<()> {
-        Err(Self::unsupported("relaunch_elevated"))
-    }
-
-    fn create_dir_all(&self, _path: &Path) -> Result<()> {
-        Err(Self::unsupported("create_dir_all"))
-    }
-
-    fn remove_dir(&self, _path: &Path) -> Result<()> {
-        Err(Self::unsupported("remove_dir"))
-    }
-
-    fn remove_dir_all(&self, _path: &Path) -> Result<()> {
-        Err(Self::unsupported("remove_dir_all"))
-    }
-
-    fn path_exists(&self, path: &Path) -> bool {
-        path.exists()
-    }
-
-    fn is_dir(&self, path: &Path) -> bool {
-        path.is_dir()
-    }
-
-    fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
-        Err(Self::unsupported("read_file"))
-    }
-
-    fn write_file(&self, _path: &Path, _content: &[u8]) -> Result<()> {
-        Err(Self::unsupported("write_file"))
-    }
-
-    fn copy_file(&self, _from: &Path, _to: &Path) -> Result<()> {
-        Err(Self::unsupported("copy_file"))
-    }
-
-    fn remove_file(&self, _path: &Path) -> Result<()> {
-        Err(Self::unsupported("remove_file"))
-    }
-
-    fn current_executable(&self) -> Result<PathBuf> {
-        Err(Self::unsupported("current_executable"))
-    }
-
-    fn read_registry(
-        &self,
-        _hive: RegistryHive,
-        _scope: InstallScope,
-        _subkey: &str,
-        _value_name: &str,
-    ) -> Result<Option<RegistryValue>> {
-        Ok(None)
-    }
-
-    fn write_registry(
-        &self,
-        _hive: RegistryHive,
-        _scope: InstallScope,
-        _subkey: &str,
-        _value_name: &str,
-        _value: &RegistryValue,
-    ) -> Result<()> {
-        Err(Self::unsupported("write_registry"))
-    }
-
-    fn delete_registry_value(
-        &self,
-        _hive: RegistryHive,
-        _scope: InstallScope,
-        _subkey: &str,
-        _value_name: &str,
-    ) -> Result<()> {
-        Err(Self::unsupported("delete_registry_value"))
-    }
-
-    fn delete_registry_key(
-        &self,
-        _hive: RegistryHive,
-        _scope: InstallScope,
-        _subkey: &str,
-    ) -> Result<()> {
-        Err(Self::unsupported("delete_registry_key"))
-    }
-
-    fn register_arp(&self, _entry: &ArpEntry) -> Result<()> {
-        Err(Self::unsupported("register_arp"))
-    }
-
-    fn unregister_arp(&self, _app_id: &str, _scope: InstallScope) -> Result<()> {
-        Err(Self::unsupported("unregister_arp"))
-    }
-
-    fn create_shortcut(&self, _req: &ShortcutRequest) -> Result<PathBuf> {
-        Err(Self::unsupported("create_shortcut"))
-    }
-
-    fn remove_shortcut(&self, _path: &Path) -> Result<()> {
-        Err(Self::unsupported("remove_shortcut"))
-    }
-
-    fn add_to_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
-        Err(Self::unsupported("add_to_path"))
-    }
-
-    fn remove_from_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
-        Err(Self::unsupported("remove_from_path"))
-    }
-
-    fn broadcast_environment_change(&self) -> Result<()> {
-        Err(Self::unsupported("broadcast_environment_change"))
-    }
-
-    fn register_file_association(&self, _req: &FileAssociationRequest) -> Result<()> {
-        Err(Self::unsupported("register_file_association"))
-    }
-
-    fn unregister_file_association(
-        &self,
-        _extension: &str,
-        _prog_id: &str,
-        _scope: InstallScope,
-    ) -> Result<()> {
-        Err(Self::unsupported("unregister_file_association"))
-    }
-
-    fn find_running_processes(&self, _names: &[String]) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
-    fn run_command(
-        &self,
-        _program: &str,
-        _args: &[String],
-        _working_dir: Option<&Path>,
-    ) -> Result<CommandOutput> {
-        Err(Self::unsupported("run_command"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use semver::Version;
     use unbound_installer_core::{
-        AppMetadata, ComponentSpec, InstallConfig, InstallReceipt, ThemeSpec,
+        AppMetadata, ArpEntry, CommandOutput, ComponentSpec, FileAssociationRequest, InstallConfig,
+        InstallReceipt, RegistryHive, RegistryValue, Result, ShortcutRequest, ThemeSpec,
     };
 
     use super::*;
