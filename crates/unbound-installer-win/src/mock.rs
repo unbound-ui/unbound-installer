@@ -106,6 +106,8 @@ struct MockState {
     orphan_cleanup_calls: Vec<PathBuf>,
     arp_entries: BTreeMap<(u8, String), ArpEntry>,
     shortcuts: BTreeMap<PathBuf, ShortcutRequest>,
+    shortcut_cache_refreshes: Vec<InstallScope>,
+    cross_account_elevation_warning: Option<String>,
     path_entries: HashMap<InstallScope, Vec<PathBuf>>,
     file_associations: BTreeMap<(u8, String), FileAssociationRequest>,
     broadcast_count: usize,
@@ -175,6 +177,8 @@ impl MockState {
             orphan_cleanup_calls: Vec::new(),
             arp_entries: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            shortcut_cache_refreshes: Vec::new(),
+            cross_account_elevation_warning: None,
             path_entries,
             file_associations: BTreeMap::new(),
             broadcast_count: 0,
@@ -529,6 +533,17 @@ impl MockSystemAdapter {
     #[must_use]
     pub fn orphan_cleanup_calls(&self) -> Vec<PathBuf> {
         self.lock().orphan_cleanup_calls.clone()
+    }
+
+    /// 配置模拟的异账号 UAC 提权 `PerUser` 诊断告警。
+    pub fn set_cross_account_elevation_warning(&self, warning: Option<String>) {
+        self.lock().cross_account_elevation_warning = warning;
+    }
+
+    /// 返回按调用顺序记录的全部快捷方式缓存刷新作用域列表。
+    #[must_use]
+    pub fn shortcut_cache_refreshes(&self) -> Vec<InstallScope> {
+        self.lock().shortcut_cache_refreshes.clone()
     }
 }
 
@@ -1075,9 +1090,20 @@ impl SystemAdapter for MockSystemAdapter {
         let base_dir = resolve_mock_shortcut_dir(&state.env_vars, req);
         let shortcut_path = normalize_path(&base_dir.join(format!("{}.lnk", req.name)));
         state.ensure_parent_dirs(&shortcut_path);
+        // 写入包含核心属性的可验证字节内容，支持覆盖前 BackedUpFile 事务回滚断言。
+        let encoded = format!(
+            "target={};args={};wd={};desc={};icon={:?}#{};aumid={}",
+            req.target.display(),
+            req.arguments.as_deref().unwrap_or(""),
+            req.working_dir.display(),
+            req.description.as_deref().unwrap_or(""),
+            req.icon,
+            req.icon_index,
+            req.app_user_model_id.as_deref().unwrap_or(""),
+        );
         state
             .files
-            .insert(shortcut_path.clone(), b"LNK_MOCK".to_vec());
+            .insert(shortcut_path.clone(), encoded.into_bytes());
         state.shortcuts.insert(shortcut_path.clone(), req.clone());
         Ok(shortcut_path)
     }
@@ -1105,10 +1131,55 @@ impl SystemAdapter for MockSystemAdapter {
         vec![normalize_path(&root)]
     }
 
+    fn desktop_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
+        let state = self.lock();
+        let root = match scope {
+            InstallScope::PerUser => {
+                let profile = state
+                    .env_vars
+                    .get("USERPROFILE")
+                    .map_or("C:/Users/TestUser", String::as_str);
+                PathBuf::from(format!("{profile}/Desktop"))
+            }
+            InstallScope::PerMachine => {
+                let public_dir = state
+                    .env_vars
+                    .get("PUBLIC")
+                    .map_or("C:/Users/Public", String::as_str);
+                PathBuf::from(format!("{public_dir}/Desktop"))
+            }
+        };
+        vec![normalize_path(&root)]
+    }
+
+    fn refresh_shortcut_cache(&self, scope: InstallScope) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("refresh_shortcut_cache")?;
+        state.shortcut_cache_refreshes.push(scope);
+        Ok(())
+    }
+
+    fn check_cross_account_elevation_warning(&self, scope: InstallScope) -> Option<String> {
+        if scope != InstallScope::PerUser {
+            return None;
+        }
+        self.lock().cross_account_elevation_warning.clone()
+    }
+
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
         let mut state = self.lock();
         state.check_operation_fault("remove_shortcut")?;
         let norm = normalize_path(path);
+        if state.locked_paths.contains(&norm) {
+            if state.reboot_delete_access_denied {
+                return Err(InstallerError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("shortcut is locked by another process: {}", norm.display()),
+                )));
+            }
+            state.reboot_delete_paths.push(norm);
+            return Ok(());
+        }
         state.shortcuts.remove(&norm);
         state.files.remove(&norm);
         Ok(())
