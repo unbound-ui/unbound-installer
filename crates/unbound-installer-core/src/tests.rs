@@ -2877,3 +2877,12 @@ fn legacy_receipt_without_shortcut_locations_offered_deserializes_cleanly() {
     assert!(receipt.shortcut_locations_offered.is_empty());
     assert_eq!(receipt.shortcuts.len(), 1);
 }
+
+#[test]
+fn system_adapter_launch_application_default_is_noop_ok() {
+    let sys = StubSystem::new();
+    let exe_path = PathBuf::from("/opt/demo/app.exe");
+    let working_dir = PathBuf::from("/opt/demo");
+    sys.launch_application(&exe_path, &working_dir)
+        .expect("default launch_application implementation should return Ok(())");
+}

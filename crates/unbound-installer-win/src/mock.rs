@@ -79,6 +79,8 @@ pub struct FaultInjection {
     pub fail_on_registry: Option<Option<String>>,
     /// 调用提权重启时触发失败。
     pub fail_on_relaunch: bool,
+    /// 启动目标应用程序时触发失败。
+    pub fail_on_launch_application: bool,
     /// 广播环境变量变更时触发失败。
     pub fail_on_broadcast: bool,
     /// 按操作名称（如 `"write_file"`、`"register_arp"`）触发失败并附自定义错误信息。
@@ -101,6 +103,7 @@ struct MockState {
     reboot_delete_paths: Vec<PathBuf>,
     reboot_delete_access_denied: bool,
     self_delete_calls: Vec<(PathBuf, PathBuf)>,
+    launched_applications: Vec<(PathBuf, PathBuf)>,
     spawned_detached: Vec<ExecutedCommand>,
     waited_pids: Vec<u32>,
     orphan_cleanup_calls: Vec<PathBuf>,
@@ -172,6 +175,7 @@ impl MockState {
             reboot_delete_paths: Vec::new(),
             reboot_delete_access_denied: false,
             self_delete_calls: Vec::new(),
+            launched_applications: Vec::new(),
             spawned_detached: Vec::new(),
             waited_pids: Vec::new(),
             orphan_cleanup_calls: Vec::new(),
@@ -377,6 +381,11 @@ impl MockSystemAdapter {
         self.lock().faults.fail_on_registry = Some(subkey_pattern);
     }
 
+    /// 便捷配置：启动目标应用程序时注入失败。
+    pub fn inject_fail_on_launch_application(&self) {
+        self.lock().faults.fail_on_launch_application = true;
+    }
+
     /// 便捷配置：按操作名注入自定义失败。
     pub fn inject_fail_on_operation(
         &self,
@@ -515,6 +524,12 @@ impl MockSystemAdapter {
     #[must_use]
     pub fn self_delete_calls(&self) -> Vec<(PathBuf, PathBuf)> {
         self.lock().self_delete_calls.clone()
+    }
+
+    /// 返回按调用顺序记录的全部 `launch_application` 调用 `(exe_path, working_dir)`。
+    #[must_use]
+    pub fn launched_applications(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.lock().launched_applications.clone()
     }
 
     /// 返回所有通过 `spawn_detached` 拉起的后台进程记录。
@@ -1340,6 +1355,25 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(())
     }
 
+    fn launch_application(&self, exe_path: &Path, working_dir: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("launch_application")?;
+        if state.faults.fail_on_launch_application {
+            state.faults.fail_on_launch_application = false;
+            return Err(InstallerError::System {
+                operation: "launch_application".to_owned(),
+                detail: format!(
+                    "injected launch_application failure for '{}'",
+                    exe_path.display()
+                ),
+            });
+        }
+        state
+            .launched_applications
+            .push((normalize_path(exe_path), normalize_path(working_dir)));
+        Ok(())
+    }
+
     fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
         let mut state = self.lock();
         state.check_operation_fault("schedule_orphan_self_cleanup")?;
@@ -1509,4 +1543,40 @@ fn collect_mock_registry_chain(subkey: &str) -> Vec<String> {
         chain.push(current.clone());
     }
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use unbound_installer_core::{InstallerError, SystemAdapter};
+
+    use super::MockSystemAdapter;
+
+    #[test]
+    fn mock_launch_application_records_paths_and_supports_fault_injection() {
+        let mock = MockSystemAdapter::new();
+        let exe = PathBuf::from(r"C:\Apps\Demo\bin\demo.exe");
+        let work_dir = PathBuf::from(r"C:\Apps\Demo");
+
+        mock.launch_application(&exe, &work_dir)
+            .expect("launch_application should succeed");
+        assert_eq!(
+            mock.launched_applications(),
+            vec![(
+                PathBuf::from("C:/Apps/Demo/bin/demo.exe"),
+                PathBuf::from("C:/Apps/Demo"),
+            )]
+        );
+
+        mock.inject_fail_on_launch_application();
+        let err = mock
+            .launch_application(&exe, &work_dir)
+            .expect_err("injected fault should fail launch_application");
+        assert!(matches!(
+            err,
+            InstallerError::System { ref operation, .. } if operation == "launch_application"
+        ));
+        assert_eq!(mock.launched_applications().len(), 1);
+    }
 }

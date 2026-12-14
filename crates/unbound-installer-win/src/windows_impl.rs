@@ -1415,6 +1415,37 @@ impl SystemAdapter for WindowsSystemAdapter {
         Ok(())
     }
 
+    fn launch_application(&self, exe_path: &Path, working_dir: &Path) -> Result<()> {
+        let exe_wide = path_to_wide_null(exe_path);
+        let dir_wide = path_to_wide_null(working_dir);
+
+        // SAFETY: 所有 PCWSTR 参数均以 NUL 结尾且在 ShellExecuteW 调用期间保持存活。
+        let instance = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR(dir_wide.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        // Win32 约定：ShellExecuteW 返回值大于 32 表示成功启动目标进程；
+        // 使用 "open" 动词可对 requireAdministrator 应用由 Shell 自动触发 UAC 提权并隔离 stdio 句柄。
+        let code = instance.0 as isize;
+        if code <= 32 {
+            return Err(sys_err(
+                "launch_application",
+                format!(
+                    "ShellExecuteW('open') failed for '{}' with code {code}",
+                    exe_path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
         // 先尝试 NTFS ADS 重命名 + FileDispositionInfo 自删（无需管理员权限，进程退出瞬间归零）。
         if try_ntfs_self_delete_via_ads(exe_path) {
@@ -2285,5 +2316,57 @@ mod tests {
         adapter
             .refresh_shortcut_cache(InstallScope::PerUser)
             .expect("refresh_shortcut_cache should succeed");
+    }
+
+    #[test]
+    fn windows_launch_application_passes_working_dir_and_reports_missing_exe_error() {
+        use std::time::{Duration, Instant};
+
+        use unbound_installer_core::InstallerError;
+
+        let adapter = WindowsSystemAdapter::new();
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+        let work_dir = temp_dir.path().join("work_dir");
+        fs::create_dir_all(&work_dir).expect("create work dir should succeed");
+
+        let marker = temp_dir.path().join("cwd_marker.txt");
+        let script = temp_dir.path().join("probe.cmd");
+        fs::write(
+            &script,
+            format!(
+                "@echo off\r\necho %CD%>\"{}\"\r\nexit /b 0\r\n",
+                marker.display()
+            ),
+        )
+        .expect("write probe script should succeed");
+
+        adapter
+            .launch_application(&script, &work_dir)
+            .expect("ShellExecuteW('open') should launch probe script");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !marker.exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let recorded = fs::read_to_string(&marker).expect("probe script should write cwd marker");
+        assert!(
+            recorded
+                .trim()
+                .eq_ignore_ascii_case(&work_dir.to_string_lossy()),
+            "working_dir mismatch: got '{}', expected '{}'",
+            recorded.trim(),
+            work_dir.display()
+        );
+
+        let missing = temp_dir.path().join("nonexistent_app.exe");
+        let err = adapter
+            .launch_application(&missing, &work_dir)
+            .expect_err("missing executable should return InstallerError::System");
+        assert!(matches!(
+            err,
+            InstallerError::System { ref operation, ref detail }
+                if operation == "launch_application"
+                    && detail.contains("ShellExecuteW('open') failed")
+        ));
     }
 }
