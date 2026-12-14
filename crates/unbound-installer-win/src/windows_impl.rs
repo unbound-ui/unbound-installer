@@ -2333,7 +2333,10 @@ mod tests {
         let script = temp_dir.path().join("probe.cmd");
         fs::write(
             &script,
-            format!("@echo off\r\necho %CD%>\"{}\"\r\nexit /b 0\r\n", marker.display()),
+            format!(
+                "@echo off\r\necho %CD%>\"{}\"\r\nexit /b 0\r\n",
+                marker.display()
+            ),
         )
         .expect("write probe script should succeed");
 

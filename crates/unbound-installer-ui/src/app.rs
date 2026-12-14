@@ -3307,7 +3307,13 @@ mod tests {
             WizardPage::Complete
         );
         click_widget(&mut harness2, keys::CHECK_LAUNCH);
-        assert!(!harness2.runtime().state().view_model().launch_after_finish());
+        assert!(
+            !harness2
+                .runtime()
+                .state()
+                .view_model()
+                .launch_after_finish()
+        );
         click_widget(&mut harness2, keys::BTN_FINISH);
         assert!(
             launched_unchecked
