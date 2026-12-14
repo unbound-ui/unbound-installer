@@ -2372,6 +2372,7 @@ dependencies = [
  "unbound-headless",
  "unbound-icons",
  "unbound-installer-core",
+ "unbound-installer-win",
  "unbound-math",
  "unbound-platform",
  "unbound-theme",
