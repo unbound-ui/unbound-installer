@@ -222,7 +222,11 @@ fn classify_receipt_shortcut_is_desktop(
 
     // 兜底：若历史收据来自非当前环境变量对应的路径，按路径段做保守识别。
     let norm = normalize_path_ci(path);
-    if norm.split('/').any(|seg| seg == "desktop" || seg == "桌面") {
+    const DESKTOP_SEGMENT_ZH: &str = "桌面"; // lang-ok: localized Chinese desktop folder name fallback
+    if norm
+        .split('/')
+        .any(|seg| seg == "desktop" || seg == DESKTOP_SEGMENT_ZH)
+    {
         return Some(true);
     }
     if norm.contains("/start menu/")
@@ -1306,7 +1310,7 @@ impl<'a> InstallEngine<'a> {
                 let working_dir = match &spec.working_dir {
                     Some(template) => {
                         let expanded = expand_path(template, &var_ctx, self.sys);
-                        if expanded.is_absolute() {
+                        if is_cross_platform_absolute(&expanded) {
                             expanded
                         } else {
                             install_dir.join(expanded)
@@ -2640,6 +2644,22 @@ fn normalize_registry_subkey_key(subkey: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 判断路径在 Unix 或 Windows 语义下是否为绝对路径（兼容 Unix `/...`、Windows 盘符 `C:\...`/`C:/...` 与 UNC `\\...`/`//...`）。
+fn is_cross_platform_absolute(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with('/') || raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// 规范化路径用于跨平台大小写不敏感前缀比对（统一 `/` 分隔符、去除尾斜杠并转小写）。
 fn normalize_path_ci(path: &Path) -> String {
     path.to_string_lossy()
@@ -2992,4 +3012,25 @@ fn parse_semver_token(token: &str) -> Option<Version> {
         return Some(Version::new(major, minor, patch));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_cross_platform_absolute;
+
+    #[test]
+    fn cross_platform_absolute_recognizes_unix_windows_and_unc_paths() {
+        assert!(is_cross_platform_absolute(Path::new("/opt/unbound/bin")));
+        assert!(is_cross_platform_absolute(Path::new(r"C:\Apps\Demo\bin")));
+        assert!(is_cross_platform_absolute(Path::new("C:/Apps/Demo/bin")));
+        assert!(is_cross_platform_absolute(Path::new(r"\\server\share\bin")));
+        assert!(is_cross_platform_absolute(Path::new("//server/share/bin")));
+
+        assert!(!is_cross_platform_absolute(Path::new("bin")));
+        assert!(!is_cross_platform_absolute(Path::new("sub/dir")));
+        assert!(!is_cross_platform_absolute(Path::new("C:relative")));
+        assert!(!is_cross_platform_absolute(Path::new("")));
+    }
 }

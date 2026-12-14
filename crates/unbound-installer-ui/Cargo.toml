@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 unbound-installer-core.workspace = true
+unbound-installer-win.workspace = true
 unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "9beb6f78a7866ab5827d6dd13236529e33f9c2c8" }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "9beb6f78a7866ab5827d6dd13236529e33f9c2c8" }
 unbound-asset = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "9beb6f78a7866ab5827d6dd13236529e33f9c2c8" }

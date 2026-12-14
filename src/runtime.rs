@@ -937,6 +937,7 @@ fn prepare_gui_launch_config_with_options(
         uninstall_size_scanner: Some(uninstall_size_scanner),
         extension,
         splash,
+        system: Some(Arc::clone(&ctx.sys)),
     })
 }
 

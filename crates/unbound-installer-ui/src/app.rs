@@ -38,7 +38,8 @@ use unbound_widgets::{
 use unbound_installer_core::{
     CancellationToken, ExistingInstallState, ExitCode, FnProgressSink, InstallAction,
     InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallerError,
-    InstallerManifest, ProgressSink, Result, ThemePreference, UninstallSizeBreakdown,
+    InstallerManifest, ProgressSink, Result, SystemAdapter, ThemePreference,
+    UninstallSizeBreakdown,
 };
 
 use crate::extension::WizardExtension;
@@ -229,6 +230,8 @@ pub struct GuiLaunchConfig {
     pub extension: Option<Arc<dyn WizardExtension>>,
     /// 可选的启动画面配置；为 `None` 时默认启用 `SplashConfig::default()`。
     pub splash: Option<SplashConfig>,
+    /// 可选的平台系统适配器（用于解析平台原生根目录与旧收据快捷方式状态）；未传入时回落到默认平台适配器。
+    pub system: Option<Arc<dyn SystemAdapter>>,
 }
 
 /// 跨线程投递到 UI 线程的强类型事件队列项。
@@ -341,8 +344,22 @@ impl InstallerApp {
     /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
-        let mut vm =
-            WizardViewModel::new(config.manifest, config.existing_state, config.default_dir);
+        let default_sys = if config.system.is_none() {
+            Some(unbound_installer_win::default_system_adapter())
+        } else {
+            None
+        };
+        let sys: &dyn SystemAdapter = match (&config.system, &default_sys) {
+            (Some(s), _) => s.as_ref(),
+            (None, Some(s)) => s.as_ref(),
+            (None, None) => unreachable!(),
+        };
+        let mut vm = WizardViewModel::new_with_system(
+            config.manifest,
+            config.existing_state,
+            config.default_dir,
+            sys,
+        );
         if let Some(breakdown) = config.uninstall_breakdown {
             vm.set_uninstall_breakdown(breakdown);
         }
@@ -2132,6 +2149,7 @@ mod tests {
             uninstall_size_scanner: None,
             extension: None,
             splash: None,
+            system: None,
         }
     }
 
