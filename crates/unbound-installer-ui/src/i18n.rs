@@ -458,6 +458,23 @@ pub struct UiStrings {
 }
 
 impl UiStrings {
+    /// 构造与当前界面语言同步的 [`unbound_widgets::PathPickerLabels`]，
+    /// 同步本地化路径选择器的宽态浏览按钮、窄态提示、目录占位符与静态校验提示文案。
+    #[must_use]
+    pub fn path_picker_labels(&self) -> unbound_widgets::PathPickerLabels {
+        unbound_widgets::PathPickerLabels {
+            placeholder_directory: self.destination_placeholder.to_owned(),
+            browse_label: self.btn_browse.to_owned(),
+            browse_tooltip: self.btn_browse.to_owned(),
+            error_empty: self.path_err_empty.to_owned(),
+            error_control_character: self.path_err_invalid_chars.to_owned(),
+            error_invalid_character: self.path_err_invalid_chars.to_owned(),
+            error_trailing_dot_or_space: self.path_err_invalid_chars.to_owned(),
+            error_reserved_device_name: self.path_err_invalid_chars.to_owned(),
+            ..unbound_widgets::PathPickerLabels::default()
+        }
+    }
+
     /// 格式化窗口标题（如 `"MyApp Setup"` / `"MyApp 安装程序"`）。
     #[must_use]
     pub fn window_title(&self, app_name: &str) -> String {
@@ -1637,5 +1654,24 @@ mod tests {
             assert!(summary.contains("MyApp"));
             assert!(summary.contains("/opt/dunting"));
         }
+    }
+
+    #[test]
+    fn path_picker_labels_localize_browse_button_and_errors() {
+        for &lang in Language::all() {
+            let s = lang.strings();
+            let desc = unbound_widgets::PathPickerDesc::directory("")
+                .with_labels(s.path_picker_labels())
+                .with_auto_validate(true);
+            assert_eq!(desc.effective_browse_label(), s.btn_browse);
+            assert_eq!(desc.effective_browse_tooltip(), s.btn_browse);
+            assert_eq!(desc.placeholder, s.destination_placeholder);
+            let (_, err_msg) = desc.effective_validation("");
+            assert_eq!(err_msg.as_deref(), Some(s.path_err_empty));
+        }
+        let zh = Language::ZhCn.strings();
+        let zh_desc = unbound_widgets::PathPickerDesc::directory("C:\\App")
+            .with_labels(zh.path_picker_labels());
+        assert_eq!(zh_desc.effective_browse_label(), "浏览...");
     }
 }

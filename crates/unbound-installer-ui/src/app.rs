@@ -910,10 +910,9 @@ impl InstallerApp {
 
                     card.text_primary(1405, s.destination_heading, 13.0, 600);
                     let picker_desc = PathPickerDesc::directory(current_dir)
-                        .with_placeholder(s.destination_placeholder)
+                        .with_labels(s.path_picker_labels())
                         .with_read_only(!vm.can_change_dir())
-                        .with_auto_validate(true)
-                        .with_browse_tooltip(s.btn_browse);
+                        .with_auto_validate(true);
                     card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
                     let mut opts_col = RawNodeDesc::container().column().gap(8.0);
