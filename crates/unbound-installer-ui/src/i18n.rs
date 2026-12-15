@@ -68,6 +68,19 @@ impl Language {
         }
     }
 
+    /// 转换为 `unbound-ui` 框架统一 [`unbound_widgets::Locale`]，用于同步内置组件多语言。
+    #[must_use]
+    pub const fn to_unbound_locale(self) -> unbound_widgets::Locale {
+        match self {
+            Self::En => unbound_widgets::Locale::EnUs,
+            Self::ZhCn => unbound_widgets::Locale::ZhCn,
+            Self::ZhTw => unbound_widgets::Locale::ZhTw,
+            Self::Ja => unbound_widgets::Locale::JaJp,
+            Self::De => unbound_widgets::Locale::DeDe,
+            Self::Fr => unbound_widgets::Locale::FrFr,
+        }
+    }
+
     /// 自动探测操作系统首选语言（Windows 优先读取 `GetUserDefaultLocaleName`，类 Unix 读取 POSIX 环境变量），
     /// 无法识别或不在支持列表时回退为 [`Language::En`]。
     #[must_use]
@@ -458,23 +471,6 @@ pub struct UiStrings {
 }
 
 impl UiStrings {
-    /// 构造与当前界面语言同步的 [`unbound_widgets::PathPickerLabels`]，
-    /// 同步本地化路径选择器的宽态浏览按钮、窄态提示、目录占位符与静态校验提示文案。
-    #[must_use]
-    pub fn path_picker_labels(&self) -> unbound_widgets::PathPickerLabels {
-        unbound_widgets::PathPickerLabels {
-            placeholder_directory: self.destination_placeholder.to_owned(),
-            browse_label: self.btn_browse.to_owned(),
-            browse_tooltip: self.btn_browse.to_owned(),
-            error_empty: self.path_err_empty.to_owned(),
-            error_control_character: self.path_err_invalid_chars.to_owned(),
-            error_invalid_character: self.path_err_invalid_chars.to_owned(),
-            error_trailing_dot_or_space: self.path_err_invalid_chars.to_owned(),
-            error_reserved_device_name: self.path_err_invalid_chars.to_owned(),
-            ..unbound_widgets::PathPickerLabels::default()
-        }
-    }
-
     /// 格式化窗口标题（如 `"MyApp Setup"` / `"MyApp 安装程序"`）。
     #[must_use]
     pub fn window_title(&self, app_name: &str) -> String {
@@ -1657,21 +1653,22 @@ mod tests {
     }
 
     #[test]
-    fn path_picker_labels_localize_browse_button_and_errors() {
+    fn language_maps_to_framework_locale_and_builtin_path_picker_labels() {
         for &lang in Language::all() {
             let s = lang.strings();
+            let locale = lang.to_unbound_locale();
             let desc = unbound_widgets::PathPickerDesc::directory("")
-                .with_labels(s.path_picker_labels())
+                .with_placeholder(s.destination_placeholder)
+                .with_locale(locale)
                 .with_auto_validate(true);
             assert_eq!(desc.effective_browse_label(), s.btn_browse);
             assert_eq!(desc.effective_browse_tooltip(), s.btn_browse);
             assert_eq!(desc.placeholder, s.destination_placeholder);
             let (_, err_msg) = desc.effective_validation("");
-            assert_eq!(err_msg.as_deref(), Some(s.path_err_empty));
+            assert!(err_msg.is_some());
         }
-        let zh = Language::ZhCn.strings();
         let zh_desc = unbound_widgets::PathPickerDesc::directory("C:\\App")
-            .with_labels(zh.path_picker_labels());
+            .with_locale(Language::ZhCn.to_unbound_locale());
         assert_eq!(zh_desc.effective_browse_label(), "浏览...");
     }
 }

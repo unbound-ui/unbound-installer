@@ -280,9 +280,10 @@ impl InstallerState {
         self.language
     }
 
-    /// 切换当前界面语言。
+    /// 切换当前界面语言，并同步更新 `unbound-ui` 框架全局语种。
     pub fn set_language(&mut self, language: Language) {
         self.language = language;
+        unbound_widgets::set_global_locale(language.to_unbound_locale());
     }
 
     /// 返回当前记录的退出码快照。
@@ -910,7 +911,7 @@ impl InstallerApp {
 
                     card.text_primary(1405, s.destination_heading, 13.0, 600);
                     let picker_desc = PathPickerDesc::directory(current_dir)
-                        .with_labels(s.path_picker_labels())
+                        .with_placeholder(s.destination_placeholder)
                         .with_read_only(!vm.can_change_dir())
                         .with_auto_validate(true);
                     card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
@@ -1457,6 +1458,7 @@ impl Application for InstallerApp {
 
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
         let vm = self.initial_vm.clone();
+        ctx.set_locale_enum(self.initial_language.to_unbound_locale());
         Self::apply_manifest_theme(vm.manifest(), ctx);
         // 默认禁止向业务下拉菜单注入「Inspect Element」，开发者仍可通过热键或设置 `UNBOUND_DEVTOOLS` 开启。
         let devtools_policy = if std::env::var_os("UNBOUND_DEVTOOLS").is_some() {
@@ -1501,6 +1503,7 @@ impl Application for InstallerApp {
         if let Some(idx) = ctx.take_context_menu_activated(keys::MENU_LANGUAGE) {
             if let Some(&lang) = Language::all().get(idx) {
                 state.set_language(lang);
+                ctx.set_locale_enum(lang.to_unbound_locale());
             }
             state.lang_menu.close(ContextClose::Selection);
             return EventOutcome::new(DirtyFlags::PAINT);
