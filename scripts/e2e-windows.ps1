@@ -604,6 +604,132 @@ data = "$runId"
         -Label 'PerUser StartMenu (explicit AUMID + icon_index=2 + custom working_dir)'
     Write-Host '  OK: dual shortcuts (full COM properties + AUMID + non-ASCII name) & multi-level registry verified'
 
+    # --- 阶段 B2：纯 Stub 维护闭环（删除桌面 .lnk -> query missing -> apply 重建并核验 AUMID 与收据一致 -> apply 禁用与收据同步 -> 升级不复活） ---
+    Write-Host "[Step 2b] Pure stub artifacts maintenance cycle (query, apply enable/disable, AUMID, receipt sync, no-resurrect)..."
+    $receiptPath = Join-Path $installDir '.unbound-installer-receipt.json'
+    Assert-True (Test-Path -LiteralPath $receiptPath) "Install receipt missing: $receiptPath"
+    $initialReceipt = [System.IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+    Assert-True ([int]$initialReceipt.schema_version -eq 2) "Expected receipt schema_version = 2, got $($initialReceipt.schema_version)"
+    Assert-True ([int]$initialReceipt.manifest_snapshot.artifacts_protocol_version -eq 1) "Expected manifest_snapshot.artifacts_protocol_version = 1"
+
+    $artifactsTmpDir = Join-Path $tempRoot 'artifacts-e2e'
+    [void](New-Item -ItemType Directory -Path $artifactsTmpDir -Force)
+    $normPath = { param([string]$p) return $p.TrimEnd('\') }
+
+    # 1. 手动删除桌面快捷方式并确认磁盘消失。
+    Remove-Item -LiteralPath $desktopShortcut -Force
+    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Desktop shortcut should be deleted before artifacts query'
+
+    # 2. 调用纯 Stub `artifacts query --json`，确认识别 `shortcut.desktop` 为 `missing` 且不泄露底层 `registry_entries`。
+    $queryRes = Invoke-ProcessExact -FilePath $installedUninstaller -Arguments @('artifacts', 'query', '--json')
+    Assert-ExitCode $queryRes 0 'pure stub artifacts query'
+    $queryJson = $queryRes.StdOut | ConvertFrom-Json
+    Assert-True ([int]$queryJson.protocol_version -eq 1) "Expected artifacts query protocol_version = 1, got $($queryJson.protocol_version)"
+    Assert-True ($queryJson.app_id -eq $appId) "Expected query app_id '$appId', got '$($queryJson.app_id)'"
+    Assert-True ($queryJson.scope -eq 'per_user') "Expected query scope 'per_user', got '$($queryJson.scope)'"
+    Assert-True (-not [bool]$queryJson.elevation_required) 'PerUser artifacts query should not require elevation'
+    Assert-True ([bool]$queryJson.elevation_supported) 'Windows artifacts query should report elevation_supported = true'
+    Assert-True ($queryJson.artifacts.Count -eq 2) "Expected exactly 2 projected artifacts (no registry_entries leak), got $($queryJson.artifacts.Count)"
+
+    $desktopArtifact = @($queryJson.artifacts | Where-Object { $_.id -eq 'shortcut.desktop' })
+    $startMenuArtifact = @($queryJson.artifacts | Where-Object { $_.id -eq 'shortcut.start_menu' })
+    Assert-True ($desktopArtifact.Count -eq 1) 'Expected shortcut.desktop descriptor in query response'
+    Assert-True ($desktopArtifact[0].state -eq 'missing') "Expected shortcut.desktop state 'missing', got '$($desktopArtifact[0].state)'"
+    Assert-True (-not [bool]$desktopArtifact[0].mandatory) 'Optional desktop shortcut should report mandatory = false'
+    Assert-True ($startMenuArtifact.Count -eq 1 -and $startMenuArtifact[0].state -eq 'present') 'Expected shortcut.start_menu state present'
+
+    # 3. 调用纯 Stub `artifacts apply` 重建桌面快捷方式，并核验磁盘存在、全属性/AUMID 与收据一致。
+    $enablePlanPath = Join-Path $artifactsTmpDir 'plan-enable.json'
+    $enableResultPath = Join-Path $artifactsTmpDir 'result-enable.json'
+    $enablePlanJson = @{
+        protocol_version = 1
+        operations       = @(
+            @{ id = 'shortcut.desktop'; action = 'enable' }
+        )
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($enablePlanPath, $enablePlanJson, [System.Text.UTF8Encoding]::new($false))
+
+    $enableRes = Invoke-ProcessExact -FilePath $installedUninstaller -Arguments @('artifacts', 'apply', '--plan-file', $enablePlanPath, '--result-file', $enableResultPath)
+    Assert-ExitCode $enableRes 0 'pure stub artifacts apply enable'
+    Assert-True (Test-Path -LiteralPath $enableResultPath) "Artifacts apply result file missing: $enableResultPath"
+    $enableResultJson = [System.IO.File]::ReadAllText($enableResultPath) | ConvertFrom-Json
+    Assert-True ([int]$enableResultJson.protocol_version -eq 1) 'Expected apply result protocol_version = 1'
+    Assert-True ($enableResultJson.status -eq 'ok') "Expected apply enable status 'ok', got '$($enableResultJson.status)'"
+    Assert-True ($enableResultJson.results.Count -eq 1) "Expected 1 apply result entry, got $($enableResultJson.results.Count)"
+    Assert-True ($enableResultJson.results[0].id -eq 'shortcut.desktop') 'Unexpected artifact id in enable result'
+    Assert-True ($enableResultJson.results[0].outcome -eq 'applied') "Expected enable outcome 'applied', got '$($enableResultJson.results[0].outcome)'"
+    Assert-True ($enableResultJson.results[0].new_state -eq 'present') "Expected enable new_state 'present', got '$($enableResultJson.results[0].new_state)'"
+
+    Assert-True (Test-Path -LiteralPath $desktopShortcut) 'Desktop shortcut should exist after artifacts apply enable'
+    Assert-ShortcutMatches `
+        -LnkPath $desktopShortcut `
+        -ExpectedTarget $installedExe `
+        -ExpectedWorkingDir $installDir `
+        -ExpectedArguments '--from-desktop' `
+        -ExpectedIconPath $installedExe `
+        -ExpectedIconIndex 1 `
+        -ExpectedDescription 'Launch Unbound E2E Desktop' `
+        -ExpectedAumid $appId `
+        -Label 'Rebuilt Desktop shortcut via pure stub artifacts apply'
+
+    $receiptAfterEnable = [System.IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+    $rebuiltProps = Read-ShortcutProperties -LnkPath $desktopShortcut
+    Assert-True ($rebuiltProps.AppUserModelId -eq $receiptAfterEnable.app_id) "Rebuilt .lnk AUMID '$($rebuiltProps.AppUserModelId)' must match receipt app_id '$($receiptAfterEnable.app_id)'"
+    $desktopInReceiptAfterEnable = @($receiptAfterEnable.shortcuts | Where-Object { (& $normPath ([string]$_)).Equals((& $normPath $desktopShortcut), [System.StringComparison]::OrdinalIgnoreCase) })
+    Assert-True ($desktopInReceiptAfterEnable.Count -ge 1) 'Receipt shortcuts must include rebuilt desktop shortcut'
+    Assert-True (@($receiptAfterEnable.shortcut_locations_offered) -contains 'desktop') 'Receipt shortcut_locations_offered must include desktop after enable'
+
+    # 4. 调用纯 Stub `artifacts apply` 禁用桌面快捷方式，核验磁盘删除与收据 `shortcuts`/`shortcut_locations_offered` 同步更新。
+    $disablePlanPath = Join-Path $artifactsTmpDir 'plan-disable.json'
+    $disableResultPath = Join-Path $artifactsTmpDir 'result-disable.json'
+    $disablePlanJson = @{
+        protocol_version = 1
+        operations       = @(
+            @{ id = 'shortcut.desktop'; action = 'disable' }
+        )
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($disablePlanPath, $disablePlanJson, [System.Text.UTF8Encoding]::new($false))
+
+    $disableRes = Invoke-ProcessExact -FilePath $installedUninstaller -Arguments @('artifacts', 'apply', '--plan-file', $disablePlanPath, '--result-file', $disableResultPath)
+    Assert-ExitCode $disableRes 0 'pure stub artifacts apply disable'
+    $disableResultJson = [System.IO.File]::ReadAllText($disableResultPath) | ConvertFrom-Json
+    Assert-True ($disableResultJson.status -eq 'ok') "Expected apply disable status 'ok', got '$($disableResultJson.status)'"
+    Assert-True ($disableResultJson.results[0].outcome -eq 'applied') "Expected disable outcome 'applied', got '$($disableResultJson.results[0].outcome)'"
+    Assert-True ($disableResultJson.results[0].new_state -eq 'missing') "Expected disable new_state 'missing', got '$($disableResultJson.results[0].new_state)'"
+    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Desktop shortcut should be deleted after artifacts apply disable'
+    Assert-True (Test-Path -LiteralPath $startMenuShortcut) 'Start Menu shortcut must remain intact when disabling desktop shortcut'
+
+    $receiptAfterDisable = [System.IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+    $desktopInReceiptAfterDisable = @($receiptAfterDisable.shortcuts | Where-Object { (& $normPath ([string]$_)).Equals((& $normPath $desktopShortcut), [System.StringComparison]::OrdinalIgnoreCase) })
+    $startMenuInReceiptAfterDisable = @($receiptAfterDisable.shortcuts | Where-Object { (& $normPath ([string]$_)).Equals((& $normPath $startMenuShortcut), [System.StringComparison]::OrdinalIgnoreCase) })
+    Assert-True ($desktopInReceiptAfterDisable.Count -eq 0) 'Receipt shortcuts must remove desktop shortcut after disable'
+    Assert-True ($startMenuInReceiptAfterDisable.Count -ge 1) 'Receipt shortcuts must preserve start menu shortcut after desktop disable'
+    Assert-True (@($receiptAfterDisable.shortcut_locations_offered) -contains 'desktop') 'Receipt shortcut_locations_offered must retain desktop after disable to prevent upgrade resurrection'
+
+    # 5. 验证经维护代理禁用桌面快捷方式后执行无参升级不会复活已关闭的可选快捷方式。
+    $upgNoResurrect = Invoke-ProcessExact -FilePath $setupExe -Arguments @('--silent', '--upgrade', '--scope', 'user', '--dir', $installDir)
+    Assert-ExitCode $upgNoResurrect 0 'upgrade after maintenance disable must not resurrect desktop shortcut'
+    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Upgrade must not resurrect desktop shortcut disabled via maintenance stub'
+    Assert-True (Test-Path -LiteralPath $startMenuShortcut) 'Upgrade must preserve start menu shortcut'
+
+    # 6. 通过 `artifacts apply` (`repair`) 恢复桌面快捷方式，供后续只读升级差量与卸载清理阶段使用。
+    $repairPlanPath = Join-Path $artifactsTmpDir 'plan-repair.json'
+    $repairResultPath = Join-Path $artifactsTmpDir 'result-repair.json'
+    $repairPlanJson = @{
+        protocol_version = 1
+        operations       = @(
+            @{ id = 'shortcut.desktop'; action = 'repair' }
+        )
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($repairPlanPath, $repairPlanJson, [System.Text.UTF8Encoding]::new($false))
+
+    $repairRes = Invoke-ProcessExact -FilePath $installedUninstaller -Arguments @('artifacts', 'apply', '--plan-file', $repairPlanPath, '--result-file', $repairResultPath)
+    Assert-ExitCode $repairRes 0 'pure stub artifacts apply repair'
+    $repairResultJson = [System.IO.File]::ReadAllText($repairResultPath) | ConvertFrom-Json
+    Assert-True ($repairResultJson.status -eq 'ok' -and $repairResultJson.results[0].new_state -eq 'present') 'Repair action must restore desktop shortcut'
+    Assert-True (Test-Path -LiteralPath $desktopShortcut) 'Desktop shortcut should exist after repair restore'
+    Write-Host '  OK: pure stub artifacts maintenance cycle (query/apply/AUMID/receipt/no-resurrect) verified'
+
     # --- 阶段 C：双快捷方式 Upgrade 差量删除与开始菜单空子目录回收 ---
     Write-Host "[Step 3] Upgrade shortcut diff deletion & Start Menu folder pruning..."
     # 将桌面快捷方式设为只读，验证升级差量删除能清除只读属性并成功删除。
