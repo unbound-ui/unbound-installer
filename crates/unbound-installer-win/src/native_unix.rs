@@ -328,6 +328,16 @@ impl SystemAdapter for NativeSystemAdapter {
         Ok(())
     }
 
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(from, to)?;
+        Ok(())
+    }
+
     fn copy_file_prefix(&self, from: &Path, to: &Path, max_bytes: u64) -> Result<()> {
         if let Some(parent) = to.parent()
             && !parent.as_os_str().is_empty()

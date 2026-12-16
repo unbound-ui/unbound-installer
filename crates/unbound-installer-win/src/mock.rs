@@ -820,6 +820,36 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(())
     }
 
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut state = self.lock();
+        state.check_operation_fault("rename_file")?;
+        let norm_from = normalize_path(from);
+        let norm_to = normalize_path(to);
+        if state.permission_denied_paths.contains(&norm_from)
+            || state.permission_denied_paths.contains(&norm_to)
+            || state.locked_paths.contains(&norm_from)
+            || state.locked_paths.contains(&norm_to)
+        {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "permission denied renaming {} -> {}",
+                    norm_from.display(),
+                    norm_to.display()
+                ),
+            )));
+        }
+        let Some(bytes) = state.files.remove(&norm_from) else {
+            return Err(InstallerError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("file not found: {}", norm_from.display()),
+            )));
+        };
+        state.ensure_parent_dirs(&norm_to);
+        state.files.insert(norm_to, bytes);
+        Ok(())
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
         let mut state = self.lock();
         state.check_operation_fault("remove_file")?;

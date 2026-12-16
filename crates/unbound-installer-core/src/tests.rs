@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::budget::{OwnershipBucket, PathOwnershipBudget, SizeScanReport};
-use crate::cli::{ExitCode, RuntimeCliArgs};
+use crate::cli::{ArtifactsSubcommand, ExitCode, RuntimeCliArgs};
 use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallRequest, ShortcutResolveMode,
     resolve_shortcut_defaults,
@@ -3055,4 +3055,105 @@ fn system_adapter_default_probe_and_elevation_methods_return_safe_defaults() {
             .expect("default probe_file_association"),
         ProbeStatus::Missing
     );
+}
+
+#[test]
+fn cli_parses_artifacts_query_and_apply_subcommands_while_preserving_flat_flags() {
+    let query_args = RuntimeCliArgs::parse_args(["artifacts", "query", "--json", "--dir", "/opt/demo"])
+        .expect("parse artifacts query");
+    assert_eq!(
+        query_args.artifacts,
+        Some(ArtifactsSubcommand::Query { json: true })
+    );
+    assert_eq!(query_args.dir, Some(PathBuf::from("/opt/demo")));
+    assert!(!query_args.silent);
+    assert!(query_args.action.is_none());
+
+    let query_leading_dir =
+        RuntimeCliArgs::parse_args(["--dir=/opt/demo", "artifacts", "query", "--json"])
+            .expect("parse artifacts query with leading --dir");
+    assert_eq!(
+        query_leading_dir.artifacts,
+        Some(ArtifactsSubcommand::Query { json: true })
+    );
+    assert_eq!(query_leading_dir.dir, Some(PathBuf::from("/opt/demo")));
+
+    let apply_stdio = RuntimeCliArgs::parse_args(["artifacts", "apply", "--json"])
+        .expect("parse artifacts apply stdio");
+    assert_eq!(
+        apply_stdio.artifacts,
+        Some(ArtifactsSubcommand::Apply {
+            json: true,
+            plan_file: None,
+            result_file: None,
+        })
+    );
+    assert!(apply_stdio.dir.is_none());
+
+    let apply_files = RuntimeCliArgs::parse_args([
+        "artifacts",
+        "apply",
+        "--dir",
+        "C:/Program Files/Demo",
+        "--plan-file",
+        "C:/Temp/plan.json",
+        "--result-file=C:/Temp/result.json",
+    ])
+    .expect("parse artifacts apply with files");
+    assert_eq!(
+        apply_files.artifacts,
+        Some(ArtifactsSubcommand::Apply {
+            json: false,
+            plan_file: Some(PathBuf::from("C:/Temp/plan.json")),
+            result_file: Some(PathBuf::from("C:/Temp/result.json")),
+        })
+    );
+    assert_eq!(apply_files.dir, Some(PathBuf::from("C:/Program Files/Demo")));
+
+    // 既有扁平参数与无参数双击语义保持 100% 零回归。
+    let flat = RuntimeCliArgs::parse_args(["--silent", "--uninstall", "--dir", "/opt/demo"])
+        .expect("parse flat uninstall flags");
+    assert!(flat.silent);
+    assert_eq!(flat.action, Some(InstallAction::Uninstall));
+    assert!(flat.artifacts.is_none());
+
+    let double_click = RuntimeCliArgs::parse_args(std::iter::empty::<&str>())
+        .expect("parse empty double-click args");
+    assert_eq!(double_click, RuntimeCliArgs::default());
+
+    let help = RuntimeCliArgs::help_text("uninstall.exe");
+    assert!(help.contains("artifacts query --json"));
+    assert!(help.contains("artifacts apply"));
+}
+
+#[test]
+fn cli_rejects_invalid_and_conflicting_artifacts_subcommand_args() {
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts", "unknown"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts", "query", "--plan-file", "p.json"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts", "apply", "--plan-file="]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts", "apply", "--result-file="]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["--uninstall", "artifacts", "query", "--json"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["--package", "demo.upkg", "artifacts", "apply"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
 }

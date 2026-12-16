@@ -34,7 +34,7 @@ pub use crate::artifacts::{
 pub use crate::budget::{
     BudgetRule, BudgetSummary, OwnershipBucket, PathOwnershipBudget, SizeScanReport,
 };
-pub use crate::cli::{ExitCode, RuntimeCliArgs};
+pub use crate::cli::{ArtifactsSubcommand, ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
     ResolvedShortcutDefaults, ShortcutResolveMode, UninstallSizeBreakdown, parse_loose_semver,

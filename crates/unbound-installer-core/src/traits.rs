@@ -186,6 +186,12 @@ pub trait SystemAdapter: Send + Sync {
         self.write_file(to, &bytes[..limit])
     }
 
+    /// 原子重命名或覆盖移动文件（常用于同目录临时文件原子替换目标文件）。
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        self.copy_file(from, to)?;
+        self.remove_file(from)
+    }
+
     /// 删除单个文件。
     fn remove_file(&self, path: &Path) -> Result<()>;
 

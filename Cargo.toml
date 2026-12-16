@@ -45,6 +45,7 @@ default = ["gui"]
 gui = ["dep:unbound-installer-ui"]
 
 [dependencies]
+serde_json.workspace = true
 unbound-installer-core.workspace = true
 unbound-installer-pack.workspace = true
 unbound-installer-win.workspace = true
