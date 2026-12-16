@@ -2393,7 +2393,8 @@ mod tests {
         click_widget(&mut harness, keys::BTN_NEXT); // Options
         click_widget(&mut harness, keys::BTN_NEXT); // Installing
 
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if progress_sent.load(Ordering::SeqCst) {
                 let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
                     id: EVT_DRAIN_QUEUE,
@@ -2413,7 +2414,8 @@ mod tests {
         );
 
         let _ = proceed_tx.send(());
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
                 id: EVT_DRAIN_QUEUE,
                 payload: String::new(),
@@ -2453,7 +2455,9 @@ mod tests {
         click_widget(&mut harness, keys::BTN_NEXT); // Options
         click_widget(&mut harness, keys::BTN_NEXT); // Installing
 
-        for _ in 0..100 {
+        // Windows 调试构建下并发跑测时 panic 栈展开耗时可能超过 500ms，使用墙钟超时避免假失败。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
                 id: EVT_DRAIN_QUEUE,
                 payload: String::new(),
@@ -3229,7 +3233,8 @@ mod tests {
         click_widget(&mut harness, keys::BTN_NEXT); // Options
         click_widget(&mut harness, keys::BTN_NEXT); // Installing
 
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
                 id: EVT_DRAIN_QUEUE,
                 payload: String::new(),
@@ -3292,7 +3297,8 @@ mod tests {
         click_widget(&mut harness2, keys::BTN_NEXT); // Options
         click_widget(&mut harness2, keys::BTN_NEXT); // Installing
 
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             let _ = harness2.runtime_mut().dispatch(AppEvent::Custom {
                 id: EVT_DRAIN_QUEUE,
                 payload: String::new(),

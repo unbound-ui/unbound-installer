@@ -2341,6 +2341,7 @@ dependencies = [
 name = "unbound-installer"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tempfile",
  "unbound-installer-core",
  "unbound-installer-pack",
