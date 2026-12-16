@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use unbound_installer_core::{
-    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SizeScanReport, SystemAdapter,
+    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, ProbeStatus,
+    RegistryHive, RegistryValue, Result, ShortcutLocation, ShortcutRequest, SizeScanReport,
+    SystemAdapter,
 };
 
 /// 默认模拟可用磁盘空间（10 GiB）。
@@ -21,6 +22,9 @@ const DEFAULT_CURRENT_EXE: &str = "C:/Temp/unbound-setup.exe";
 /// 外部钩子命令处理回调类型别名。
 pub type CommandHandler =
     Arc<dyn Fn(&str, &[String], Option<&Path>) -> Result<CommandOutput> + Send + Sync>;
+
+/// 同步提权执行（`run_elevated_and_wait`）回调类型别名。
+pub type ElevatedRunHandler = Arc<dyn Fn(&[String]) -> Result<u32> + Send + Sync>;
 
 /// 单次已执行外部命令的审计记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +83,8 @@ pub struct FaultInjection {
     pub fail_on_registry: Option<Option<String>>,
     /// 调用提权重启时触发失败。
     pub fail_on_relaunch: bool,
+    /// 调用同步提权等待时模拟用户取消 UAC（返回 `InstallerError::ElevationCancelled`）。
+    pub fail_on_elevated_run_cancelled: bool,
     /// 启动目标应用程序时触发失败。
     pub fail_on_launch_application: bool,
     /// 广播环境变量变更时触发失败。
@@ -97,6 +103,10 @@ struct MockState {
     symlinks: BTreeSet<PathBuf>,
     available_disk_space: u64,
     is_elevated: bool,
+    interactive_elevation_supported: bool,
+    elevated_run_exit_code: u32,
+    elevated_run_handler: Option<ElevatedRunHandler>,
+    elevated_run_calls: Vec<Vec<String>>,
     current_executable: PathBuf,
     registry: BTreeMap<RegistryKey, RegistryValue>,
     registry_keys: BTreeSet<(u8, String)>,
@@ -169,6 +179,10 @@ impl MockState {
             symlinks: BTreeSet::new(),
             available_disk_space: DEFAULT_DISK_SPACE_BYTES,
             is_elevated: false,
+            interactive_elevation_supported: true,
+            elevated_run_exit_code: 0,
+            elevated_run_handler: None,
+            elevated_run_calls: Vec::new(),
             current_executable: current_exe,
             registry: BTreeMap::new(),
             registry_keys: BTreeSet::new(),
@@ -560,6 +574,39 @@ impl MockSystemAdapter {
     pub fn shortcut_cache_refreshes(&self) -> Vec<InstallScope> {
         self.lock().shortcut_cache_refreshes.clone()
     }
+
+    /// 配置是否支持交互式弹窗提权（链式构造，默认 `true`）。
+    #[must_use]
+    pub fn with_interactive_elevation_supported(self, supported: bool) -> Self {
+        self.lock().interactive_elevation_supported = supported;
+        self
+    }
+
+    /// 动态设置是否支持交互式弹窗提权。
+    pub fn set_interactive_elevation_supported(&self, supported: bool) {
+        self.lock().interactive_elevation_supported = supported;
+    }
+
+    /// 配置默认 `run_elevated_and_wait` 返回的提权子进程退出码。
+    pub fn set_elevated_run_exit_code(&self, exit_code: u32) {
+        self.lock().elevated_run_exit_code = exit_code;
+    }
+
+    /// 注入一次性的 UAC 取消错误，使下一次 `run_elevated_and_wait` 返回 `ElevationCancelled`。
+    pub fn inject_elevation_cancelled(&self) {
+        self.lock().faults.fail_on_elevated_run_cancelled = true;
+    }
+
+    /// 配置自定义 `run_elevated_and_wait` 回调处理器（用于模拟提权子进程副作用）。
+    pub fn set_elevated_run_handler(&self, handler: ElevatedRunHandler) {
+        self.lock().elevated_run_handler = Some(handler);
+    }
+
+    /// 返回按调用顺序记录的全部 `run_elevated_and_wait` 参数列表。
+    #[must_use]
+    pub fn elevated_run_calls(&self) -> Vec<Vec<String>> {
+        self.lock().elevated_run_calls.clone()
+    }
 }
 
 impl SystemAdapter for MockSystemAdapter {
@@ -598,6 +645,44 @@ impl SystemAdapter for MockSystemAdapter {
         }
         state.relaunch_calls.push(args.to_vec());
         Ok(())
+    }
+
+    fn supports_interactive_elevation(&self) -> bool {
+        self.lock().interactive_elevation_supported
+    }
+
+    fn run_elevated_and_wait(&self, args: &[String]) -> Result<u32> {
+        let (handler, exit_code) = {
+            let mut state = self.lock();
+            state.check_operation_fault("run_elevated_and_wait")?;
+            if !state.interactive_elevation_supported {
+                return Err(InstallerError::System {
+                    operation: "run_elevated_and_wait".to_owned(),
+                    detail: "interactive elevation is not supported on this platform".to_owned(),
+                });
+            }
+            state.elevated_run_calls.push(args.to_vec());
+            if state.faults.fail_on_elevated_run_cancelled {
+                state.faults.fail_on_elevated_run_cancelled = false;
+                return Err(InstallerError::ElevationCancelled);
+            }
+            (
+                state.elevated_run_handler.clone(),
+                state.elevated_run_exit_code,
+            )
+        };
+        if let Some(callback) = handler {
+            callback(args)
+        } else {
+            Ok(exit_code)
+        }
+    }
+
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("is_symlink_or_reparse_point")?;
+        let norm = normalize_path(path);
+        Ok(state.symlinks.contains(&norm))
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<()> {
@@ -1200,6 +1285,32 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(())
     }
 
+    fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
+        let mut state = self.lock();
+        state.check_operation_fault("probe_shortcut")?;
+        let base_dir = resolve_mock_shortcut_dir(&state.env_vars, req);
+        let shortcut_path = normalize_path(&base_dir.join(format!("{}.lnk", req.name)));
+        if state.symlinks.contains(&shortcut_path) {
+            return Ok(ProbeStatus::Drifted);
+        }
+        if !state.files.contains_key(&shortcut_path) {
+            return Ok(ProbeStatus::Missing);
+        }
+        let Some(existing) = state.shortcuts.get(&shortcut_path) else {
+            return Ok(ProbeStatus::Drifted);
+        };
+        let target_matches = normalize_path(&existing.target)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&normalize_path(&req.target).to_string_lossy());
+        let args_matches = existing.arguments.as_deref().unwrap_or("").trim()
+            == req.arguments.as_deref().unwrap_or("").trim();
+        if target_matches && args_matches {
+            Ok(ProbeStatus::Present)
+        } else {
+            Ok(ProbeStatus::Drifted)
+        }
+    }
+
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
         let mut state = self.lock();
         state.check_operation_fault("add_to_path")?;
@@ -1235,6 +1346,20 @@ impl SystemAdapter for MockSystemAdapter {
                 .eq_ignore_ascii_case(&norm.to_string_lossy())
         });
         Ok(entries.len() < before)
+    }
+
+    fn is_in_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        let mut state = self.lock();
+        state.check_operation_fault("is_in_path")?;
+        let norm = normalize_path(dir);
+        let Some(entries) = state.path_entries.get(&scope) else {
+            return Ok(false);
+        };
+        Ok(entries.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&norm.to_string_lossy())
+        }))
     }
 
     fn broadcast_environment_change(&self) -> Result<()> {
@@ -1283,6 +1408,27 @@ impl SystemAdapter for MockSystemAdapter {
             state.file_associations.remove(&key);
         }
         Ok(())
+    }
+
+    fn probe_file_association(&self, req: &FileAssociationRequest) -> Result<ProbeStatus> {
+        let mut state = self.lock();
+        state.check_operation_fault("probe_file_association")?;
+        let key = (scope_id(req.scope), req.extension.to_ascii_lowercase());
+        match state.file_associations.get(&key) {
+            None => Ok(ProbeStatus::Missing),
+            Some(existing) => {
+                if existing.prog_id.eq_ignore_ascii_case(&req.prog_id)
+                    && existing
+                        .command
+                        .trim()
+                        .eq_ignore_ascii_case(req.command.trim())
+                {
+                    Ok(ProbeStatus::Present)
+                } else {
+                    Ok(ProbeStatus::Drifted)
+                }
+            }
+        }
     }
 
     fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
@@ -1578,5 +1724,111 @@ mod tests {
             InstallerError::System { ref operation, .. } if operation == "launch_application"
         ));
         assert_eq!(mock.launched_applications().len(), 1);
+    }
+
+    #[test]
+    fn mock_probe_primitives_symlink_and_elevated_run_work() {
+        use std::sync::Arc;
+        use unbound_installer_core::{
+            FileAssociationRequest, InstallScope, ProbeStatus, ShortcutLocation, ShortcutRequest,
+        };
+
+        let mock = MockSystemAdapter::new();
+
+        // 交互式提权默认支持，可记录参数、模拟 UAC 取消与自定义退出码。
+        assert!(mock.supports_interactive_elevation());
+        mock.set_elevated_run_exit_code(7);
+        assert_eq!(
+            mock.run_elevated_and_wait(&["--maintain".to_owned()])
+                .expect("run_elevated_and_wait should return configured code"),
+            7
+        );
+        assert_eq!(
+            mock.elevated_run_calls(),
+            vec![vec!["--maintain".to_owned()]]
+        );
+
+        mock.inject_elevation_cancelled();
+        let cancel_err = mock
+            .run_elevated_and_wait(&["--maintain".to_owned()])
+            .expect_err("injected cancel should return ElevationCancelled");
+        assert!(matches!(cancel_err, InstallerError::ElevationCancelled));
+
+        mock.set_elevated_run_handler(Arc::new(|args| Ok(u32::try_from(args.len()).unwrap_or(0))));
+        assert_eq!(
+            mock.run_elevated_and_wait(&["--a".to_owned(), "--b".to_owned()])
+                .expect("handler should run"),
+            2
+        );
+
+        mock.set_interactive_elevation_supported(false);
+        assert!(!mock.supports_interactive_elevation());
+        assert!(matches!(
+            mock.run_elevated_and_wait(&[]),
+            Err(InstallerError::System { ref operation, .. }) if operation == "run_elevated_and_wait"
+        ));
+
+        // 符号链接 / 重解析点检查。
+        let link_path = PathBuf::from(r"C:\Apps\Demo\link");
+        assert!(!mock.is_symlink_or_reparse_point(&link_path).expect("not symlink"));
+        mock.add_symlink(&link_path);
+        assert!(mock.is_symlink_or_reparse_point(&link_path).expect("is symlink"));
+
+        // PATH 探测。
+        let bin_dir = PathBuf::from(r"C:\Apps\Demoin");
+        assert!(!mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("missing"));
+        mock.add_to_path(&bin_dir, InstallScope::PerUser).expect("add");
+        assert!(mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("present"));
+        assert!(!mock.is_in_path(&bin_dir, InstallScope::PerMachine).expect("other scope"));
+
+        // 文件关联探测。
+        let mut assoc = FileAssociationRequest {
+            extension: ".ubmock".to_owned(),
+            prog_id: "Unbound.Mock.v1".to_owned(),
+            description: Some("Mock File".to_owned()),
+            command: ""C:\Apps\Demo\app.exe" "%1"".to_owned(),
+            icon: None,
+            scope: InstallScope::PerUser,
+        };
+        assert_eq!(
+            mock.probe_file_association(&assoc).expect("missing"),
+            ProbeStatus::Missing
+        );
+        mock.register_file_association(&assoc).expect("register");
+        assert_eq!(
+            mock.probe_file_association(&assoc).expect("present"),
+            ProbeStatus::Present
+        );
+        assoc.prog_id = "Unbound.Mock.v2".to_owned();
+        assert_eq!(
+            mock.probe_file_association(&assoc).expect("drifted"),
+            ProbeStatus::Drifted
+        );
+
+        // 快捷方式探测：Missing -> Present -> Drifted -> Missing。
+        let mut sc = ShortcutRequest {
+            app_id: "com.unbound.mock".to_owned(),
+            name: "MockApp".to_owned(),
+            target: PathBuf::from(r"C:\Apps\Demopp.exe"),
+            arguments: Some("--run".to_owned()),
+            working_dir: PathBuf::from(r"C:\Apps\Demo"),
+            description: None,
+            icon: None,
+            icon_index: 0,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            scope: InstallScope::PerUser,
+            program_folder: None,
+        };
+        assert_eq!(mock.probe_shortcut(&sc).expect("missing"), ProbeStatus::Missing);
+        let created = mock.create_shortcut(&sc).expect("create");
+        assert_eq!(mock.probe_shortcut(&sc).expect("present"), ProbeStatus::Present);
+        sc.arguments = Some("--other".to_owned());
+        assert_eq!(mock.probe_shortcut(&sc).expect("drifted"), ProbeStatus::Drifted);
+        mock.remove_shortcut(&created).expect("remove");
+        assert_eq!(mock.probe_shortcut(&sc).expect("removed"), ProbeStatus::Missing);
     }
 }

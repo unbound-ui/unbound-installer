@@ -39,8 +39,8 @@ pub use crate::manifest::{
     ThemePreference, ThemeSpec, derive_default_aumid, validate_aumid, validate_shortcut_name,
 };
 pub use crate::receipt::{
-    InstallReceipt, RECEIPT_FILENAME, ReceiptCreatedRegistryKey, ReceiptFileAssociation,
-    ReceiptManifestSnapshot, ReceiptRegistryEntry,
+    ARTIFACTS_PROTOCOL_VERSION, InstallReceipt, RECEIPT_FILENAME, ReceiptCreatedRegistryKey,
+    ReceiptFileAssociation, ReceiptManifestSnapshot, ReceiptRegistryEntry,
 };
 pub use crate::step::{CustomStep, CustomStepPhase, StepContext};
 pub use crate::storage::{
@@ -52,8 +52,8 @@ pub use crate::storage::{
 };
 pub use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
-    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProgressSink,
-    ShortcutRequest, SystemAdapter,
+    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProbeStatus,
+    ProgressSink, ShortcutRequest, SystemAdapter,
 };
 pub use crate::vars::{
     VarContext, expand_path, expand_path_checked, expand_template, find_unexpanded_env_vars,

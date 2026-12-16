@@ -16,14 +16,14 @@ use std::thread;
 use std::time::Duration;
 
 use unbound_installer_core::{
-    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter, derive_default_aumid,
-    is_safe_cleanup_path,
+    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, ProbeStatus,
+    RegistryHive, RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
+    derive_default_aumid, is_safe_cleanup_path,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NOT_SAME_DEVICE,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, RPC_E_CHANGED_MODE,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
+    ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM,
+    RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Security::{
     EqualSid, GetTokenInformation, TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER,
@@ -40,7 +40,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, IPersistFile,
+    CoTaskMemFree, CoUninitialize, IPersistFile, STGM,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -57,18 +57,20 @@ use windows::Win32::System::RemoteDesktop::{
     WTSUserName,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_Programs,
-    FOLDERID_PublicDesktop, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
-    SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
-    SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    FOLDERID_PublicDesktop, FOLDERID_StartMenu, IShellLinkW, KF_FLAG_DEFAULT,
+    SEE_MASK_NOCLOSEPROCESS, SHCNE_ASSOCCHANGED, SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID,
+    SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_IDLIST, SHCNF_PATHW,
+    SHChangeNotify, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
+    ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use windows::core::{HRESULT, Interface, PCWSTR, PWSTR, w};
 
@@ -245,6 +247,81 @@ impl SystemAdapter for WindowsSystemAdapter {
             ));
         }
         Ok(())
+    }
+
+    fn supports_interactive_elevation(&self) -> bool {
+        true
+    }
+
+    fn run_elevated_and_wait(&self, args: &[String]) -> Result<u32> {
+        let exe = self.current_executable()?;
+        let exe_wide = path_to_wide_null(&exe);
+        let params = crate::format_windows_command_args(args);
+        let params_wide = to_wide_null(&params);
+
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_wide.as_ptr()),
+            lpParameters: PCWSTR(params_wide.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+
+        // SAFETY: `sei` 已正确初始化 `cbSize`，所有 PCWSTR 参数均以 NUL 结尾且在调用期间存活。
+        if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
+            // SAFETY: 仅在 ShellExecuteExW 失败后立即读取当前线程的 Win32 错误码。
+            let last_err = unsafe { GetLastError() };
+            if WIN32_ERROR::from_error(&err) == Some(ERROR_CANCELLED)
+                || last_err == ERROR_CANCELLED
+            {
+                return Err(InstallerError::ElevationCancelled);
+            }
+            return Err(sys_err(
+                "run_elevated_and_wait",
+                format!("ShellExecuteExW('runas') failed: {err}"),
+            ));
+        }
+
+        if sei.hProcess.is_invalid() {
+            return Err(sys_err(
+                "run_elevated_and_wait",
+                "ShellExecuteExW('runas') succeeded without returning a process handle",
+            ));
+        }
+        let process = OwnedHandle(sei.hProcess);
+
+        // SAFETY: `process.0` 为 ShellExecuteExW 返回的有效提权子进程句柄。
+        let wait_res = unsafe { WaitForSingleObject(process.0, INFINITE) };
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(sys_err(
+                "run_elevated_and_wait",
+                format!(
+                    "WaitForSingleObject returned unexpected status 0x{:08x}",
+                    wait_res.0
+                ),
+            ));
+        }
+
+        let mut exit_code: u32 = 0;
+        // SAFETY: `process.0` 为已退出的有效进程句柄，`exit_code` 为有效可写输出指针。
+        unsafe { GetExitCodeProcess(process.0, &mut exit_code) }.map_err(|err| {
+            sys_err(
+                "run_elevated_and_wait",
+                format!("GetExitCodeProcess failed: {err}"),
+            )
+        })?;
+        Ok(exit_code)
+    }
+
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<()> {
@@ -902,6 +979,80 @@ impl SystemAdapter for WindowsSystemAdapter {
         Ok(())
     }
 
+    fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
+        let mut dir = resolve_known_folder(req.location, req.scope)?;
+        if req.location == ShortcutLocation::StartMenuProgramFolder
+            && let Some(folder) = &req.program_folder
+        {
+            dir.push(folder);
+        }
+        let lnk_path = dir.join(format!("{}.lnk", req.name));
+
+        let meta = match fs::symlink_metadata(&lnk_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ProbeStatus::Missing);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            || !meta.file_type().is_file()
+        {
+            return Ok(ProbeStatus::Drifted);
+        }
+
+        let _com = ComGuard::initialize()?;
+        // SAFETY: 当前线程已完成 COM 初始化，CLSID_ShellLink 为系统内置进程内组件。
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(|err| {
+                sys_err(
+                    "probe_shortcut",
+                    format!("CoCreateInstance(ShellLink) failed: {err}"),
+                )
+            })?;
+        let persist_file: IPersistFile = shell_link.cast().map_err(|err| {
+            sys_err(
+                "probe_shortcut",
+                format!("QueryInterface(IPersistFile) failed: {err}"),
+            )
+        })?;
+        let lnk_wide = path_to_wide_null(&lnk_path);
+        // SAFETY: `lnk_wide` 为以 NUL 结尾的有效 UTF-16 路径，`STGM(0)` 表示只读加载。
+        if unsafe { persist_file.Load(PCWSTR(lnk_wide.as_ptr()), STGM(0)) }.is_err() {
+            return Ok(ProbeStatus::Drifted);
+        }
+
+        const SLGP_RAWPATH_FLAG: u32 = 0x4;
+        let mut target_buf = [0u16; 1024];
+        let mut args_buf = [0u16; 1024];
+        // SAFETY: 传入有效可写 UTF-16 缓冲区与空 WIN32_FIND_DATAW 指针读取原始目标路径与启动参数。
+        let read_ok = unsafe {
+            shell_link
+                .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH_FLAG)
+                .is_ok()
+                && shell_link.GetArguments(&mut args_buf).is_ok()
+        };
+        if !read_ok {
+            return Ok(ProbeStatus::Drifted);
+        }
+
+        let actual_target = decode_wide_null_buf(&target_buf);
+        let actual_args = decode_wide_null_buf(&args_buf);
+        let expected_target = req.target.to_string_lossy();
+        let expected_args = req.arguments.as_deref().unwrap_or("");
+
+        let target_matches = normalize_path_segment(&actual_target)
+            .eq_ignore_ascii_case(&normalize_path_segment(&expected_target));
+        let args_matches = actual_args.trim() == expected_args.trim();
+
+        if target_matches && args_matches {
+            Ok(ProbeStatus::Present)
+        } else {
+            Ok(ProbeStatus::Drifted)
+        }
+    }
+
     fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
         if let Ok(programs_dir) =
             resolve_known_folder(ShortcutLocation::StartMenuProgramFolder, scope)
@@ -1060,6 +1211,20 @@ impl SystemAdapter for WindowsSystemAdapter {
         Ok(true)
     }
 
+    fn is_in_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        let (hive, subkey) = path_registry_location(scope);
+        let existing_raw = match self.read_registry(hive, scope, subkey, "Path")? {
+            Some(RegistryValue::String(s) | RegistryValue::ExpandString(s)) => s,
+            _ => return Ok(false),
+        };
+        let target_norm = normalize_path_segment(&dir.to_string_lossy());
+        Ok(existing_raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|item| normalize_path_segment(item).eq_ignore_ascii_case(&target_norm)))
+    }
+
     fn broadcast_environment_change(&self) -> Result<()> {
         let env_wide = to_wide_null("Environment");
         // SAFETY: `env_wide` 是以 NUL 结尾的 UTF-16 常量字符串指针，在同步超时调用期间持续有效。
@@ -1157,6 +1322,39 @@ impl SystemAdapter for WindowsSystemAdapter {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
         Ok(())
+    }
+
+    fn probe_file_association(&self, req: &FileAssociationRequest) -> Result<ProbeStatus> {
+        let hive = RegistryHive::AutoScope;
+        let scope = req.scope;
+        let ext_subkey = format!(r"{CLASSES_SUBKEY_ROOT}\{}", req.extension);
+        let cmd_subkey = format!(r"{CLASSES_SUBKEY_ROOT}\{}\shell\open\command", req.prog_id);
+
+        let ext_val = match self.read_registry(hive, scope, &ext_subkey, "")? {
+            Some(RegistryValue::String(s) | RegistryValue::ExpandString(s)) => Some(s),
+            _ => None,
+        };
+        let cmd_val = match self.read_registry(hive, scope, &cmd_subkey, "")? {
+            Some(RegistryValue::String(s) | RegistryValue::ExpandString(s)) => Some(s),
+            _ => None,
+        };
+
+        if ext_val.is_none() && cmd_val.is_none() {
+            return Ok(ProbeStatus::Missing);
+        }
+
+        let prog_matches = ext_val
+            .as_deref()
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case(req.prog_id.trim()));
+        let cmd_matches = cmd_val
+            .as_deref()
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case(req.command.trim()));
+
+        if prog_matches && cmd_matches {
+            Ok(ProbeStatus::Present)
+        } else {
+            Ok(ProbeStatus::Drifted)
+        }
     }
 
     fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
@@ -2149,6 +2347,12 @@ fn query_interactive_session_username() -> Option<String> {
     name
 }
 
+/// 将以 NUL 结尾的 UTF-16 缓冲区解码为 `String`。
+fn decode_wide_null_buf(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2368,5 +2572,69 @@ mod tests {
                 if operation == "launch_application"
                     && detail.contains("ShellExecuteW('open') failed")
         ));
+    }
+
+    #[test]
+    fn windows_probe_shortcut_and_elevation_capability_behave_as_expected() {
+        use unbound_installer_core::ProbeStatus;
+
+        let adapter = WindowsSystemAdapter::new();
+        assert!(adapter.supports_interactive_elevation());
+
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+        let target_exe = temp_dir.path().join("probe_demo.exe");
+        let other_exe = temp_dir.path().join("other_demo.exe");
+        fs::write(&target_exe, b"MZ_STUB").expect("write target exe should succeed");
+        fs::write(&other_exe, b"MZ_STUB").expect("write other exe should succeed");
+
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&target_exe)
+                .expect("regular file should not be reparse point")
+        );
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&temp_dir.path().join("missing.exe"))
+                .expect("missing path should return false")
+        );
+
+        let unique_name = format!("UnboundProbeTest-{}", std::process::id());
+        let mut req = ShortcutRequest {
+            app_id: "com.unbound.winprobe".to_owned(),
+            name: unique_name,
+            target: target_exe.clone(),
+            arguments: Some("--probe".to_owned()),
+            working_dir: temp_dir.path().to_path_buf(),
+            description: None,
+            icon: None,
+            icon_index: 0,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            scope: InstallScope::PerUser,
+            program_folder: None,
+        };
+
+        assert_eq!(
+            adapter.probe_shortcut(&req).expect("probe missing"),
+            ProbeStatus::Missing
+        );
+
+        let lnk_path = adapter.create_shortcut(&req).expect("create_shortcut");
+        let _guard = TempShortcutGuard(lnk_path);
+
+        assert_eq!(
+            adapter.probe_shortcut(&req).expect("probe present"),
+            ProbeStatus::Present
+        );
+
+        // 目标或参数变化后应探测为 Drifted。
+        req.target = other_exe;
+        assert_eq!(
+            adapter.probe_shortcut(&req).expect("probe drifted"),
+            ProbeStatus::Drifted
+        );
     }
 }

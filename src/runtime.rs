@@ -435,6 +435,16 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         .map(|s| s.running_processes.clone())
         .unwrap_or_default();
     let hooks = snapshot.map(|s| s.hooks.clone()).unwrap_or_default();
+    let icon = snapshot.and_then(|s| s.icon.clone());
+    let shortcuts = snapshot
+        .and_then(|s| s.shortcuts.clone())
+        .unwrap_or_default();
+    let path_entries = snapshot
+        .and_then(|s| s.path_entries.clone())
+        .unwrap_or_default();
+    let file_associations = snapshot
+        .and_then(|s| s.file_associations.clone())
+        .unwrap_or_default();
     let install_dir_cleanup_globs = if !receipt.install_dir_cleanup_globs.is_empty() {
         receipt.install_dir_cleanup_globs.clone()
     } else {
@@ -472,7 +482,7 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
             license_file: None,
             license_text: None,
             executable,
-            icon: None,
+            icon,
             version_probe_args: Vec::new(),
         },
         install: InstallConfig {
@@ -485,9 +495,9 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         },
         components,
         storage_paths,
-        shortcuts: Vec::new(),
-        path_entries: Vec::new(),
-        file_associations: Vec::new(),
+        shortcuts,
+        path_entries,
+        file_associations,
         registry_entries: Vec::new(),
         hooks,
         theme: ThemeSpec::default(),
@@ -1423,10 +1433,7 @@ mod tests {
                 publisher: "Unbound".to_owned(),
                 executable: "app-real.exe".to_owned(),
                 running_processes: vec!["worker.exe".to_owned()],
-                hooks: Default::default(),
-                storage_paths: Vec::new(),
-                storage_pointer_file: None,
-                install_dir_cleanup_globs: Vec::new(),
+                ..ReceiptManifestSnapshot::default()
             }),
         };
         receipt
@@ -1508,11 +1515,7 @@ mod tests {
             manifest_snapshot: Some(ReceiptManifestSnapshot {
                 publisher: "Unbound".to_owned(),
                 executable: "bin/demo.exe".to_owned(),
-                running_processes: Vec::new(),
-                hooks: Default::default(),
-                storage_paths: Vec::new(),
-                storage_pointer_file: None,
-                install_dir_cleanup_globs: Vec::new(),
+                ..ReceiptManifestSnapshot::default()
             }),
         };
         receipt
@@ -1574,8 +1577,9 @@ mod tests {
     fn manifest_from_receipt_restores_snapshot_or_infers_executable() {
         use std::path::PathBuf;
         use unbound_installer_core::{
-            CURRENT_SCHEMA_VERSION, HookCommand, HooksSpec, InstallReceipt, InstallScope,
-            ReceiptManifestSnapshot,
+            ARTIFACTS_PROTOCOL_VERSION, CURRENT_SCHEMA_VERSION, FileAssociationSpec, HookCommand,
+            HooksSpec, InstallReceipt, InstallScope, PathEntrySpec, ReceiptManifestSnapshot,
+            ShortcutLocation, ShortcutSpec,
         };
 
         use super::manifest_from_receipt;
@@ -1618,6 +1622,37 @@ mod tests {
                 storage_paths: Vec::new(),
                 storage_pointer_file: None,
                 install_dir_cleanup_globs: vec!["*.old".to_owned()],
+                icon: Some("assets/app.ico".to_owned()),
+                artifacts_protocol_version: Some(ARTIFACTS_PROTOCOL_VERSION),
+                shortcuts: Some(vec![ShortcutSpec {
+                    name: "My Product".to_owned(),
+                    target: "bin/myproduct.exe".to_owned(),
+                    arguments: None,
+                    description: None,
+                    icon: None,
+                    icon_index: 0,
+                    working_dir: None,
+                    app_user_model_id: None,
+                    categories: Vec::new(),
+                    startup_wm_class: None,
+                    terminal: false,
+                    location: ShortcutLocation::Desktop,
+                    component: None,
+                    default_enabled: true,
+                    optional: true,
+                }]),
+                path_entries: Some(vec![PathEntrySpec {
+                    relative_dir: "bin".to_owned(),
+                    component: None,
+                }]),
+                file_associations: Some(vec![FileAssociationSpec {
+                    extension: ".myprod".to_owned(),
+                    prog_id: "Unbound.MyProduct.v1".to_owned(),
+                    description: Some("My Product Document".to_owned()),
+                    command_args: Some(""%1"".to_owned()),
+                    icon: None,
+                    component: None,
+                }]),
             }),
         };
 
@@ -1627,6 +1662,10 @@ mod tests {
         assert_eq!(restored.install.running_processes, vec!["helper.exe"]);
         assert_eq!(restored.hooks.pre_uninstall.len(), 1);
         assert_eq!(restored.install.install_dir_cleanup_globs, vec!["*.old"]);
+        assert_eq!(restored.app.icon.as_deref(), Some("assets/app.ico"));
+        assert_eq!(restored.shortcuts.len(), 1);
+        assert_eq!(restored.path_entries.len(), 1);
+        assert_eq!(restored.file_associations.len(), 1);
 
         // 无快照（v1 历史收据）时从 installed_files 推断，不硬编码 app.exe。
         let mut legacy = with_snapshot;

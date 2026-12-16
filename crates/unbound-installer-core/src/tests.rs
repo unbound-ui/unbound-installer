@@ -17,7 +17,7 @@ use crate::manifest::{
     RegistryHive, RegistryValue, ScopePolicy, ShortcutLocation, ShortcutRequirement, ShortcutSpec,
     ThemePreference, ThemeSpec, derive_default_aumid,
 };
-use crate::receipt::InstallReceipt;
+use crate::receipt::{ARTIFACTS_PROTOCOL_VERSION, InstallReceipt};
 use crate::step::{CustomStep, CustomStepPhase, StepContext};
 use crate::storage::{
     CleanupPolicy, ResolvedStoragePath, STORAGE_POINTER_SCHEMA_VERSION, StorageCategory,
@@ -25,7 +25,7 @@ use crate::storage::{
 };
 use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
-    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource,
+    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProbeStatus,
     ShortcutRequest, SystemAdapter,
 };
 use crate::vars::{VarContext, expand_path, expand_template};
@@ -2885,4 +2885,174 @@ fn system_adapter_launch_application_default_is_noop_ok() {
     let working_dir = PathBuf::from("/opt/demo");
     sys.launch_application(&exe_path, &working_dir)
         .expect("default launch_application implementation should return Ok(())");
+}
+
+#[test]
+fn elevation_cancelled_error_maps_to_cancelled_exit_code() {
+    assert_eq!(
+        InstallerError::ElevationCancelled.exit_code(),
+        ExitCode::Cancelled
+    );
+}
+
+#[test]
+fn legacy_v2_receipt_without_artifact_declarations_deserializes_losslessly() {
+    let legacy_v2_json = r#"{
+        "schema_version": 2,
+        "app_id": "com.example.legacyv2",
+        "app_name": "Legacy V2",
+        "version": "1.2.3",
+        "scope": "per_user",
+        "install_dir": "/opt/legacyv2",
+        "installed_components": ["core"],
+        "installed_files": ["/opt/legacyv2/app.exe"],
+        "shortcuts": [],
+        "path_entries": [],
+        "file_associations": [],
+        "registry_entries": [],
+        "arp_registered": true,
+        "uninstaller_path": "/opt/legacyv2/uninstall.exe",
+        "owns_install_dir": true,
+        "manifest_snapshot": {
+            "publisher": "Legacy Corp",
+            "executable": "app.exe"
+        }
+    }"#;
+
+    let receipt: InstallReceipt =
+        serde_json::from_str(legacy_v2_json).expect("legacy v2 receipt should deserialize");
+    assert_eq!(receipt.schema_version, CURRENT_SCHEMA_VERSION);
+    let snapshot = receipt
+        .manifest_snapshot
+        .as_ref()
+        .expect("manifest_snapshot should exist");
+    assert_eq!(snapshot.publisher, "Legacy Corp");
+    assert_eq!(snapshot.executable, "app.exe");
+    assert_eq!(snapshot.icon, None);
+    assert_eq!(snapshot.artifacts_protocol_version, None);
+    assert_eq!(snapshot.shortcuts, None);
+    assert_eq!(snapshot.path_entries, None);
+    assert_eq!(snapshot.file_associations, None);
+
+    // 未设置的可选字段在序列化时应跳过，保持最小 JSON 体积。
+    let reserialized = serde_json::to_string(&receipt).expect("serialize legacy v2 receipt");
+    assert!(!reserialized.contains("artifacts_protocol_version"));
+}
+
+#[test]
+fn engine_install_and_upgrade_persist_artifact_declaration_snapshot_in_v2_receipt() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.app.icon = Some("assets/demo.ico".to_owned());
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+
+    let out = engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install should succeed");
+
+    let receipt = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("load receipt")
+        .expect("receipt should exist");
+    assert_eq!(receipt.schema_version, CURRENT_SCHEMA_VERSION);
+    let snapshot = receipt
+        .manifest_snapshot
+        .as_ref()
+        .expect("manifest_snapshot should be persisted");
+    assert_eq!(
+        snapshot.artifacts_protocol_version,
+        Some(ARTIFACTS_PROTOCOL_VERSION)
+    );
+    assert_eq!(snapshot.icon.as_deref(), Some("assets/demo.ico"));
+    assert_eq!(snapshot.shortcuts.as_ref(), Some(&manifest.shortcuts));
+    assert_eq!(snapshot.path_entries.as_ref(), Some(&manifest.path_entries));
+    assert_eq!(
+        snapshot.file_associations.as_ref(),
+        Some(&manifest.file_associations)
+    );
+
+    // 升级到新版本且变更产物声明后，收据快照应同步更新。
+    let mut upgraded_manifest = manifest;
+    upgraded_manifest.app.version = "2.0.0".to_owned();
+    upgraded_manifest.path_entries.push(PathEntrySpec {
+        relative_dir: "tools".to_owned(),
+        component: None,
+    });
+    let upgraded_payload = StubPayload::new(&sys, upgraded_manifest.clone(), "v2");
+    let upgrade_req =
+        InstallRequest::for_manifest(upgraded_manifest.clone(), InstallAction::Upgrade);
+    let upgraded_out = engine
+        .execute(upgrade_req, Some(&upgraded_payload), &NoopProgressSink, &cancel)
+        .expect("upgrade should succeed");
+
+    let upgraded_receipt = InstallReceipt::load_from_adapter(&sys, &upgraded_out.install_dir)
+        .expect("load upgraded receipt")
+        .expect("upgraded receipt should exist");
+    let upgraded_snapshot = upgraded_receipt
+        .manifest_snapshot
+        .as_ref()
+        .expect("upgraded snapshot should exist");
+    assert_eq!(
+        upgraded_snapshot.artifacts_protocol_version,
+        Some(ARTIFACTS_PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        upgraded_snapshot.path_entries.as_ref(),
+        Some(&upgraded_manifest.path_entries)
+    );
+}
+
+#[test]
+fn system_adapter_default_probe_and_elevation_methods_return_safe_defaults() {
+    let sys = StubSystem::new();
+    assert!(!sys.supports_interactive_elevation());
+    assert!(matches!(
+        sys.run_elevated_and_wait(&["--maintain".to_owned()]),
+        Err(InstallerError::System { ref operation, .. }) if operation == "run_elevated_and_wait"
+    ));
+    assert!(
+        !sys.is_in_path(Path::new("/opt/demo/bin"), InstallScope::PerUser)
+            .expect("default is_in_path")
+    );
+    assert!(
+        !sys.is_symlink_or_reparse_point(Path::new("/nonexistent/unbound_probe_path"))
+            .expect("missing path should return false")
+    );
+    let sc_req = ShortcutRequest {
+        app_id: "com.example.demo".to_owned(),
+        name: "Demo".to_owned(),
+        target: PathBuf::from("/opt/demo/app.exe"),
+        arguments: None,
+        working_dir: PathBuf::from("/opt/demo"),
+        description: None,
+        icon: None,
+        icon_index: 0,
+        app_user_model_id: None,
+        categories: Vec::new(),
+        startup_wm_class: None,
+        terminal: false,
+        location: ShortcutLocation::Desktop,
+        scope: InstallScope::PerUser,
+        program_folder: None,
+    };
+    assert_eq!(
+        sys.probe_shortcut(&sc_req).expect("default probe_shortcut"),
+        ProbeStatus::Missing
+    );
+    let assoc_req = FileAssociationRequest {
+        extension: ".demo".to_owned(),
+        prog_id: "Unbound.Demo.v1".to_owned(),
+        description: None,
+        command: ""/opt/demo/app.exe" "%1"".to_owned(),
+        icon: None,
+        scope: InstallScope::PerUser,
+    };
+    assert_eq!(
+        sys.probe_file_association(&assoc_req)
+            .expect("default probe_file_association"),
+        ProbeStatus::Missing
+    );
 }

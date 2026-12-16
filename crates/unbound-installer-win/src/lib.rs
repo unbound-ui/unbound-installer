@@ -16,7 +16,9 @@ pub mod windows_impl;
 
 use unbound_installer_core::SystemAdapter;
 
-pub use crate::mock::{CommandHandler, ExecutedCommand, FaultInjection, MockSystemAdapter};
+pub use crate::mock::{
+    CommandHandler, ElevatedRunHandler, ExecutedCommand, FaultInjection, MockSystemAdapter,
+};
 
 #[cfg(not(windows))]
 pub use crate::native_unix::NativeSystemAdapter;

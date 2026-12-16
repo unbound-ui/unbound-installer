@@ -1756,6 +1756,11 @@ impl<'a> InstallEngine<'a> {
             storage_paths: expanded_storage_paths.clone(),
             storage_pointer_file: expanded_pointer_file.clone(),
             install_dir_cleanup_globs: manifest.install.install_dir_cleanup_globs.clone(),
+            icon: manifest.app.icon.clone(),
+            artifacts_protocol_version: Some(crate::receipt::ARTIFACTS_PROTOCOL_VERSION),
+            shortcuts: Some(manifest.shortcuts.clone()),
+            path_entries: Some(manifest.path_entries.clone()),
+            file_associations: Some(manifest.file_associations.clone()),
         };
         let receipt = InstallReceipt {
             schema_version: crate::manifest::CURRENT_SCHEMA_VERSION,

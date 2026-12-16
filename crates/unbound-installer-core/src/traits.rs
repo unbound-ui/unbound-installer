@@ -102,6 +102,17 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// 维护模式对既有系统产物（快捷方式、文件关联等）执行只读状态探测的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbeStatus {
+    /// 产物已存在且关键目标/命令与当前声明一致。
+    Present,
+    /// 产物不存在或尚未注册。
+    Missing,
+    /// 产物存在但指向/命令已漂移或元数据无法识别。
+    Drifted,
+}
+
 /// 操作系统副作用抽象接缝，隔离 Windows 平台实现与跨平台单元测试。
 pub trait SystemAdapter: Send + Sync {
     /// 读取指定名称的环境变量。
@@ -115,6 +126,32 @@ pub trait SystemAdapter: Send + Sync {
 
     /// 以提权方式重启当前安装程序并透传命令行参数。
     fn relaunch_elevated(&self, args: &[String]) -> Result<()>;
+
+    /// 查询当前平台是否支持交互式弹窗提权（Windows 为 `true`，Unix 为 `false`）。
+    fn supports_interactive_elevation(&self) -> bool {
+        false
+    }
+
+    /// 以交互式提权且隐藏窗口的方式同步执行当前可执行文件，并等待其退出返回退出码。
+    ///
+    /// 若用户在 UAC 等提权弹窗中取消操作，应返回 `Err(InstallerError::ElevationCancelled)`。
+    fn run_elevated_and_wait(&self, _args: &[String]) -> Result<u32> {
+        Err(InstallerError::System {
+            operation: "run_elevated_and_wait".to_owned(),
+            detail: "interactive elevation is not supported on this platform".to_owned(),
+        })
+    }
+
+    /// 检查给定路径是否为符号链接或 Windows 重解析点（目录联接 / Junction / Symlink）。
+    ///
+    /// 路径不存在时返回 `Ok(false)`，用于维护与清理操作前的防重解析点越界校验。
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(metadata_is_symlink_or_reparse_point(&meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
 
     /// 递归创建目录。
     fn create_dir_all(&self, path: &Path) -> Result<()>;
@@ -243,6 +280,11 @@ pub trait SystemAdapter: Send + Sync {
     /// 删除快捷方式文件。
     fn remove_shortcut(&self, path: &Path) -> Result<()>;
 
+    /// 只读探测指定快捷方式在当前系统中的落地状态（存在且匹配 / 缺失 / 漂移）。
+    fn probe_shortcut(&self, _req: &ShortcutRequest) -> Result<ProbeStatus> {
+        Ok(ProbeStatus::Missing)
+    }
+
     /// 返回指定安装作用域下的平台开始菜单程序根目录列表（用于替代英文路径硬编码的空子目录回收与位置识别）。
     fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
         let mut roots = Vec::new();
@@ -336,6 +378,11 @@ pub trait SystemAdapter: Send + Sync {
     /// 将目录从用户或系统 PATH 移除，返回是否实际移除了该条目。
     fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool>;
 
+    /// 只读探测指定目录是否已登记在对应作用域的持久化 PATH 中。
+    fn is_in_path(&self, _dir: &Path, _scope: InstallScope) -> Result<bool> {
+        Ok(false)
+    }
+
     /// 广播环境变量或 Shell 关联变更通知（如 Windows WM_SETTINGCHANGE）。
     fn broadcast_environment_change(&self) -> Result<()>;
 
@@ -349,6 +396,11 @@ pub trait SystemAdapter: Send + Sync {
         prog_id: &str,
         scope: InstallScope,
     ) -> Result<()>;
+
+    /// 只读探测指定文件扩展名关联在当前系统中的注册状态（存在且匹配 / 缺失 / 漂移）。
+    fn probe_file_association(&self, _req: &FileAssociationRequest) -> Result<ProbeStatus> {
+        Ok(ProbeStatus::Missing)
+    }
 
     /// 检查给定进程名列表中当前正在运行的进程并返回命中列表。
     fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>>;
@@ -494,8 +546,8 @@ pub fn path_is_within(candidate: &Path, root: &Path) -> bool {
     c == r || c.starts_with(&format!("{r}/"))
 }
 
-/// 判断元数据是否代表符号链接或 Windows 目录联接（Junction / Reparse Point），用于防递归循环。
-fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+/// 判断元数据是否代表符号链接或 Windows 目录联接（Junction / Reparse Point），用于防递归循环与防越界。
+fn metadata_is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -530,7 +582,7 @@ pub fn scan_fs_size_report(path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
         }
     };
 
-    if is_symlink_or_reparse_point(&meta) {
+    if metadata_is_symlink_or_reparse_point(&meta) {
         return report;
     }
     let file_type = meta.file_type();
@@ -587,7 +639,7 @@ pub fn scan_fs_size_report(path: &Path, exclude: &[PathBuf]) -> SizeScanReport {
                     continue;
                 }
             };
-            if is_symlink_or_reparse_point(&entry_meta) {
+            if metadata_is_symlink_or_reparse_point(&entry_meta) {
                 continue;
             }
             let ft = entry_meta.file_type();

@@ -6,13 +6,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{InstallerError, Result};
 use crate::manifest::{
-    CURRENT_SCHEMA_VERSION, HooksSpec, InstallScope, RegistryHive, ShortcutLocation,
+    CURRENT_SCHEMA_VERSION, FileAssociationSpec, HooksSpec, InstallScope, PathEntrySpec,
+    RegistryHive, ShortcutLocation, ShortcutSpec,
 };
 use crate::storage::{CleanupPolicy, ResolvedStoragePath, StorageCategory};
 use crate::traits::SystemAdapter;
 
 /// 安装目录下持久化收据的标准文件名。
 pub const RECEIPT_FILENAME: &str = ".unbound-installer-receipt.json";
+
+/// 收据产物声明快照的协议版本号（与 `InstallReceipt::schema_version = 2` 保持增量兼容）。
+pub const ARTIFACTS_PROTOCOL_VERSION: u32 = 1;
 
 /// 收据中记录的已写入注册表条目定位信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +47,8 @@ pub struct ReceiptFileAssociation {
     pub prog_id: String,
 }
 
-/// 持久化于安装收据中的完整卸载清单快照（供无载荷纯 Stub 卸载器还原进程检测、钩子与清理规则）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 持久化于安装收据中的完整维护与卸载清单快照（供无载荷纯 Stub 还原进程检测、钩子、清理规则与产物声明）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptManifestSnapshot {
     /// 发布者名称。
     pub publisher: String,
@@ -65,6 +69,21 @@ pub struct ReceiptManifestSnapshot {
     /// 安装目录内允许额外清理的文件通配符列表。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub install_dir_cleanup_globs: Vec<String>,
+    /// 应用图标相对路径（用于维护模式重建快捷方式时的图标回退）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// 产物声明协议版本号（当前为 `ARTIFACTS_PROTOCOL_VERSION`；旧版 v2 收据缺失时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_protocol_version: Option<u32>,
+    /// 安装期清单声明的快捷方式规格快照（供纯 Stub 维护模式探测与按需重放）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcuts: Option<Vec<ShortcutSpec>>,
+    /// 安装期清单声明的 PATH 环境变量条目快照（供纯 Stub 维护模式探测与按需重放）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_entries: Option<Vec<PathEntrySpec>>,
+    /// 安装期清单声明的文件扩展名关联快照（供纯 Stub 维护模式探测与按需重放）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_associations: Option<Vec<FileAssociationSpec>>,
 }
 
 /// 持久化于安装目录的本地安装状态收据，用于升级探测、修复、修改与精准卸载。

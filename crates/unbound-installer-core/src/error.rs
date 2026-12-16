@@ -28,6 +28,10 @@ pub enum InstallerError {
     #[error("administrator elevation is required for per-machine operation")]
     ElevationRequired,
 
+    /// 用户取消了交互式提权（例如关闭或拒绝 Windows UAC 对话框）。
+    #[error("elevation was cancelled by user")]
+    ElevationCancelled,
+
     /// 目标应用相关进程正在运行，阻止安装或卸载。
     #[error("conflicting processes are currently running: {}", .0.join(", "))]
     ProcessRunning(Vec<String>),
@@ -122,7 +126,7 @@ impl InstallerError {
             Self::ProcessRunning(_) => ExitCode::ProcessRunning,
             Self::InsufficientDiskSpace { .. } => ExitCode::InsufficientDiskSpace,
             Self::IntegrityError(_) => ExitCode::IntegrityError,
-            Self::Cancelled => ExitCode::Cancelled,
+            Self::Cancelled | Self::ElevationCancelled => ExitCode::Cancelled,
             Self::AlreadyInstalled { .. } => ExitCode::AlreadyInstalled,
             Self::ManifestParse(_)
             | Self::ManifestValidation(_)
