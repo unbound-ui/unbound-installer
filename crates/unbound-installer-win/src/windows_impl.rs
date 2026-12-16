@@ -1064,8 +1064,8 @@ impl SystemAdapter for WindowsSystemAdapter {
         let expected_target = req.target.to_string_lossy();
         let expected_args = req.arguments.as_deref().unwrap_or("");
 
-        let target_matches = normalize_path_segment(&actual_target)
-            .eq_ignore_ascii_case(&normalize_path_segment(&expected_target));
+        let target_matches = normalize_windows_target_path(&actual_target)
+            .eq_ignore_ascii_case(&normalize_windows_target_path(&expected_target));
         let args_matches = actual_args.trim() == expected_args.trim();
 
         let aumid_matches = match resolve_effective_aumid(req) {
@@ -2058,6 +2058,26 @@ fn normalize_path_segment(segment: &str) -> String {
         .trim()
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
+}
+
+/// 规范化 Windows 快捷方式目标路径，消除 8.3 短路径（如 `RUNNER~1`）与 `\\?\` 前缀差异。
+fn normalize_windows_target_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = match fs::canonicalize(trimmed) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => trimmed.to_owned(),
+    };
+    let stripped = if let Some(unc) = resolved.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(dos) = resolved.strip_prefix(r"\\?\") {
+        dos.to_owned()
+    } else {
+        resolved
+    };
+    normalize_path_segment(&stripped)
 }
 
 /// 清除 Windows 文件或目录的只读属性（`FILE_ATTRIBUTE_READONLY`），防止卸载删除被只读标记阻断。
