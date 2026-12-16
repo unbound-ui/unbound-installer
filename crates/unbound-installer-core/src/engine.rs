@@ -193,7 +193,7 @@ fn resolve_single_location_default(
 }
 
 /// 借助平台根目录将收据中记录的快捷方式路径分类为桌面（`Some(true)`）或开始菜单（`Some(false)`）。
-fn classify_receipt_shortcut_is_desktop(
+pub(crate) fn classify_receipt_shortcut_is_desktop(
     path: &Path,
     receipt_scope: InstallScope,
     sys: &dyn SystemAdapter,
@@ -2530,7 +2530,7 @@ fn component_is_active(component: &Option<String>, selected: &HashSet<&str>) -> 
 }
 
 /// 跨平台比较两条路径是否等价（统一分隔符、去除尾部斜杠并忽略 ASCII 大小写）。
-fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
+pub(crate) fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
     let normalize = |p: &Path| {
         p.to_string_lossy()
             .replace('/', "\\")
@@ -2650,7 +2650,7 @@ fn normalize_registry_subkey_key(subkey: &str) -> String {
 }
 
 /// 判断路径在 Unix 或 Windows 语义下是否为绝对路径（兼容 Unix `/...`、Windows 盘符 `C:\...`/`C:/...` 与 UNC `\\...`/`//...`）。
-fn is_cross_platform_absolute(path: &Path) -> bool {
+pub(crate) fn is_cross_platform_absolute(path: &Path) -> bool {
     if path.is_absolute() {
         return true;
     }
@@ -2684,7 +2684,7 @@ fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
 }
 
 /// 借助 `SystemAdapter::start_menu_roots` 判断目录是否为开始菜单根目录下的应用专属子目录（废除英文路径硬编码）。
-fn is_start_menu_app_subfolder(dir: &Path, scope: InstallScope, sys: &dyn SystemAdapter) -> bool {
+pub(crate) fn is_start_menu_app_subfolder(dir: &Path, scope: InstallScope, sys: &dyn SystemAdapter) -> bool {
     sys.start_menu_roots(scope)
         .iter()
         .any(|root| path_is_strict_descendant_ci(dir, root))
