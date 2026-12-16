@@ -19,9 +19,6 @@ use unbound_installer_core::{
     ScopePolicy, ShortcutResolveMode, SystemAdapter, ThemeSpec, UninstallSizeBreakdown,
     resolve_shortcut_defaults,
 };
-
-/// 维护模式临时文件与会话目录的进程内递增序号（防同毫秒碰撞）。
-static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(feature = "gui")]
 use unbound_installer_core::{FnProgressSink, InstallStage};
 use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
@@ -31,6 +28,9 @@ use unbound_installer_ui::{
     UninstallSizeScannerFn, WizardExtension, WorkerCompletion, run_installer_gui,
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
+
+/// 维护模式临时文件与会话目录的进程内递增序号（防同毫秒碰撞）。
+static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 传递给 L3 完全自定义 GUI 运行器的已解析上下文。
 pub struct RuntimeLaunchContext {
@@ -710,7 +710,6 @@ fn run_cleanup_orphan(
     Ok(ExitCode::Success)
 }
 
-
 /// 临时维护会话目录 RAII 清理守卫，确保退出前自动清理临时 `plan.json` / `result.json` 与目录。
 struct TempSessionDirGuard<'a> {
     sys: &'a dyn SystemAdapter,
@@ -1147,7 +1146,7 @@ fn write_result_file_atomic(
     Ok(())
 }
 
-/// 校验目标路径及其直接父目录（排除系统根与常见系统临时根目录）均非符号链接或 Windows 重解析点。
+/// 校验目标路径及其所有已存在祖先目录（排除系统根与常见系统临时根目录）均非符号链接或 Windows 重解析点。
 fn ensure_not_symlink_or_reparse_point(
     sys: &dyn SystemAdapter,
     path: &Path,
@@ -1159,25 +1158,26 @@ fn ensure_not_symlink_or_reparse_point(
             path.display()
         )));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && should_check_parent_reparse_point(parent)
-        && sys.is_symlink_or_reparse_point(parent)?
-    {
-        return Err(InstallerError::InvalidArguments(format!(
-            "refusing to access {label} inside symlink or reparse point directory: {}",
-            parent.display()
-        )));
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || !should_check_ancestor_reparse_point(ancestor) {
+            continue;
+        }
+        if sys.is_symlink_or_reparse_point(ancestor)? {
+            return Err(InstallerError::InvalidArguments(format!(
+                "refusing to access {label} inside symlink or reparse point directory: {}",
+                ancestor.display()
+            )));
+        }
     }
     Ok(())
 }
 
-/// 判断直接父目录是否需要纳入重解析点校验（跳过盘符根、`/` 及系统级 `/tmp`、`/var`）。
-fn should_check_parent_reparse_point(parent: &Path) -> bool {
-    if parent.parent().is_none() {
+/// 判断祖先目录是否需要纳入重解析点校验（跳过盘符根、`/` 及系统级 `/tmp`、`/var`）。
+fn should_check_ancestor_reparse_point(ancestor: &Path) -> bool {
+    if ancestor.parent().is_none() {
         return false;
     }
-    let raw = parent.to_string_lossy();
+    let raw = ancestor.to_string_lossy();
     !matches!(
         raw.as_ref(),
         "/tmp" | "/var" | "/private/tmp" | "/private/var"
@@ -2188,7 +2188,7 @@ mod tests {
                     extension: ".myprod".to_owned(),
                     prog_id: "Unbound.MyProduct.v1".to_owned(),
                     description: Some("My Product Document".to_owned()),
-                    command_args: Some(""%1"".to_owned()),
+                    command_args: Some(r#""%1""#.to_owned()),
                     icon: None,
                     component: None,
                 }]),
@@ -2942,12 +2942,30 @@ mod tests {
             "C:/Temp/safe-check/result-link.json",
         ])
         .expect("parse bad result");
-        let mut stdin_plan = Cursor::new(plan_bytes);
+        let mut stdin_plan = Cursor::new(plan_bytes.clone());
         let mut out2 = Vec::<u8>::new();
         let err_result = runtime
             .run_artifacts_with_io(&args_bad_result, &mock, &mut stdin_plan, &mut out2)
             .expect_err("symlink result file must be rejected");
         assert!(matches!(err_result, InstallerError::InvalidArguments(_)));
+        assert!(mock.shortcuts().is_empty());
+
+        // 3. 多层祖先目录存在符号链接/重解析点时同样必须拒绝（纵深防护）。
+        let junction_ancestor = PathBuf::from("C:/Temp/junction-ancestor");
+        mock.add_symlink(&junction_ancestor);
+        let args_nested_result = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--result-file",
+            "C:/Temp/junction-ancestor/nested/result.json",
+        ])
+        .expect("parse nested junction result");
+        let mut stdin_plan3 = Cursor::new(plan_bytes);
+        let mut out3 = Vec::<u8>::new();
+        let err_nested = runtime
+            .run_artifacts_with_io(&args_nested_result, &mock, &mut stdin_plan3, &mut out3)
+            .expect_err("nested ancestor symlink must be rejected");
+        assert!(matches!(err_nested, InstallerError::InvalidArguments(_)));
         assert!(mock.shortcuts().is_empty());
     }
 }

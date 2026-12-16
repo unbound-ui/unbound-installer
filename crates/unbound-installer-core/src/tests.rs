@@ -3046,7 +3046,7 @@ fn system_adapter_default_probe_and_elevation_methods_return_safe_defaults() {
         extension: ".demo".to_owned(),
         prog_id: "Unbound.Demo.v1".to_owned(),
         description: None,
-        command: ""/opt/demo/app.exe" "%1"".to_owned(),
+        command: r#""/opt/demo/app.exe" "%1""#.to_owned(),
         icon: None,
         scope: InstallScope::PerUser,
     };
@@ -3154,6 +3154,14 @@ fn cli_rejects_invalid_and_conflicting_artifacts_subcommand_args() {
     ));
     assert!(matches!(
         RuntimeCliArgs::parse_args(["--package", "demo.upkg", "artifacts", "apply"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["--silent", "artifacts", "query", "--json"]),
+        Err(InstallerError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        RuntimeCliArgs::parse_args(["artifacts", "query", "--json", "--silent"]),
         Err(InstallerError::InvalidArguments(_))
     ));
 }

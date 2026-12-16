@@ -291,6 +291,11 @@ pub trait SystemAdapter: Send + Sync {
         Ok(ProbeStatus::Missing)
     }
 
+    /// 返回指定快捷方式请求在当前平台上的预期落盘路径列表（用于收据缺失记录时兜底清理）。
+    fn expected_shortcut_paths(&self, _req: &ShortcutRequest) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// 返回指定安装作用域下的平台开始菜单程序根目录列表（用于替代英文路径硬编码的空子目录回收与位置识别）。
     fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
         let mut roots = Vec::new();

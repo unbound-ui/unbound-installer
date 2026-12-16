@@ -445,7 +445,8 @@ fn parse_artifacts_subcommand(
 
 /// 检查是否同时传入了与 `artifacts` 维护子命令互斥的安装或卸载扁平选项。
 fn has_conflicting_install_flags(args: &RuntimeCliArgs) -> bool {
-    args.action.is_some()
+    args.silent
+        || args.action.is_some()
         || args.scope.is_some()
         || args.components.is_some()
         || args.no_shortcuts

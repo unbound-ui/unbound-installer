@@ -1315,6 +1315,12 @@ impl SystemAdapter for MockSystemAdapter {
         Ok(())
     }
 
+    fn expected_shortcut_paths(&self, req: &ShortcutRequest) -> Vec<PathBuf> {
+        let state = self.lock();
+        let base_dir = resolve_mock_shortcut_dir(&state.env_vars, req);
+        vec![normalize_path(&base_dir.join(format!("{}.lnk", req.name)))]
+    }
+
     fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
         let mut state = self.lock();
         state.check_operation_fault("probe_shortcut")?;
@@ -1805,7 +1811,7 @@ mod tests {
         assert!(mock.is_symlink_or_reparse_point(&link_path).expect("is symlink"));
 
         // PATH 探测。
-        let bin_dir = PathBuf::from(r"C:\Apps\Demoin");
+        let bin_dir = PathBuf::from(r"C:\Apps\Demo\bin");
         assert!(!mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("missing"));
         mock.add_to_path(&bin_dir, InstallScope::PerUser).expect("add");
         assert!(mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("present"));
@@ -1816,7 +1822,7 @@ mod tests {
             extension: ".ubmock".to_owned(),
             prog_id: "Unbound.Mock.v1".to_owned(),
             description: Some("Mock File".to_owned()),
-            command: ""C:\Apps\Demo\app.exe" "%1"".to_owned(),
+            command: r#""C:\Apps\Demo\app.exe" "%1""#.to_owned(),
             icon: None,
             scope: InstallScope::PerUser,
         };
@@ -1839,7 +1845,7 @@ mod tests {
         let mut sc = ShortcutRequest {
             app_id: "com.unbound.mock".to_owned(),
             name: "MockApp".to_owned(),
-            target: PathBuf::from(r"C:\Apps\Demopp.exe"),
+            target: PathBuf::from(r"C:\Apps\Demo\app.exe"),
             arguments: Some("--run".to_owned()),
             working_dir: PathBuf::from(r"C:\Apps\Demo"),
             description: None,

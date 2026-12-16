@@ -1018,7 +1018,7 @@ fn apply_shortcut_group(
                 .map(|(spec, _)| spec.name.to_ascii_lowercase())
                 .collect();
 
-            let matching_paths: Vec<PathBuf> = ctx
+            let mut matching_paths: Vec<PathBuf> = ctx
                 .receipt
                 .shortcuts
                 .iter()
@@ -1038,6 +1038,20 @@ fn apply_shortcut_group(
                 .cloned()
                 .collect();
 
+            // 若磁盘存在快捷方式但收据遗漏了对应路径，合并平台预期落盘路径兜底清理，避免禁用后残留。
+            for ((spec, req), prior) in requests.iter().zip(prior_statuses.iter().copied()) {
+                if spec.optional && prior != ProbeStatus::Missing {
+                    for expected_path in ctx.sys.expected_shortcut_paths(req) {
+                        if !matching_paths
+                            .iter()
+                            .any(|cur| paths_equivalent_case_insensitive(cur, &expected_path))
+                        {
+                            matching_paths.push(expected_path);
+                        }
+                    }
+                }
+            }
+
             let all_offered_recorded = requests
                 .iter()
                 .all(|(spec, _)| ctx.receipt.shortcut_locations_offered.contains(&spec.location));
@@ -1049,7 +1063,9 @@ fn apply_shortcut_group(
             }
 
             for path in &matching_paths {
-                if ctx.sys.path_exists(path) && !ctx.sys.is_dir(path) {
+                let exists_or_link = ctx.sys.path_exists(path)
+                    || ctx.sys.is_symlink_or_reparse_point(path).unwrap_or(false);
+                if exists_or_link && !ctx.sys.is_dir(path) {
                     ctx.sys.remove_shortcut(path)?;
                     if !is_desktop
                         && let Some(parent) = path.parent()

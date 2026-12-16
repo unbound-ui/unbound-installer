@@ -554,7 +554,7 @@ impl SystemAdapter for NativeSystemAdapter {
         }
     }
 
-    fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
+    fn expected_shortcut_paths(&self, req: &ShortcutRequest) -> Vec<PathBuf> {
         if self.desktop_integration {
             let filename = build_desktop_filename(req);
             let mut expected_paths = Vec::new();
@@ -587,7 +587,30 @@ impl SystemAdapter for NativeSystemAdapter {
                     expected_paths.push(self.system_applications_dir.join(&filename));
                 }
             }
+            return expected_paths;
+        }
 
+        let scope_dir = match req.scope {
+            InstallScope::PerUser => "user",
+            InstallScope::PerMachine => "machine",
+        };
+        let mut dir = self.state_dir.join("shortcuts").join(scope_dir);
+        match req.location {
+            ShortcutLocation::Desktop => dir.push("desktop"),
+            ShortcutLocation::StartMenu => dir.push("start_menu"),
+            ShortcutLocation::StartMenuProgramFolder => {
+                dir.push("start_menu");
+                if let Some(folder) = &req.program_folder {
+                    dir.push(folder);
+                }
+            }
+        }
+        vec![dir.join(format!("{}.lnk", req.name))]
+    }
+
+    fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
+        let expected_paths = self.expected_shortcut_paths(req);
+        if self.desktop_integration {
             let expected_exec = format!("Exec={}", format_desktop_exec(req));
             let mut found_any = false;
             let mut all_present_and_match = true;
@@ -626,22 +649,9 @@ impl SystemAdapter for NativeSystemAdapter {
             });
         }
 
-        let scope_dir = match req.scope {
-            InstallScope::PerUser => "user",
-            InstallScope::PerMachine => "machine",
+        let Some(shortcut_path) = expected_paths.into_iter().next() else {
+            return Ok(ProbeStatus::Missing);
         };
-        let mut dir = self.state_dir.join("shortcuts").join(scope_dir);
-        match req.location {
-            ShortcutLocation::Desktop => dir.push("desktop"),
-            ShortcutLocation::StartMenu => dir.push("start_menu"),
-            ShortcutLocation::StartMenuProgramFolder => {
-                dir.push("start_menu");
-                if let Some(folder) = &req.program_folder {
-                    dir.push(folder);
-                }
-            }
-        }
-        let shortcut_path = dir.join(format!("{}.lnk", req.name));
         let meta = match fs::symlink_metadata(&shortcut_path) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -2313,7 +2323,7 @@ mod tests {
             extension: ".ubdemo".to_owned(),
             prog_id: "Unbound.Demo.v1".to_owned(),
             description: Some("Demo File".to_owned()),
-            command: ""/opt/demo/app" "%1"".to_owned(),
+            command: r#""/opt/demo/app" "%1""#.to_owned(),
             icon: None,
             scope: InstallScope::PerUser,
         };
@@ -2328,7 +2338,7 @@ mod tests {
             adapter.probe_file_association(&assoc).expect("probe present"),
             ProbeStatus::Present
         );
-        assoc.command = ""/opt/demo/app-v2" "%1"".to_owned();
+        assoc.command = r#""/opt/demo/app-v2" "%1""#.to_owned();
         assert_eq!(
             adapter.probe_file_association(&assoc).expect("probe drifted"),
             ProbeStatus::Drifted

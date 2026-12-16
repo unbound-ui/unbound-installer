@@ -254,6 +254,7 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn run_elevated_and_wait(&self, args: &[String]) -> Result<u32> {
+        let _com = ComGuard::initialize()?;
         let exe = self.current_executable()?;
         let exe_wide = path_to_wide_null(&exe);
         let params = crate::format_windows_command_args(args);
@@ -989,6 +990,18 @@ impl SystemAdapter for WindowsSystemAdapter {
         Ok(())
     }
 
+    fn expected_shortcut_paths(&self, req: &ShortcutRequest) -> Vec<PathBuf> {
+        let Ok(mut dir) = resolve_known_folder(req.location, req.scope) else {
+            return Vec::new();
+        };
+        if req.location == ShortcutLocation::StartMenuProgramFolder
+            && let Some(folder) = &req.program_folder
+        {
+            dir.push(folder);
+        }
+        vec![dir.join(format!("{}.lnk", req.name))]
+    }
+
     fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
         let mut dir = resolve_known_folder(req.location, req.scope)?;
         if req.location == ShortcutLocation::StartMenuProgramFolder
@@ -1056,7 +1069,21 @@ impl SystemAdapter for WindowsSystemAdapter {
             .eq_ignore_ascii_case(&normalize_path_segment(&expected_target));
         let args_matches = actual_args.trim() == expected_args.trim();
 
-        if target_matches && args_matches {
+        let aumid_matches = match resolve_effective_aumid(req) {
+            Some(expected_aumid) => {
+                let Ok(prop_store) = shell_link.cast::<IPropertyStore>() else {
+                    return Ok(ProbeStatus::Drifted);
+                };
+                // SAFETY: 当前线程已完成 COM 初始化，`PKEY_AppUserModel_ID` 为有效标准属性键。
+                match unsafe { prop_store.GetValue(&PKEY_AppUserModel_ID) } {
+                    Ok(prop) => prop.to_string().trim() == expected_aumid.as_str(),
+                    Err(_) => false,
+                }
+            }
+            None => true,
+        };
+
+        if target_matches && args_matches && aumid_matches {
             Ok(ProbeStatus::Present)
         } else {
             Ok(ProbeStatus::Drifted)
