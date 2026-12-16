@@ -611,7 +611,10 @@ impl SystemAdapter for NativeSystemAdapter {
     fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
         let expected_paths = self.expected_shortcut_paths(req);
         if self.desktop_integration {
-            let expected_exec = format!("Exec={}", format_desktop_exec(req));
+            let expected_exec = format!(
+                "Exec={}",
+                format_desktop_exec(&req.target, req.arguments.as_deref())
+            );
             let mut found_any = false;
             let mut all_present_and_match = true;
 
@@ -2311,12 +2314,24 @@ mod tests {
 
         // PATH 探测。
         let bin_dir = tmp.path().join("app_bin");
-        assert!(!adapter.is_in_path(&bin_dir, InstallScope::PerUser).expect("is_in_path"));
+        assert!(
+            !adapter
+                .is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("is_in_path")
+        );
         adapter
             .add_to_path(&bin_dir, InstallScope::PerUser)
             .expect("add_to_path");
-        assert!(adapter.is_in_path(&bin_dir, InstallScope::PerUser).expect("is_in_path"));
-        assert!(!adapter.is_in_path(&bin_dir, InstallScope::PerMachine).expect("scope isolation"));
+        assert!(
+            adapter
+                .is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("is_in_path")
+        );
+        assert!(
+            !adapter
+                .is_in_path(&bin_dir, InstallScope::PerMachine)
+                .expect("scope isolation")
+        );
 
         // 文件关联探测：Missing -> Present -> Drifted。
         let mut assoc = FileAssociationRequest {
@@ -2328,19 +2343,25 @@ mod tests {
             scope: InstallScope::PerUser,
         };
         assert_eq!(
-            adapter.probe_file_association(&assoc).expect("probe missing"),
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe missing"),
             ProbeStatus::Missing
         );
         adapter
             .register_file_association(&assoc)
             .expect("register assoc");
         assert_eq!(
-            adapter.probe_file_association(&assoc).expect("probe present"),
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe present"),
             ProbeStatus::Present
         );
         assoc.command = r#""/opt/demo/app-v2" "%1""#.to_owned();
         assert_eq!(
-            adapter.probe_file_association(&assoc).expect("probe drifted"),
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe drifted"),
             ProbeStatus::Drifted
         );
 
@@ -2376,10 +2397,21 @@ mod tests {
         let xdg_data = tmp.path().join("xdg_data");
         let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"))
             .with_desktop_integration(true)
-            .with_env_override("XDG_DATA_HOME", Some(xdg_data.to_string_lossy().into_owned()));
+            .with_env_override(
+                "XDG_DATA_HOME",
+                Some(xdg_data.to_string_lossy().into_owned()),
+            );
 
-        assert!(!adapter.is_symlink_or_reparse_point(&real_file).expect("real file"));
-        assert!(adapter.is_symlink_or_reparse_point(&link_file).expect("symlink"));
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&real_file)
+                .expect("real file")
+        );
+        assert!(
+            adapter
+                .is_symlink_or_reparse_point(&link_file)
+                .expect("symlink")
+        );
         assert!(
             !adapter
                 .is_symlink_or_reparse_point(&tmp.path().join("missing"))

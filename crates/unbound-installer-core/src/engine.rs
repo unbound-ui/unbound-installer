@@ -2684,7 +2684,11 @@ fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
 }
 
 /// 借助 `SystemAdapter::start_menu_roots` 判断目录是否为开始菜单根目录下的应用专属子目录（废除英文路径硬编码）。
-pub(crate) fn is_start_menu_app_subfolder(dir: &Path, scope: InstallScope, sys: &dyn SystemAdapter) -> bool {
+pub(crate) fn is_start_menu_app_subfolder(
+    dir: &Path,
+    scope: InstallScope,
+    sys: &dyn SystemAdapter,
+) -> bool {
     sys.start_menu_roots(scope)
         .iter()
         .any(|root| path_is_strict_descendant_ci(dir, root))

@@ -2985,7 +2985,12 @@ fn engine_install_and_upgrade_persist_artifact_declaration_snapshot_in_v2_receip
     let upgrade_req =
         InstallRequest::for_manifest(upgraded_manifest.clone(), InstallAction::Upgrade);
     let upgraded_out = engine
-        .execute(upgrade_req, Some(&upgraded_payload), &NoopProgressSink, &cancel)
+        .execute(
+            upgrade_req,
+            Some(&upgraded_payload),
+            &NoopProgressSink,
+            &cancel,
+        )
         .expect("upgrade should succeed");
 
     let upgraded_receipt = InstallReceipt::load_from_adapter(&sys, &upgraded_out.install_dir)
@@ -3059,8 +3064,9 @@ fn system_adapter_default_probe_and_elevation_methods_return_safe_defaults() {
 
 #[test]
 fn cli_parses_artifacts_query_and_apply_subcommands_while_preserving_flat_flags() {
-    let query_args = RuntimeCliArgs::parse_args(["artifacts", "query", "--json", "--dir", "/opt/demo"])
-        .expect("parse artifacts query");
+    let query_args =
+        RuntimeCliArgs::parse_args(["artifacts", "query", "--json", "--dir", "/opt/demo"])
+            .expect("parse artifacts query");
     assert_eq!(
         query_args.artifacts,
         Some(ArtifactsSubcommand::Query { json: true })
@@ -3108,7 +3114,10 @@ fn cli_parses_artifacts_query_and_apply_subcommands_while_preserving_flat_flags(
             result_file: Some(PathBuf::from("C:/Temp/result.json")),
         })
     );
-    assert_eq!(apply_files.dir, Some(PathBuf::from("C:/Program Files/Demo")));
+    assert_eq!(
+        apply_files.dir,
+        Some(PathBuf::from("C:/Program Files/Demo"))
+    );
 
     // 既有扁平参数与无参数双击语义保持 100% 零回归。
     let flat = RuntimeCliArgs::parse_args(["--silent", "--uninstall", "--dir", "/opt/demo"])

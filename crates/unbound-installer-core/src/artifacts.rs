@@ -967,9 +967,11 @@ fn apply_shortcut_group(
                 classify_receipt_shortcut_is_desktop(path, ctx.receipt.scope, ctx.sys)
                     == Some(is_desktop)
             });
-            let receipt_has_all_offered = requests
-                .iter()
-                .all(|(spec, _)| ctx.receipt.shortcut_locations_offered.contains(&spec.location));
+            let receipt_has_all_offered = requests.iter().all(|(spec, _)| {
+                ctx.receipt
+                    .shortcut_locations_offered
+                    .contains(&spec.location)
+            });
             if current_state == ArtifactState::Present
                 && receipt_has_location_paths
                 && receipt_has_all_offered
@@ -1052,9 +1054,11 @@ fn apply_shortcut_group(
                 }
             }
 
-            let all_offered_recorded = requests
-                .iter()
-                .all(|(spec, _)| ctx.receipt.shortcut_locations_offered.contains(&spec.location));
+            let all_offered_recorded = requests.iter().all(|(spec, _)| {
+                ctx.receipt
+                    .shortcut_locations_offered
+                    .contains(&spec.location)
+            });
             if current_state == ArtifactState::Missing
                 && matching_paths.is_empty()
                 && all_offered_recorded
@@ -1223,7 +1227,7 @@ fn resolve_active_path_dirs(receipt: &InstallReceipt) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for entry in entries {
         if !receipt_component_is_active(&entry.component, receipt) {
             continue;
@@ -1297,10 +1301,16 @@ fn aggregate_probe_statuses(statuses: &[ProbeStatus]) -> ArtifactState {
     if statuses.is_empty() {
         return ArtifactState::Unavailable;
     }
-    if statuses.iter().all(|status| *status == ProbeStatus::Present) {
+    if statuses
+        .iter()
+        .all(|status| *status == ProbeStatus::Present)
+    {
         return ArtifactState::Present;
     }
-    if statuses.iter().all(|status| *status == ProbeStatus::Missing) {
+    if statuses
+        .iter()
+        .all(|status| *status == ProbeStatus::Missing)
+    {
         return ArtifactState::Missing;
     }
     ArtifactState::Drifted

@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use unbound_installer_core::{
-    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExistingInstallState,
-    FileAssociationSpec, FileExtractCallback, HookCommand, HooksSpec, InstallAction, InstallConfig,
-    InstallEngine, InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest,
-    NoopProgressSink, PathEntrySpec, PayloadSource, RegistryEntrySpec, RegistryHive, RegistryValue,
     ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_FILE_ASSOCIATIONS, ARTIFACT_ID_PATH_ENTRY,
-    ARTIFACT_ID_START_MENU_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
+    ARTIFACT_ID_START_MENU_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, AppMetadata, ApplyOverallStatus,
     ArtifactAction, ArtifactCategory, ArtifactKind, ArtifactOperation, ArtifactOperationOutcome,
-    ArtifactRegistry, ArtifactState, ArtifactsApplyPlan, FileAssociationRequest, Result,
-    ScopePolicy, ShortcutLocation, ShortcutResolveMode, ShortcutSpec, SystemAdapter, ThemeSpec,
-    derive_default_aumid, resolve_shortcut_defaults,
+    ArtifactRegistry, ArtifactState, ArtifactsApplyPlan, CURRENT_SCHEMA_VERSION, CancellationToken,
+    ComponentSpec, ExistingInstallState, FileAssociationRequest, FileAssociationSpec,
+    FileExtractCallback, HookCommand, HooksSpec, InstallAction, InstallConfig, InstallEngine,
+    InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest,
+    NoopProgressSink, PathEntrySpec, PayloadSource, RegistryEntrySpec, RegistryHive, RegistryValue,
+    Result, ScopePolicy, ShortcutLocation, ShortcutResolveMode, ShortcutSpec, SystemAdapter,
+    ThemeSpec, derive_default_aumid, resolve_shortcut_defaults,
 };
 use unbound_installer_win::MockSystemAdapter;
 
@@ -2616,7 +2616,12 @@ fn artifact_registry_aggregates_partial_failures_and_rolls_back_failed_operation
     req.create_desktop_shortcuts = false;
     req.add_to_path = false;
     let out = engine
-        .execute(req, Some(&payload), &NoopProgressSink, &CancellationToken::new())
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
         .expect("install should succeed");
 
     let registry = ArtifactRegistry::with_builtins();
@@ -2795,7 +2800,12 @@ fn artifact_registry_enforces_protocol_version_and_per_machine_elevation() {
     let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
     req.scope = InstallScope::PerMachine;
     let out = engine
-        .execute(req, Some(&payload), &NoopProgressSink, &CancellationToken::new())
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
         .expect("per-machine install should succeed");
 
     let registry = ArtifactRegistry::with_builtins();

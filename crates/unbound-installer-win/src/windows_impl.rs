@@ -274,8 +274,7 @@ impl SystemAdapter for WindowsSystemAdapter {
         if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
             // SAFETY: 仅在 ShellExecuteExW 失败后立即读取当前线程的 Win32 错误码。
             let last_err = unsafe { GetLastError() };
-            if WIN32_ERROR::from_error(&err) == Some(ERROR_CANCELLED)
-                || last_err == ERROR_CANCELLED
+            if WIN32_ERROR::from_error(&err) == Some(ERROR_CANCELLED) || last_err == ERROR_CANCELLED
             {
                 return Err(InstallerError::ElevationCancelled);
             }

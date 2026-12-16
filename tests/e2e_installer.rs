@@ -761,7 +761,7 @@ fn e2e_pure_stub_artifacts_maintenance_and_self_elevation() {
 
     use unbound_installer::InstallerRuntime;
     use unbound_installer::core::{
-        ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_PATH_ENTRY,
+        ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_PATH_ENTRY, ARTIFACTS_PROTOCOL_VERSION,
         ApplyOverallStatus, ArtifactAction, ArtifactOperation, ArtifactOperationOutcome,
         ArtifactState, ArtifactsApplyPlan, ArtifactsApplyResult, ArtifactsQueryResponse,
         ReceiptManifestSnapshot,
@@ -959,8 +959,8 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
 
     use unbound_installer::InstallerRuntime;
     use unbound_installer::core::{
-        ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_FILE_ASSOCIATIONS,
-        ARTIFACT_ID_PATH_ENTRY, ARTIFACT_ID_START_MENU_SHORTCUT, ApplyOverallStatus,
+        ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_FILE_ASSOCIATIONS, ARTIFACT_ID_PATH_ENTRY,
+        ARTIFACT_ID_START_MENU_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
         ArtifactAction, ArtifactOperation, ArtifactOperationOutcome, ArtifactState,
         ArtifactsApplyPlan, ArtifactsApplyResult, ArtifactsQueryResponse,
     };
@@ -1025,7 +1025,10 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
             .map(|item| item.state)
             .expect("artifact descriptor should exist")
     };
-    assert_eq!(state_of(ARTIFACT_ID_DESKTOP_SHORTCUT), ArtifactState::Missing);
+    assert_eq!(
+        state_of(ARTIFACT_ID_DESKTOP_SHORTCUT),
+        ArtifactState::Missing
+    );
     assert_eq!(
         state_of(ARTIFACT_ID_START_MENU_SHORTCUT),
         ArtifactState::Present
@@ -1037,9 +1040,8 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
     );
 
     // 3. 通过纯 Stub `artifacts apply`（stdin/stdout 通道）重建桌面快捷方式并核验收据同步。
-    let apply_args =
-        RuntimeCliArgs::parse_args(["artifacts", "apply", "--dir", &dir_str])
-            .expect("parse artifacts apply");
+    let apply_args = RuntimeCliArgs::parse_args(["artifacts", "apply", "--dir", &dir_str])
+        .expect("parse artifacts apply");
     let enable_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![ArtifactOperation {
@@ -1056,7 +1058,10 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
     let enable_res: ArtifactsApplyResult =
         serde_json::from_slice(&enable_out).expect("parse enable result JSON");
     assert_eq!(enable_res.status, ApplyOverallStatus::Ok);
-    assert_eq!(enable_res.results[0].outcome, ArtifactOperationOutcome::Applied);
+    assert_eq!(
+        enable_res.results[0].outcome,
+        ArtifactOperationOutcome::Applied
+    );
     assert_eq!(enable_res.results[0].new_state, ArtifactState::Present);
     assert_eq!(adapter.mock().shortcuts().len(), 2);
 

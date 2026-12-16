@@ -1806,16 +1806,35 @@ mod tests {
 
         // 符号链接 / 重解析点检查。
         let link_path = PathBuf::from(r"C:\Apps\Demo\link");
-        assert!(!mock.is_symlink_or_reparse_point(&link_path).expect("not symlink"));
+        assert!(
+            !mock
+                .is_symlink_or_reparse_point(&link_path)
+                .expect("not symlink")
+        );
         mock.add_symlink(&link_path);
-        assert!(mock.is_symlink_or_reparse_point(&link_path).expect("is symlink"));
+        assert!(
+            mock.is_symlink_or_reparse_point(&link_path)
+                .expect("is symlink")
+        );
 
         // PATH 探测。
         let bin_dir = PathBuf::from(r"C:\Apps\Demo\bin");
-        assert!(!mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("missing"));
-        mock.add_to_path(&bin_dir, InstallScope::PerUser).expect("add");
-        assert!(mock.is_in_path(&bin_dir, InstallScope::PerUser).expect("present"));
-        assert!(!mock.is_in_path(&bin_dir, InstallScope::PerMachine).expect("other scope"));
+        assert!(
+            !mock
+                .is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("missing")
+        );
+        mock.add_to_path(&bin_dir, InstallScope::PerUser)
+            .expect("add");
+        assert!(
+            mock.is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("present")
+        );
+        assert!(
+            !mock
+                .is_in_path(&bin_dir, InstallScope::PerMachine)
+                .expect("other scope")
+        );
 
         // 文件关联探测。
         let mut assoc = FileAssociationRequest {
@@ -1859,12 +1878,24 @@ mod tests {
             scope: InstallScope::PerUser,
             program_folder: None,
         };
-        assert_eq!(mock.probe_shortcut(&sc).expect("missing"), ProbeStatus::Missing);
+        assert_eq!(
+            mock.probe_shortcut(&sc).expect("missing"),
+            ProbeStatus::Missing
+        );
         let created = mock.create_shortcut(&sc).expect("create");
-        assert_eq!(mock.probe_shortcut(&sc).expect("present"), ProbeStatus::Present);
+        assert_eq!(
+            mock.probe_shortcut(&sc).expect("present"),
+            ProbeStatus::Present
+        );
         sc.arguments = Some("--other".to_owned());
-        assert_eq!(mock.probe_shortcut(&sc).expect("drifted"), ProbeStatus::Drifted);
+        assert_eq!(
+            mock.probe_shortcut(&sc).expect("drifted"),
+            ProbeStatus::Drifted
+        );
         mock.remove_shortcut(&created).expect("remove");
-        assert_eq!(mock.probe_shortcut(&sc).expect("removed"), ProbeStatus::Missing);
+        assert_eq!(
+            mock.probe_shortcut(&sc).expect("removed"),
+            ProbeStatus::Missing
+        );
     }
 }

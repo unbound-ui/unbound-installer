@@ -816,7 +816,9 @@ fn run_artifacts_apply(
     };
 
     let plan: ArtifactsApplyPlan = serde_json::from_slice(&plan_bytes).map_err(|err| {
-        InstallerError::InvalidArguments(format!("failed to parse artifacts apply plan JSON: {err}"))
+        InstallerError::InvalidArguments(format!(
+            "failed to parse artifacts apply plan JSON: {err}"
+        ))
     })?;
     if plan.protocol_version != ARTIFACTS_PROTOCOL_VERSION {
         return Err(InstallerError::InvalidArguments(format!(
@@ -2585,7 +2587,7 @@ mod tests {
         use std::io::Cursor;
         use std::path::PathBuf;
         use unbound_installer_core::{
-            ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ApplyOverallStatus,
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
             ArtifactAction, ArtifactOperation, ArtifactsApplyPlan, ArtifactsApplyResult,
             ArtifactsQueryResponse, InstallScope,
         };
@@ -2599,8 +2601,8 @@ mod tests {
         let mock = MockSystemAdapter::new();
         seed_artifacts_install(&mock, &legacy_dir, InstallScope::PerUser, false);
 
-        let query_args = RuntimeCliArgs::parse_args(["artifacts", "query", "--json"])
-            .expect("parse query");
+        let query_args =
+            RuntimeCliArgs::parse_args(["artifacts", "query", "--json"]).expect("parse query");
         let mut stdin = Cursor::new(Vec::<u8>::new());
         let mut stdout = Vec::<u8>::new();
         let code = runtime
@@ -2664,7 +2666,7 @@ mod tests {
         use std::io::Cursor;
         use std::path::PathBuf;
         use unbound_installer_core::{
-            ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ApplyOverallStatus,
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
             ArtifactAction, ArtifactOperation, ArtifactOperationOutcome, ArtifactState,
             ArtifactsApplyPlan, ArtifactsApplyResult, InstallReceipt, InstallScope, SystemAdapter,
         };
@@ -2695,7 +2697,10 @@ mod tests {
         let res_stdio: ArtifactsApplyResult =
             serde_json::from_slice(&stdout).expect("parse stdio result");
         assert_eq!(res_stdio.status, ApplyOverallStatus::Ok);
-        assert_eq!(res_stdio.results[0].outcome, ArtifactOperationOutcome::Applied);
+        assert_eq!(
+            res_stdio.results[0].outcome,
+            ArtifactOperationOutcome::Applied
+        );
         assert_eq!(res_stdio.results[0].new_state, ArtifactState::Present);
         assert_eq!(mock.shortcuts().len(), 1);
 
@@ -2735,7 +2740,10 @@ mod tests {
         let res_file: ArtifactsApplyResult =
             serde_json::from_slice(&file_bytes).expect("parse result file JSON");
         assert_eq!(res_file.status, ApplyOverallStatus::Ok);
-        assert_eq!(res_file.results[0].outcome, ArtifactOperationOutcome::Applied);
+        assert_eq!(
+            res_file.results[0].outcome,
+            ArtifactOperationOutcome::Applied
+        );
         assert_eq!(res_file.results[0].new_state, ArtifactState::Missing);
         assert!(mock.shortcuts().is_empty());
 
@@ -2751,7 +2759,7 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Mutex;
         use unbound_installer_core::{
-            ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ApplyOverallStatus,
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
             ArtifactAction, ArtifactOperation, ArtifactState, ArtifactsApplyPlan,
             ArtifactsApplyResult, InstallScope, SystemAdapter,
         };
@@ -2848,7 +2856,12 @@ mod tests {
         let mut stdin_cancel = Cursor::new(plan_bytes.clone());
         let mut stdout_cancel = Vec::<u8>::new();
         let cancel_code = runtime
-            .run_artifacts_with_io(&cancel_args, mock.as_ref(), &mut stdin_cancel, &mut stdout_cancel)
+            .run_artifacts_with_io(
+                &cancel_args,
+                mock.as_ref(),
+                &mut stdin_cancel,
+                &mut stdout_cancel,
+            )
             .expect("elevation cancelled emits valid JSON");
         assert_eq!(cancel_code, ExitCode::Cancelled);
 
@@ -2876,7 +2889,12 @@ mod tests {
         let mut stdin_linux = Cursor::new(plan_bytes);
         let mut stdout_linux = Vec::<u8>::new();
         let linux_code = runtime
-            .run_artifacts_with_io(&linux_args, mock.as_ref(), &mut stdin_linux, &mut stdout_linux)
+            .run_artifacts_with_io(
+                &linux_args,
+                mock.as_ref(),
+                &mut stdin_linux,
+                &mut stdout_linux,
+            )
             .expect("unsupported elevation emits Failed JSON");
         assert_eq!(linux_code, ExitCode::ElevationRequired);
         let linux_res: ArtifactsApplyResult =
@@ -2891,7 +2909,7 @@ mod tests {
         use std::io::Cursor;
         use std::path::PathBuf;
         use unbound_installer_core::{
-            ARTIFACTS_PROTOCOL_VERSION, ARTIFACT_ID_DESKTOP_SHORTCUT, ArtifactAction,
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ArtifactAction,
             ArtifactOperation, ArtifactsApplyPlan, InstallScope, SystemAdapter,
         };
 
