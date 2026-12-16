@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use unbound_installer_core::{
-    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, RegistryHive,
-    RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
+    ArpEntry, CommandOutput, FileAssociationRequest, InstallScope, InstallerError, ProbeStatus,
+    RegistryHive, RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
 };
 
 /// 非 Windows 平台默认回报的可用磁盘空间（100 GiB）。
@@ -260,6 +260,25 @@ impl SystemAdapter for NativeSystemAdapter {
         })
     }
 
+    fn supports_interactive_elevation(&self) -> bool {
+        false
+    }
+
+    fn run_elevated_and_wait(&self, _args: &[String]) -> Result<u32> {
+        Err(InstallerError::System {
+            operation: "run_elevated_and_wait".to_owned(),
+            detail: "interactive elevation is not supported on non-Windows platforms".to_owned(),
+        })
+    }
+
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.file_type().is_symlink()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn create_dir_all(&self, path: &Path) -> Result<()> {
         fs::create_dir_all(path)?;
         Ok(())
@@ -306,6 +325,16 @@ impl SystemAdapter for NativeSystemAdapter {
             fs::create_dir_all(parent)?;
         }
         let _ = fs::copy(from, to)?;
+        Ok(())
+    }
+
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(from, to)?;
         Ok(())
     }
 
@@ -525,6 +554,131 @@ impl SystemAdapter for NativeSystemAdapter {
         }
     }
 
+    fn expected_shortcut_paths(&self, req: &ShortcutRequest) -> Vec<PathBuf> {
+        if self.desktop_integration {
+            let filename = build_desktop_filename(req);
+            let mut expected_paths = Vec::new();
+            match (req.location, req.scope) {
+                (ShortcutLocation::Desktop, InstallScope::PerUser) => {
+                    expected_paths.push(self.resolve_current_user_desktop_dir().join(&filename));
+                }
+                (ShortcutLocation::Desktop, InstallScope::PerMachine) => {
+                    let skel_path = self.skel_desktop_dir.join(&filename);
+                    expected_paths.push(skel_path.clone());
+                    if let Some(invoker) = self.resolve_invoking_non_root_user() {
+                        let user_path = self
+                            .resolve_xdg_desktop_dir_for_user(&invoker.home, None)
+                            .join(&filename);
+                        if user_path != skel_path {
+                            expected_paths.push(user_path);
+                        }
+                    }
+                }
+                (
+                    ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+                    InstallScope::PerUser,
+                ) => {
+                    expected_paths.push(self.resolve_user_applications_dir().join(&filename));
+                }
+                (
+                    ShortcutLocation::StartMenu | ShortcutLocation::StartMenuProgramFolder,
+                    InstallScope::PerMachine,
+                ) => {
+                    expected_paths.push(self.system_applications_dir.join(&filename));
+                }
+            }
+            return expected_paths;
+        }
+
+        let scope_dir = match req.scope {
+            InstallScope::PerUser => "user",
+            InstallScope::PerMachine => "machine",
+        };
+        let mut dir = self.state_dir.join("shortcuts").join(scope_dir);
+        match req.location {
+            ShortcutLocation::Desktop => dir.push("desktop"),
+            ShortcutLocation::StartMenu => dir.push("start_menu"),
+            ShortcutLocation::StartMenuProgramFolder => {
+                dir.push("start_menu");
+                if let Some(folder) = &req.program_folder {
+                    dir.push(folder);
+                }
+            }
+        }
+        vec![dir.join(format!("{}.lnk", req.name))]
+    }
+
+    fn probe_shortcut(&self, req: &ShortcutRequest) -> Result<ProbeStatus> {
+        let expected_paths = self.expected_shortcut_paths(req);
+        if self.desktop_integration {
+            let expected_exec = format!(
+                "Exec={}",
+                format_desktop_exec(&req.target, req.arguments.as_deref())
+            );
+            let mut found_any = false;
+            let mut all_present_and_match = true;
+
+            for path in &expected_paths {
+                let meta = match fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        all_present_and_match = false;
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                found_any = true;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    all_present_and_match = false;
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(path) else {
+                    all_present_and_match = false;
+                    continue;
+                };
+                let exec_matches = content.lines().any(|line| line.trim() == expected_exec);
+                if !exec_matches {
+                    all_present_and_match = false;
+                }
+            }
+
+            if !found_any {
+                return Ok(ProbeStatus::Missing);
+            }
+            return Ok(if all_present_and_match {
+                ProbeStatus::Present
+            } else {
+                ProbeStatus::Drifted
+            });
+        }
+
+        let Some(shortcut_path) = expected_paths.into_iter().next() else {
+            return Ok(ProbeStatus::Missing);
+        };
+        let meta = match fs::symlink_metadata(&shortcut_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ProbeStatus::Missing);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Ok(ProbeStatus::Drifted);
+        }
+        let Ok(content) = fs::read_to_string(&shortcut_path) else {
+            return Ok(ProbeStatus::Drifted);
+        };
+        let expected_target = format!("target={}", req.target.display());
+        let expected_args = format!("arguments={}", req.arguments.as_deref().unwrap_or(""));
+        let target_ok = content.lines().any(|line| line == expected_target);
+        let args_ok = content.lines().any(|line| line == expected_args);
+        if target_ok && args_ok {
+            Ok(ProbeStatus::Present)
+        } else {
+            Ok(ProbeStatus::Drifted)
+        }
+    }
+
     fn start_menu_roots(&self, scope: InstallScope) -> Vec<PathBuf> {
         if !self.desktop_integration {
             let scope_dir = match scope {
@@ -618,6 +772,19 @@ impl SystemAdapter for NativeSystemAdapter {
         })
     }
 
+    fn is_in_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
+        let _guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.load_state()?;
+        let list = match scope {
+            InstallScope::PerUser => &state.path_user,
+            InstallScope::PerMachine => &state.path_machine,
+        };
+        Ok(list.iter().any(|existing| existing == dir))
+    }
+
     fn broadcast_environment_change(&self) -> Result<()> {
         self.with_state_mut(|state| {
             state.broadcast_count += 1;
@@ -649,6 +816,26 @@ impl SystemAdapter for NativeSystemAdapter {
             }
             Ok(())
         })
+    }
+
+    fn probe_file_association(&self, req: &FileAssociationRequest) -> Result<ProbeStatus> {
+        let key = format_scope_key(req.scope, &req.extension.to_ascii_lowercase());
+        let _guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.load_state()?;
+        match state.file_associations.get(&key) {
+            None => Ok(ProbeStatus::Missing),
+            Some(existing) => {
+                if existing.prog_id == req.prog_id && existing.command.trim() == req.command.trim()
+                {
+                    Ok(ProbeStatus::Present)
+                } else {
+                    Ok(ProbeStatus::Drifted)
+                }
+            }
+        }
     }
 
     fn find_running_processes(&self, names: &[String]) -> Result<Vec<String>> {
@@ -2108,5 +2295,143 @@ mod tests {
             err,
             InstallerError::System { ref operation, .. } if operation == "launch_application"
         ));
+    }
+
+    #[test]
+    fn unix_probe_primitives_and_elevation_unsupported_behave_as_expected() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"));
+
+        // 非 Windows 平台明确声明不支持交互式弹窗提权。
+        assert!(!adapter.supports_interactive_elevation());
+        let elev_err = adapter
+            .run_elevated_and_wait(&["--maintain".to_owned()])
+            .expect_err("non-Windows run_elevated_and_wait should return System error");
+        assert!(matches!(
+            elev_err,
+            InstallerError::System { ref operation, .. } if operation == "run_elevated_and_wait"
+        ));
+
+        // PATH 探测。
+        let bin_dir = tmp.path().join("app_bin");
+        assert!(
+            !adapter
+                .is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("is_in_path")
+        );
+        adapter
+            .add_to_path(&bin_dir, InstallScope::PerUser)
+            .expect("add_to_path");
+        assert!(
+            adapter
+                .is_in_path(&bin_dir, InstallScope::PerUser)
+                .expect("is_in_path")
+        );
+        assert!(
+            !adapter
+                .is_in_path(&bin_dir, InstallScope::PerMachine)
+                .expect("scope isolation")
+        );
+
+        // 文件关联探测：Missing -> Present -> Drifted。
+        let mut assoc = FileAssociationRequest {
+            extension: ".ubdemo".to_owned(),
+            prog_id: "Unbound.Demo.v1".to_owned(),
+            description: Some("Demo File".to_owned()),
+            command: r#""/opt/demo/app" "%1""#.to_owned(),
+            icon: None,
+            scope: InstallScope::PerUser,
+        };
+        assert_eq!(
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe missing"),
+            ProbeStatus::Missing
+        );
+        adapter
+            .register_file_association(&assoc)
+            .expect("register assoc");
+        assert_eq!(
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe present"),
+            ProbeStatus::Present
+        );
+        assoc.command = r#""/opt/demo/app-v2" "%1""#.to_owned();
+        assert_eq!(
+            adapter
+                .probe_file_association(&assoc)
+                .expect("probe drifted"),
+            ProbeStatus::Drifted
+        );
+
+        // 隔离态快捷方式探测：Missing -> Present -> Drifted。
+        let mut sc = sample_shortcut_request();
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("probe missing"),
+            ProbeStatus::Missing
+        );
+        adapter.create_shortcut(&sc).expect("create shortcut");
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("probe present"),
+            ProbeStatus::Present
+        );
+        sc.target = PathBuf::from("/opt/other/app");
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("probe drifted"),
+            ProbeStatus::Drifted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_detection_and_xdg_shortcut_probe_work() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let real_file = tmp.path().join("real.txt");
+        fs::write(&real_file, b"hello").expect("write real file");
+        let link_file = tmp.path().join("link.txt");
+        symlink(&real_file, &link_file).expect("create symlink");
+
+        let xdg_data = tmp.path().join("xdg_data");
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"))
+            .with_desktop_integration(true)
+            .with_env_override(
+                "XDG_DATA_HOME",
+                Some(xdg_data.to_string_lossy().into_owned()),
+            );
+
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&real_file)
+                .expect("real file")
+        );
+        assert!(
+            adapter
+                .is_symlink_or_reparse_point(&link_file)
+                .expect("symlink")
+        );
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&tmp.path().join("missing"))
+                .expect("missing")
+        );
+
+        let mut sc = sample_shortcut_request();
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("xdg missing"),
+            ProbeStatus::Missing
+        );
+        adapter.create_shortcuts(&sc).expect("create xdg entry");
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("xdg present"),
+            ProbeStatus::Present
+        );
+        sc.arguments = Some("--changed".to_owned());
+        assert_eq!(
+            adapter.probe_shortcut(&sc).expect("xdg drifted"),
+            ProbeStatus::Drifted
+        );
     }
 }

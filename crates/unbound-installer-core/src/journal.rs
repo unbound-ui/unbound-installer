@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::manifest::{InstallScope, RegistryHive, RegistryValue};
 use crate::step::{CustomStep, StepContext};
-use crate::traits::{ArpEntry, SystemAdapter};
+use crate::traits::{ArpEntry, FileAssociationRequest, ShortcutRequest, SystemAdapter};
 
 /// 单条可逆系统变更记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,17 @@ pub enum JournalEntry {
     },
     /// 本次事务覆写的既有 ARP 卸载入口（回滚时恢复旧版 ARP 元数据而非注销）。
     ReplacedArp(Box<ArpEntry>),
+    /// 本次事务移除的快捷方式（回滚时按原请求重建）。
+    RemovedShortcut(Box<ShortcutRequest>),
+    /// 本次事务移除的 PATH 目录条目（回滚时重新加入）。
+    RemovedFromPath {
+        /// 被移除的目录。
+        dir: PathBuf,
+        /// 安装作用域。
+        scope: InstallScope,
+    },
+    /// 本次事务注销的文件关联（回滚时重新注册）。
+    UnregisteredFileAssociation(Box<FileAssociationRequest>),
     /// 本次事务已执行的原生自定义步骤（回滚时按 LIFO 逆序调用对应 `CustomStep::rollback`）。
     CustomStepExecuted {
         /// 自定义步骤唯一标识符。
@@ -239,6 +250,30 @@ impl TransactionJournal {
                         diagnostics.push(format!(
                             "failed to restore previous ARP for '{}': {err}",
                             previous.app_id
+                        ));
+                    }
+                }
+                JournalEntry::RemovedShortcut(req) => {
+                    if let Err(err) = sys.create_shortcuts(&req) {
+                        diagnostics.push(format!(
+                            "failed to restore removed shortcut '{}': {err}",
+                            req.name
+                        ));
+                    }
+                }
+                JournalEntry::RemovedFromPath { dir, scope } => {
+                    if let Err(err) = sys.add_to_path(&dir, scope) {
+                        diagnostics.push(format!(
+                            "failed to restore '{}' to PATH: {err}",
+                            dir.display()
+                        ));
+                    }
+                }
+                JournalEntry::UnregisteredFileAssociation(req) => {
+                    if let Err(err) = sys.register_file_association(&req) {
+                        diagnostics.push(format!(
+                            "failed to restore file association '{}' ({}): {err}",
+                            req.extension, req.prog_id
                         ));
                     }
                 }

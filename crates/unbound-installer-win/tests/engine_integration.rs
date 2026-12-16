@@ -5,11 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use unbound_installer_core::{
-    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, ExistingInstallState,
-    FileAssociationSpec, FileExtractCallback, HookCommand, HooksSpec, InstallAction, InstallConfig,
-    InstallEngine, InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest,
+    ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_FILE_ASSOCIATIONS, ARTIFACT_ID_PATH_ENTRY,
+    ARTIFACT_ID_START_MENU_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, AppMetadata, ApplyOverallStatus,
+    ArtifactAction, ArtifactCategory, ArtifactKind, ArtifactOperation, ArtifactOperationOutcome,
+    ArtifactRegistry, ArtifactState, ArtifactsApplyPlan, CURRENT_SCHEMA_VERSION, CancellationToken,
+    ComponentSpec, ExistingInstallState, FileAssociationRequest, FileAssociationSpec,
+    FileExtractCallback, HookCommand, HooksSpec, InstallAction, InstallConfig, InstallEngine,
+    InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest,
     NoopProgressSink, PathEntrySpec, PayloadSource, RegistryEntrySpec, RegistryHive, RegistryValue,
-    Result, ScopePolicy, ShortcutLocation, ShortcutSpec, SystemAdapter, ThemeSpec,
+    Result, ScopePolicy, ShortcutLocation, ShortcutResolveMode, ShortcutSpec, SystemAdapter,
+    ThemeSpec, derive_default_aumid, resolve_shortcut_defaults,
 };
 use unbound_installer_win::MockSystemAdapter;
 
@@ -2193,4 +2198,646 @@ fn locked_shortcut_removal_falls_back_to_reboot_delete_or_warns() {
         "expected shortcut removal warning, got {:?}",
         uninst_warn.warnings
     );
+}
+
+#[test]
+fn artifact_registry_projects_only_declared_items_and_never_exposes_registry_entries() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    // 确认清单确实写入了自定义注册表项，但维护协议严禁自动暴露。
+    assert!(sys.registry_len() > 0);
+
+    let registry = ArtifactRegistry::with_builtins();
+    let resp = registry
+        .query_install_dir(&sys, &out.install_dir)
+        .expect("artifact query should succeed");
+
+    assert_eq!(resp.protocol_version, ARTIFACTS_PROTOCOL_VERSION);
+    assert_eq!(resp.app_id, "com.unbound.demo");
+    assert_eq!(resp.scope, InstallScope::PerUser);
+    assert!(!resp.elevation_required);
+    assert!(resp.elevation_supported);
+
+    let ids: Vec<&str> = resp.artifacts.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            ARTIFACT_ID_DESKTOP_SHORTCUT,
+            ARTIFACT_ID_START_MENU_SHORTCUT,
+            ARTIFACT_ID_PATH_ENTRY,
+            ARTIFACT_ID_FILE_ASSOCIATIONS,
+        ]
+    );
+    assert!(
+        resp.artifacts
+            .iter()
+            .all(|a| a.state == ArtifactState::Present && a.kind == ArtifactKind::Toggle)
+    );
+    assert_eq!(resp.artifacts[0].category, ArtifactCategory::Shortcuts);
+    assert_eq!(resp.artifacts[1].category, ArtifactCategory::Shortcuts);
+    assert_eq!(
+        resp.artifacts[2].category,
+        ArtifactCategory::SystemIntegration
+    );
+    assert_eq!(
+        resp.artifacts[3].category,
+        ArtifactCategory::SystemIntegration
+    );
+    assert_eq!(
+        resp.artifacts[0].builtin_i18n_key.as_deref(),
+        Some("artifact.shortcut.desktop")
+    );
+    assert!(resp.artifacts[0].label.contains_key("en"));
+    assert!(resp.artifacts[0].label.contains_key("zh-CN"));
+
+    // 未声明 PATH 与文件关联、且无快照字段的旧收据应动态过滤或平滑降级为空列表。
+    let mut receipt = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    receipt.manifest_snapshot = None;
+    let legacy_resp = registry
+        .query(&sys, &receipt)
+        .expect("legacy receipt without snapshot should degrade gracefully");
+    assert!(legacy_resp.artifacts.is_empty());
+}
+
+#[test]
+fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_all_four_types() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let registry = ArtifactRegistry::with_builtins();
+
+    // 1. 人为制造 4 类产物的缺失/漂移状态：
+    // - 桌面快捷方式：删除（Missing）
+    // - 开始菜单快捷方式：覆写为错误目标（Drifted）
+    // - PATH 条目：从系统移除（Missing）
+    // - 文件关联：改写 ProgID 使其漂移（Drifted）
+    let desktop_lnk = sys
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::Desktop)
+        .map(|(p, _)| p.clone())
+        .expect("desktop shortcut should exist");
+    sys.remove_shortcut(&desktop_lnk)
+        .expect("remove desktop shortcut");
+
+    let mut drifted_start = sys
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::StartMenuProgramFolder)
+        .map(|(_, req)| req.clone())
+        .expect("start menu shortcut should exist");
+    drifted_start.target = PathBuf::from(r"C:\Wrong\other.exe");
+    sys.create_shortcut(&drifted_start)
+        .expect("overwrite start menu shortcut with drifted target");
+
+    let bin_dir = out.install_dir.join("bin");
+    sys.remove_from_path(&bin_dir, InstallScope::PerUser)
+        .expect("remove bin from PATH");
+
+    sys.register_file_association(&FileAssociationRequest {
+        extension: ".udemo".to_owned(),
+        prog_id: "Other.App.ProgId".to_owned(),
+        description: Some("Hijacked".to_owned()),
+        command: "\"C:\\Other\\app.exe\" \"%1\"".to_owned(),
+        icon: None,
+        scope: InstallScope::PerUser,
+    })
+    .expect("overwrite file association to drift");
+
+    let probed = registry
+        .query_install_dir(&sys, &out.install_dir)
+        .expect("query drifted states");
+    let state_of = |resp: &unbound_installer_core::ArtifactsQueryResponse, id: &str| {
+        resp.artifacts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.state)
+            .expect("artifact descriptor should exist")
+    };
+    assert_eq!(
+        state_of(&probed, ARTIFACT_ID_DESKTOP_SHORTCUT),
+        ArtifactState::Missing
+    );
+    assert_eq!(
+        state_of(&probed, ARTIFACT_ID_START_MENU_SHORTCUT),
+        ArtifactState::Drifted
+    );
+    assert_eq!(
+        state_of(&probed, ARTIFACT_ID_PATH_ENTRY),
+        ArtifactState::Missing
+    );
+    assert_eq!(
+        state_of(&probed, ARTIFACT_ID_FILE_ASSOCIATIONS),
+        ArtifactState::Drifted
+    );
+
+    // 2. 批量执行 Repair，4 类产物全部恢复为 Present，且 AUMID 与图标回退正确。
+    let repair_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![
+            ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Repair,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_START_MENU_SHORTCUT.to_owned(),
+                action: ArtifactAction::Repair,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_PATH_ENTRY.to_owned(),
+                action: ArtifactAction::Repair,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_FILE_ASSOCIATIONS.to_owned(),
+                action: ArtifactAction::Repair,
+            },
+        ],
+    };
+    let repaired = registry
+        .apply_install_dir(&sys, &out.install_dir, &repair_plan)
+        .expect("repair plan should succeed");
+    assert_eq!(repaired.status, ApplyOverallStatus::Ok);
+    assert!(
+        repaired
+            .results
+            .iter()
+            .all(|r| r.outcome == ArtifactOperationOutcome::Applied
+                && r.new_state == ArtifactState::Present
+                && r.error.is_none())
+    );
+    assert!(
+        repaired
+            .snapshot
+            .artifacts
+            .iter()
+            .all(|a| a.state == ArtifactState::Present)
+    );
+    let expected_aumid = derive_default_aumid("com.unbound.demo");
+    let repaired_desktop = sys
+        .shortcuts()
+        .into_values()
+        .find(|req| req.location == ShortcutLocation::Desktop)
+        .expect("repaired desktop shortcut should exist");
+    assert_eq!(
+        repaired_desktop.app_user_model_id.as_deref(),
+        Some(expected_aumid.as_str())
+    );
+    assert_eq!(
+        repaired_desktop.arguments.as_deref(),
+        Some("--from-shortcut")
+    );
+
+    // 3. 再次重复 Repair 应幂等返回 Unchanged。
+    let idempotent = registry
+        .apply_install_dir(&sys, &out.install_dir, &repair_plan)
+        .expect("idempotent repair should succeed");
+    assert_eq!(idempotent.status, ApplyOverallStatus::Ok);
+    assert!(
+        idempotent
+            .results
+            .iter()
+            .all(|r| r.outcome == ArtifactOperationOutcome::Unchanged)
+    );
+
+    // 4. 批量禁用全部 4 类可选产物，核验磁盘、系统注册表与收据全部同步清空。
+    let disable_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![
+            ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Disable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_START_MENU_SHORTCUT.to_owned(),
+                action: ArtifactAction::Disable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_PATH_ENTRY.to_owned(),
+                action: ArtifactAction::Disable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_FILE_ASSOCIATIONS.to_owned(),
+                action: ArtifactAction::Disable,
+            },
+        ],
+    };
+    let disabled = registry
+        .apply_install_dir(&sys, &out.install_dir, &disable_plan)
+        .expect("disable plan should succeed");
+    assert_eq!(disabled.status, ApplyOverallStatus::Ok);
+    assert!(
+        disabled
+            .results
+            .iter()
+            .all(|r| r.outcome == ArtifactOperationOutcome::Applied
+                && r.new_state == ArtifactState::Missing)
+    );
+    assert!(sys.shortcuts().is_empty());
+    assert!(sys.path_entries(InstallScope::PerUser).is_empty());
+    assert!(sys.file_associations().is_empty());
+
+    let receipt_after_disable = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    assert!(receipt_after_disable.shortcuts.is_empty());
+    assert!(
+        receipt_after_disable
+            .shortcut_locations_offered
+            .contains(&ShortcutLocation::Desktop)
+    );
+    assert!(
+        receipt_after_disable
+            .shortcut_locations_offered
+            .contains(&ShortcutLocation::StartMenuProgramFolder)
+    );
+    assert!(receipt_after_disable.path_entries.is_empty());
+    assert!(receipt_after_disable.file_associations.is_empty());
+
+    // 5. 重新启用全部 4 类产物，核验恢复并同步收据。
+    let enable_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![
+            ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_START_MENU_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_PATH_ENTRY.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_FILE_ASSOCIATIONS.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+        ],
+    };
+    let reenabled = registry
+        .apply_install_dir(&sys, &out.install_dir, &enable_plan)
+        .expect("re-enable plan should succeed");
+    assert_eq!(reenabled.status, ApplyOverallStatus::Ok);
+    assert!(
+        reenabled
+            .snapshot
+            .artifacts
+            .iter()
+            .all(|a| a.state == ArtifactState::Present)
+    );
+    let receipt_after_enable = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    assert_eq!(receipt_after_enable.shortcuts.len(), 2);
+    assert_eq!(receipt_after_enable.path_entries.len(), 1);
+    assert_eq!(receipt_after_enable.file_associations.len(), 1);
+}
+
+#[test]
+fn artifact_registry_blocks_disabling_mandatory_artifacts_but_allows_repair() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let mut manifest = build_sample_manifest("1.0.0");
+    for sc in &mut manifest.shortcuts {
+        if sc.location.is_desktop() {
+            sc.optional = false;
+        }
+    }
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let registry = ArtifactRegistry::with_builtins();
+    let resp = registry
+        .query_install_dir(&sys, &out.install_dir)
+        .expect("query should succeed");
+    let desktop_desc = resp
+        .artifacts
+        .iter()
+        .find(|a| a.id == ARTIFACT_ID_DESKTOP_SHORTCUT)
+        .expect("desktop descriptor should exist");
+    assert!(desktop_desc.mandatory);
+
+    // 尝试禁用必选产物必须被拦截且保持原快捷方式不受损。
+    let disable_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![ArtifactOperation {
+            id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+            action: ArtifactAction::Disable,
+        }],
+    };
+    let blocked = registry
+        .apply_install_dir(&sys, &out.install_dir, &disable_plan)
+        .expect("apply should return structured failure");
+    assert_eq!(blocked.status, ApplyOverallStatus::Failed);
+    assert_eq!(blocked.results.len(), 1);
+    assert_eq!(blocked.results[0].outcome, ArtifactOperationOutcome::Failed);
+    assert_eq!(blocked.results[0].new_state, ArtifactState::Present);
+    assert!(
+        blocked.results[0]
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("mandatory"))
+    );
+
+    // 删除该必选快捷方式后，允许执行 Repair 将其恢复。
+    let desktop_lnk = sys
+        .shortcuts()
+        .iter()
+        .find(|(_, req)| req.location == ShortcutLocation::Desktop)
+        .map(|(p, _)| p.clone())
+        .expect("desktop shortcut should still exist");
+    sys.remove_shortcut(&desktop_lnk)
+        .expect("simulate user deleting mandatory shortcut");
+
+    let repair_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![ArtifactOperation {
+            id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+            action: ArtifactAction::Repair,
+        }],
+    };
+    let repaired = registry
+        .apply_install_dir(&sys, &out.install_dir, &repair_plan)
+        .expect("repair mandatory artifact should succeed");
+    assert_eq!(repaired.status, ApplyOverallStatus::Ok);
+    assert_eq!(
+        repaired.results[0].outcome,
+        ArtifactOperationOutcome::Applied
+    );
+    assert_eq!(repaired.results[0].new_state, ArtifactState::Present);
+}
+
+#[test]
+fn artifact_registry_aggregates_partial_failures_and_rolls_back_failed_operation() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let mut manifest = build_sample_manifest("1.0.0");
+    manifest.path_entries.push(PathEntrySpec {
+        relative_dir: "tools".to_owned(),
+        component: Some("cli".to_owned()),
+    });
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.create_desktop_shortcuts = false;
+    req.add_to_path = false;
+    let out = engine
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("install should succeed");
+
+    let registry = ArtifactRegistry::with_builtins();
+
+    // 注入文件关联注册失败，而桌面快捷方式启用应成功 -> 整体返回 Partial 且收据仅同步成功项。
+    sys.inject_fail_on_file_association();
+    let mut receipt = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+    // 先将文件关联从系统移除以触发重新注册。
+    sys.unregister_file_association(".udemo", "Unbound.Demo.Document", InstallScope::PerUser)
+        .expect("unregister assoc");
+    receipt.file_associations.clear();
+    receipt.save_to_adapter(&sys).expect("save receipt");
+
+    let batch = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![
+            ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+            ArtifactOperation {
+                id: ARTIFACT_ID_FILE_ASSOCIATIONS.to_owned(),
+                action: ArtifactAction::Enable,
+            },
+        ],
+    };
+    let result = registry
+        .apply_install_dir(&sys, &out.install_dir, &batch)
+        .expect("batch apply should return partial result");
+    assert_eq!(result.status, ApplyOverallStatus::Partial);
+    assert_eq!(result.results.len(), 2);
+    assert_eq!(result.results[0].outcome, ArtifactOperationOutcome::Applied);
+    assert_eq!(result.results[0].new_state, ArtifactState::Present);
+    assert_eq!(result.results[1].outcome, ArtifactOperationOutcome::Failed);
+    assert_eq!(result.results[1].new_state, ArtifactState::Missing);
+    assert!(result.results[1].error.is_some());
+
+    // 核验成功项已持久化至收据，失败项未污染收据。
+    let persisted = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
+        .expect("reload receipt")
+        .expect("receipt exists");
+    assert!(
+        persisted
+            .shortcuts
+            .iter()
+            .any(|p| p.to_string_lossy().contains("Desktop"))
+    );
+    assert!(persisted.file_associations.is_empty());
+
+    // 验证当收据写回失败时，已提交的 PATH 变更经由 TransactionJournal LIFO 完整回滚。
+    sys.inject_fail_on_write_path(".unbound-installer-receipt.json");
+    let path_plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![ArtifactOperation {
+            id: ARTIFACT_ID_PATH_ENTRY.to_owned(),
+            action: ArtifactAction::Enable,
+        }],
+    };
+    let save_err = registry
+        .apply_install_dir(&sys, &out.install_dir, &path_plan)
+        .expect_err("receipt write failure should abort and rollback");
+    assert!(matches!(save_err, InstallerError::System { .. }));
+    assert!(
+        sys.path_entries(InstallScope::PerUser).is_empty(),
+        "PATH entries must be rolled back when receipt persistence fails"
+    );
+}
+
+#[test]
+fn artifact_disable_optional_shortcut_prevents_resurrection_on_subsequent_upgrade_adr0004() {
+    let sys = MockSystemAdapter::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest_v1 = build_sample_manifest("1.0.0");
+    let payload_v1 = InMemoryPayload::new(manifest_v1.clone(), build_v1_payload_files(), &sys);
+
+    // 1. 首次安装 v1.0.0（桌面与开始菜单可选快捷方式均已创建）。
+    let install_out = engine
+        .execute(
+            InstallRequest::for_manifest(manifest_v1, InstallAction::Install),
+            Some(&payload_v1),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v1 install should succeed");
+    assert_eq!(sys.shortcuts().len(), 2);
+
+    // 2. 通过维护代理禁用可选桌面快捷方式。
+    let registry = ArtifactRegistry::with_builtins();
+    let disable_desktop = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![ArtifactOperation {
+            id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+            action: ArtifactAction::Disable,
+        }],
+    };
+    let disabled = registry
+        .apply_install_dir(&sys, &install_out.install_dir, &disable_desktop)
+        .expect("disable desktop shortcut should succeed");
+    assert_eq!(disabled.status, ApplyOverallStatus::Ok);
+
+    let updated_receipt = InstallReceipt::load_from_adapter(&sys, &install_out.install_dir)
+        .expect("load receipt")
+        .expect("receipt exists");
+
+    // 3. 核验 ADR-0004：无论 Interactive 还是 Silent 升级推导，桌面快捷方式均保持关闭（不复活）。
+    let manifest_v2 = build_sample_manifest("2.0.0");
+    let defaults_interactive = resolve_shortcut_defaults(
+        &manifest_v2,
+        InstallAction::Upgrade,
+        Some(&updated_receipt),
+        &sys,
+        ShortcutResolveMode::Interactive,
+    );
+    let defaults_silent = resolve_shortcut_defaults(
+        &manifest_v2,
+        InstallAction::Upgrade,
+        Some(&updated_receipt),
+        &sys,
+        ShortcutResolveMode::Silent,
+    );
+    assert!(!defaults_interactive.desktop);
+    assert!(defaults_interactive.start_menu);
+    assert!(!defaults_silent.desktop);
+    assert!(defaults_silent.start_menu);
+
+    // 4. 执行 v2.0.0 升级，核验桌面快捷方式未复活而开始菜单快捷方式完好保留。
+    let payload_v2 = InMemoryPayload::new(manifest_v2.clone(), build_v2_payload_files(), &sys);
+    let mut upgrade_req = InstallRequest::for_manifest(manifest_v2, InstallAction::Upgrade);
+    upgrade_req.create_desktop_shortcuts = defaults_silent.desktop;
+    upgrade_req.create_start_menu_shortcuts = defaults_silent.start_menu;
+
+    let upgrade_out = engine
+        .execute(
+            upgrade_req,
+            Some(&payload_v2),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("v2 upgrade should succeed");
+
+    let shortcuts_after_upgrade = sys.shortcuts();
+    assert!(
+        !shortcuts_after_upgrade
+            .values()
+            .any(|req| req.location == ShortcutLocation::Desktop),
+        "disabled optional desktop shortcut must NOT resurrect on Upgrade (ADR-0004)"
+    );
+    assert!(
+        shortcuts_after_upgrade
+            .values()
+            .any(|req| req.location == ShortcutLocation::StartMenuProgramFolder),
+        "active start menu shortcut should remain present after Upgrade"
+    );
+
+    let post_upgrade_query = registry
+        .query_install_dir(&sys, &upgrade_out.install_dir)
+        .expect("post-upgrade query should succeed");
+    let desktop_state = post_upgrade_query
+        .artifacts
+        .iter()
+        .find(|a| a.id == ARTIFACT_ID_DESKTOP_SHORTCUT)
+        .map(|a| a.state);
+    assert_eq!(desktop_state, Some(ArtifactState::Missing));
+}
+
+#[test]
+fn artifact_registry_enforces_protocol_version_and_per_machine_elevation() {
+    let sys = MockSystemAdapter::new();
+    sys.set_elevated(true);
+    let engine = InstallEngine::new(&sys);
+    let manifest = build_sample_manifest("1.0.0");
+    let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
+
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.scope = InstallScope::PerMachine;
+    let out = engine
+        .execute(
+            req,
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("per-machine install should succeed");
+
+    let registry = ArtifactRegistry::with_builtins();
+
+    // 降权后查询应如实声明 elevation_required = true，且写操作返回 ElevationRequired。
+    sys.set_elevated(false);
+    let query = registry
+        .query_install_dir(&sys, &out.install_dir)
+        .expect("query should succeed without elevation");
+    assert!(query.elevation_required);
+    assert!(query.artifacts.iter().all(|a| a.requires_elevation));
+
+    let plan = ArtifactsApplyPlan {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        operations: vec![ArtifactOperation {
+            id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+            action: ArtifactAction::Disable,
+        }],
+    };
+    let elev_err = registry
+        .apply_install_dir(&sys, &out.install_dir, &plan)
+        .expect_err("non-elevated per-machine apply must fail");
+    assert!(matches!(elev_err, InstallerError::ElevationRequired));
+
+    // 不支持的协议版本必须被拒绝。
+    sys.set_elevated(true);
+    let bad_version_plan = ArtifactsApplyPlan {
+        protocol_version: 99,
+        operations: Vec::new(),
+    };
+    let ver_err = registry
+        .apply_install_dir(&sys, &out.install_dir, &bad_version_plan)
+        .expect_err("unsupported protocol version must fail");
+    assert!(matches!(ver_err, InstallerError::InvalidArguments(_)));
 }

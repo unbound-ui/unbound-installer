@@ -1,18 +1,23 @@
 //! 双模式自包含安装运行时调度器（静默无头 CLI 与 Win11 Fluent GUI 向导）。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "gui")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use unbound_installer_core::{
-    AppMetadata, CURRENT_SCHEMA_VERSION, CancellationToken, ComponentSpec, CustomStep,
-    ExistingInstallState, ExitCode, InstallAction, InstallConfig, InstallEngine, InstallProgress,
-    InstallReceipt, InstallRequest, InstallScope, InstallerError, InstallerManifest, PayloadSource,
-    ProgressSink, Result, RuntimeCliArgs, ScopePolicy, ShortcutResolveMode, SystemAdapter,
-    ThemeSpec, UninstallSizeBreakdown, resolve_shortcut_defaults,
+    ARTIFACTS_PROTOCOL_VERSION, AppMetadata, ApplyOverallStatus, ArtifactOperationOutcome,
+    ArtifactOperationResult, ArtifactRegistry, ArtifactState, ArtifactsApplyPlan,
+    ArtifactsApplyResult, ArtifactsQueryResponse, ArtifactsSubcommand, CURRENT_SCHEMA_VERSION,
+    CancellationToken, ComponentSpec, CustomStep, ExistingInstallState, ExitCode, InstallAction,
+    InstallConfig, InstallEngine, InstallProgress, InstallReceipt, InstallRequest, InstallScope,
+    InstallerError, InstallerManifest, PayloadSource, ProgressSink, Result, RuntimeCliArgs,
+    ScopePolicy, ShortcutResolveMode, SystemAdapter, ThemeSpec, UninstallSizeBreakdown,
+    resolve_shortcut_defaults,
 };
 #[cfg(feature = "gui")]
 use unbound_installer_core::{FnProgressSink, InstallStage};
@@ -23,6 +28,9 @@ use unbound_installer_ui::{
     UninstallSizeScannerFn, WizardExtension, WorkerCompletion, run_installer_gui,
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
+
+/// 维护模式临时文件与会话目录的进程内递增序号（防同毫秒碰撞）。
+static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 传递给 L3 完全自定义 GUI 运行器的已解析上下文。
 pub struct RuntimeLaunchContext {
@@ -156,13 +164,39 @@ impl InstallerRuntime {
             }
         };
 
-        // Windows GUI 子系统下仅在 CLI 静默/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
-        if args.silent || args.help || args.version {
+        // Windows GUI 子系统下仅在 CLI 静默/维护/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
+        if args.silent || args.help || args.version || args.artifacts.is_some() {
             attach_parent_console();
         }
 
         let sys: Arc<dyn SystemAdapter> = Arc::from(default_system_adapter());
         self.run_with_adapter(&args, sys)
+    }
+
+    /// 使用指定的系统适配器与标准输入/输出流执行安装产物维护子命令（便于无进程隔离集成测试）。
+    pub fn run_artifacts_with_io(
+        &self,
+        args: &RuntimeCliArgs,
+        sys: &dyn SystemAdapter,
+        stdin: &mut dyn Read,
+        stdout: &mut dyn Write,
+    ) -> Result<ExitCode> {
+        if args.help {
+            write!(stdout, "{}", RuntimeCliArgs::help_text("unbound-installer"))?;
+            stdout.flush()?;
+            return Ok(ExitCode::Success);
+        }
+        if args.version {
+            writeln!(stdout, "unbound-installer {}", env!("CARGO_PKG_VERSION"))?;
+            stdout.flush()?;
+            return Ok(ExitCode::Success);
+        }
+        let Some(subcmd) = &args.artifacts else {
+            return Err(InstallerError::InvalidArguments(
+                "expected 'artifacts' subcommand".to_owned(),
+            ));
+        };
+        run_artifacts_subcommand(subcmd, args.dir.as_deref(), sys, stdin, stdout)
     }
 
     /// 内部可返回 `Result<ExitCode>` 的运行时调度实现。
@@ -178,6 +212,20 @@ impl InstallerRuntime {
                 *parent_pid,
                 target_file,
                 args.cleanup_dir.as_deref(),
+            );
+        }
+
+        // 无载荷纯 Stub 安装产物维护模式（artifacts query / artifacts apply）：
+        // 直接走无头维护分发，既不要求内嵌 UPKG 载荷，也不弹 GUI。
+        if let Some(subcmd) = &args.artifacts {
+            let mut stdin = std::io::stdin().lock();
+            let mut stdout = std::io::stdout().lock();
+            return run_artifacts_subcommand(
+                subcmd,
+                args.dir.as_deref(),
+                sys.as_ref(),
+                &mut stdin,
+                &mut stdout,
             );
         }
 
@@ -275,6 +323,10 @@ pub fn is_uninstaller_executable(path: &Path) -> bool {
 /// 即使当前可执行文件自身携带内嵌 `UPKG` 载荷，也强制视为维护/卸载启动。
 #[must_use]
 pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -> Option<PathBuf> {
+    if args.artifacts.is_some() {
+        return None;
+    }
+
     let is_uninst_exe = sys
         .current_executable()
         .ok()
@@ -309,6 +361,10 @@ pub fn resolve_package_path(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
 ) -> Result<Option<PathBuf>> {
+    if args.artifacts.is_some() {
+        return Ok(None);
+    }
+
     if let Some(package) = &args.package {
         return Ok(Some(package.clone()));
     }
@@ -435,6 +491,16 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         .map(|s| s.running_processes.clone())
         .unwrap_or_default();
     let hooks = snapshot.map(|s| s.hooks.clone()).unwrap_or_default();
+    let icon = snapshot.and_then(|s| s.icon.clone());
+    let shortcuts = snapshot
+        .and_then(|s| s.shortcuts.clone())
+        .unwrap_or_default();
+    let path_entries = snapshot
+        .and_then(|s| s.path_entries.clone())
+        .unwrap_or_default();
+    let file_associations = snapshot
+        .and_then(|s| s.file_associations.clone())
+        .unwrap_or_default();
     let install_dir_cleanup_globs = if !receipt.install_dir_cleanup_globs.is_empty() {
         receipt.install_dir_cleanup_globs.clone()
     } else {
@@ -472,7 +538,7 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
             license_file: None,
             license_text: None,
             executable,
-            icon: None,
+            icon,
             version_probe_args: Vec::new(),
         },
         install: InstallConfig {
@@ -485,9 +551,9 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
         },
         components,
         storage_paths,
-        shortcuts: Vec::new(),
-        path_entries: Vec::new(),
-        file_associations: Vec::new(),
+        shortcuts,
+        path_entries,
+        file_associations,
         registry_entries: Vec::new(),
         hooks,
         theme: ThemeSpec::default(),
@@ -642,6 +708,491 @@ fn run_cleanup_orphan(
     }
 
     Ok(ExitCode::Success)
+}
+
+/// 临时维护会话目录 RAII 清理守卫，确保退出前自动清理临时 `plan.json` / `result.json` 与目录。
+struct TempSessionDirGuard<'a> {
+    sys: &'a dyn SystemAdapter,
+    dir: PathBuf,
+}
+
+impl Drop for TempSessionDirGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sys.remove_dir_all(&self.dir);
+    }
+}
+
+/// 分发无头安装产物维护子命令（`artifacts query` / `artifacts apply`）。
+fn run_artifacts_subcommand(
+    subcmd: &ArtifactsSubcommand,
+    dir_override: Option<&Path>,
+    sys: &dyn SystemAdapter,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+) -> Result<ExitCode> {
+    match subcmd {
+        ArtifactsSubcommand::Query { json: _ } => run_artifacts_query(dir_override, sys, stdout),
+        ArtifactsSubcommand::Apply {
+            json: _,
+            plan_file,
+            result_file,
+        } => run_artifacts_apply(
+            dir_override,
+            plan_file.as_deref(),
+            result_file.as_deref(),
+            sys,
+            stdin,
+            stdout,
+        ),
+    }
+}
+
+/// 解析安装产物维护命令的目标安装目录（优先 `--dir`，缺省取当前可执行文件所在目录）。
+fn resolve_artifacts_install_dir(
+    dir_override: Option<&Path>,
+    sys: &dyn SystemAdapter,
+) -> Result<PathBuf> {
+    if let Some(dir) = dir_override {
+        return Ok(dir.to_path_buf());
+    }
+    let exe = sys.current_executable()?;
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+        InstallerError::InvalidArguments(
+            "cannot determine installation directory for artifacts command; pass --dir <PATH>"
+                .to_owned(),
+        )
+    })
+}
+
+/// 构造收据缺失时的平稳降级空查询快照。
+fn empty_artifacts_query_response(sys: &dyn SystemAdapter) -> ArtifactsQueryResponse {
+    ArtifactsQueryResponse {
+        protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+        app_id: String::new(),
+        scope: InstallScope::PerUser,
+        elevation_required: false,
+        elevation_supported: sys.supports_interactive_elevation(),
+        artifacts: Vec::new(),
+    }
+}
+
+/// 执行 `artifacts query --json`：加载收据并通过 `ArtifactRegistry` 探测实时状态。
+fn run_artifacts_query(
+    dir_override: Option<&Path>,
+    sys: &dyn SystemAdapter,
+    stdout: &mut dyn Write,
+) -> Result<ExitCode> {
+    let install_dir = resolve_artifacts_install_dir(dir_override, sys)?;
+    let registry = ArtifactRegistry::with_builtins();
+    let response = match InstallReceipt::load_from_adapter(sys, &install_dir)? {
+        Some(receipt) => registry.query(sys, &receipt)?,
+        None => empty_artifacts_query_response(sys),
+    };
+    let json = serde_json::to_string_pretty(&response).map_err(|err| InstallerError::System {
+        operation: "serialize_artifacts_query".to_owned(),
+        detail: err.to_string(),
+    })?;
+    writeln!(stdout, "{json}")?;
+    stdout.flush()?;
+    Ok(ExitCode::Success)
+}
+
+/// 执行 `artifacts apply`：支持 stdin/stdout 与 `--plan-file`/`--result-file` 双通道、`PerMachine` 自提权与防重解析点校验。
+fn run_artifacts_apply(
+    dir_override: Option<&Path>,
+    plan_file: Option<&Path>,
+    result_file: Option<&Path>,
+    sys: &dyn SystemAdapter,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+) -> Result<ExitCode> {
+    let plan_bytes = if let Some(path) = plan_file {
+        ensure_not_symlink_or_reparse_point(sys, path, "--plan-file")?;
+        sys.read_file(path)?
+    } else {
+        let mut buf = Vec::new();
+        stdin.read_to_end(&mut buf)?;
+        buf
+    };
+
+    let plan: ArtifactsApplyPlan = serde_json::from_slice(&plan_bytes).map_err(|err| {
+        InstallerError::InvalidArguments(format!(
+            "failed to parse artifacts apply plan JSON: {err}"
+        ))
+    })?;
+    if plan.protocol_version != ARTIFACTS_PROTOCOL_VERSION {
+        return Err(InstallerError::InvalidArguments(format!(
+            "unsupported artifacts protocol version {}; expected {}",
+            plan.protocol_version, ARTIFACTS_PROTOCOL_VERSION
+        )));
+    }
+
+    if let Some(path) = result_file {
+        ensure_not_symlink_or_reparse_point(sys, path, "--result-file")?;
+    }
+
+    let install_dir = resolve_artifacts_install_dir(dir_override, sys)?;
+    let registry = ArtifactRegistry::with_builtins();
+
+    let Some(mut receipt) = InstallReceipt::load_from_adapter(sys, &install_dir)? else {
+        let snapshot = empty_artifacts_query_response(sys);
+        if plan.operations.is_empty() {
+            let result = ArtifactsApplyResult {
+                protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+                status: ApplyOverallStatus::Ok,
+                results: Vec::new(),
+                snapshot,
+            };
+            emit_apply_result(sys, &result, result_file, stdout)?;
+            return Ok(ExitCode::Success);
+        }
+        let missing_msg = format!(
+            "no existing installation receipt found in {}",
+            install_dir.display()
+        );
+        let results = plan
+            .operations
+            .iter()
+            .map(|op| ArtifactOperationResult {
+                id: op.id.clone(),
+                outcome: ArtifactOperationOutcome::Failed,
+                new_state: ArtifactState::Unavailable,
+                error: Some(missing_msg.clone()),
+            })
+            .collect();
+        let result = ArtifactsApplyResult {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            status: ApplyOverallStatus::Failed,
+            results,
+            snapshot,
+        };
+        emit_apply_result(sys, &result, result_file, stdout)?;
+        return Ok(ExitCode::GeneralError);
+    };
+
+    if !plan.operations.is_empty()
+        && receipt.scope == InstallScope::PerMachine
+        && !sys.is_elevated()
+    {
+        if !sys.supports_interactive_elevation() {
+            let snapshot = registry.query(sys, &receipt)?;
+            let err_msg = "administrator elevation is required for per-machine artifacts, but interactive elevation is not supported on this platform".to_owned();
+            let results = build_failed_operation_results(&plan, &snapshot, &err_msg);
+            let result = ArtifactsApplyResult {
+                protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+                status: ApplyOverallStatus::Failed,
+                results,
+                snapshot,
+            };
+            emit_apply_result(sys, &result, result_file, stdout)?;
+            return Ok(ExitCode::ElevationRequired);
+        }
+
+        return run_artifacts_apply_elevated(
+            &registry,
+            &install_dir,
+            &receipt,
+            &plan,
+            plan_file,
+            result_file,
+            sys,
+            stdout,
+        );
+    }
+
+    let result = registry.apply(sys, &mut receipt, &plan)?;
+    emit_apply_result(sys, &result, result_file, stdout)?;
+    Ok(exit_code_for_apply_status(result.status))
+}
+
+/// 在支持交互式提权的平台（如 Windows）上自动拉起同步无窗提权子进程并回读结果。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "elevated maintenance bridge carries install directory, receipt, plan, and dual-channel paths"
+)]
+fn run_artifacts_apply_elevated(
+    registry: &ArtifactRegistry,
+    install_dir: &Path,
+    receipt: &InstallReceipt,
+    plan: &ArtifactsApplyPlan,
+    plan_file: Option<&Path>,
+    result_file: Option<&Path>,
+    sys: &dyn SystemAdapter,
+    stdout: &mut dyn Write,
+) -> Result<ExitCode> {
+    let temp_guard = if plan_file.is_none() || result_file.is_none() {
+        let session_dir = create_artifacts_temp_session_dir(sys)?;
+        Some(TempSessionDirGuard {
+            sys,
+            dir: session_dir,
+        })
+    } else {
+        None
+    };
+
+    let effective_plan_path = if let Some(path) = plan_file {
+        path.to_path_buf()
+    } else {
+        let session_dir = temp_guard
+            .as_ref()
+            .map(|g| g.dir.as_path())
+            .unwrap_or_else(|| Path::new("."));
+        let temp_plan = session_dir.join("plan.json");
+        let plan_json = serde_json::to_vec_pretty(plan).map_err(|err| InstallerError::System {
+            operation: "serialize_artifacts_plan".to_owned(),
+            detail: err.to_string(),
+        })?;
+        ensure_not_symlink_or_reparse_point(sys, &temp_plan, "temporary plan file")?;
+        sys.write_file(&temp_plan, &plan_json)?;
+        temp_plan
+    };
+
+    let effective_result_path = if let Some(path) = result_file {
+        path.to_path_buf()
+    } else {
+        let session_dir = temp_guard
+            .as_ref()
+            .map(|g| g.dir.as_path())
+            .unwrap_or_else(|| Path::new("."));
+        session_dir.join("result.json")
+    };
+
+    let elevated_args = vec![
+        "artifacts".to_owned(),
+        "apply".to_owned(),
+        "--dir".to_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        "--plan-file".to_owned(),
+        effective_plan_path.to_string_lossy().into_owned(),
+        "--result-file".to_owned(),
+        effective_result_path.to_string_lossy().into_owned(),
+    ];
+
+    match sys.run_elevated_and_wait(&elevated_args) {
+        Ok(child_exit_code) => {
+            ensure_not_symlink_or_reparse_point(
+                sys,
+                &effective_result_path,
+                "elevated result file",
+            )?;
+            if sys.path_exists(&effective_result_path) {
+                let raw = sys.read_file(&effective_result_path)?;
+                let parsed: ArtifactsApplyResult =
+                    serde_json::from_slice(&raw).map_err(|err| InstallerError::System {
+                        operation: "parse_elevated_artifacts_result".to_owned(),
+                        detail: format!(
+                            "failed to parse elevated result JSON at {}: {err}",
+                            effective_result_path.display()
+                        ),
+                    })?;
+                let json = serde_json::to_string_pretty(&parsed).map_err(|err| {
+                    InstallerError::System {
+                        operation: "serialize_artifacts_result".to_owned(),
+                        detail: err.to_string(),
+                    }
+                })?;
+                writeln!(stdout, "{json}")?;
+                stdout.flush()?;
+
+                let code = if child_exit_code == 0 {
+                    exit_code_for_apply_status(parsed.status)
+                } else if parsed.status == ApplyOverallStatus::ElevationCancelled {
+                    ExitCode::Cancelled
+                } else {
+                    ExitCode::GeneralError
+                };
+                return Ok(code);
+            }
+
+            let latest_receipt = InstallReceipt::load_from_adapter(sys, install_dir)?
+                .unwrap_or_else(|| receipt.clone());
+            let snapshot = registry.query(sys, &latest_receipt)?;
+            let err_msg = format!(
+                "elevated maintenance process exited with code {child_exit_code} without producing a result file"
+            );
+            let results = build_failed_operation_results(plan, &snapshot, &err_msg);
+            let failed = ArtifactsApplyResult {
+                protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+                status: ApplyOverallStatus::Failed,
+                results,
+                snapshot,
+            };
+            emit_apply_result(sys, &failed, result_file, stdout)?;
+            Ok(ExitCode::GeneralError)
+        }
+        Err(InstallerError::ElevationCancelled) => {
+            let snapshot = registry.query(sys, receipt)?;
+            let cancelled = ArtifactsApplyResult {
+                protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+                status: ApplyOverallStatus::ElevationCancelled,
+                results: Vec::new(),
+                snapshot,
+            };
+            emit_apply_result(sys, &cancelled, result_file, stdout)?;
+            Ok(ExitCode::Cancelled)
+        }
+        Err(err) => {
+            let snapshot = registry.query(sys, receipt)?;
+            let err_msg = err.to_string();
+            let results = build_failed_operation_results(plan, &snapshot, &err_msg);
+            let failed = ArtifactsApplyResult {
+                protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+                status: ApplyOverallStatus::Failed,
+                results,
+                snapshot,
+            };
+            emit_apply_result(sys, &failed, result_file, stdout)?;
+            Ok(ExitCode::GeneralError)
+        }
+    }
+}
+
+/// 为当前非提权维护调用创建独立临时会话子目录并校验其非符号链接/重解析点。
+fn create_artifacts_temp_session_dir(sys: &dyn SystemAdapter) -> Result<PathBuf> {
+    let base_temp = sys
+        .env_var("TEMP")
+        .or_else(|| sys.env_var("TMP"))
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let seq = TEMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let session_dir = base_temp.join(format!(
+        "unbound-artifacts-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    sys.create_dir_all(&session_dir)?;
+    ensure_not_symlink_or_reparse_point(sys, &session_dir, "temporary artifacts directory")?;
+    Ok(session_dir)
+}
+
+/// 按当前快照状态为计划中的每条操作构造统一的失败回执列表。
+fn build_failed_operation_results(
+    plan: &ArtifactsApplyPlan,
+    snapshot: &ArtifactsQueryResponse,
+    error_message: &str,
+) -> Vec<ArtifactOperationResult> {
+    plan.operations
+        .iter()
+        .map(|op| {
+            let state = snapshot
+                .artifacts
+                .iter()
+                .find(|desc| desc.id == op.id)
+                .map_or(ArtifactState::Unavailable, |desc| desc.state);
+            ArtifactOperationResult {
+                id: op.id.clone(),
+                outcome: ArtifactOperationOutcome::Failed,
+                new_state: state,
+                error: Some(error_message.to_owned()),
+            }
+        })
+        .collect()
+}
+
+/// 将 `ArtifactsApplyResult` 序列化为 JSON，同步原子写入可选 `--result-file` 并输出至标准输出。
+fn emit_apply_result(
+    sys: &dyn SystemAdapter,
+    result: &ArtifactsApplyResult,
+    result_file: Option<&Path>,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    let json = serde_json::to_string_pretty(result).map_err(|err| InstallerError::System {
+        operation: "serialize_artifacts_result".to_owned(),
+        detail: err.to_string(),
+    })?;
+    if let Some(path) = result_file {
+        write_result_file_atomic(sys, path, json.as_bytes())?;
+    }
+    writeln!(stdout, "{json}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// 防重解析点校验后，以同目录临时文件 + 原子重命名方式安全写回 `--result-file`。
+fn write_result_file_atomic(
+    sys: &dyn SystemAdapter,
+    result_path: &Path,
+    payload: &[u8],
+) -> Result<()> {
+    ensure_not_symlink_or_reparse_point(sys, result_path, "--result-file")?;
+
+    let parent = result_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = result_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifacts-result.json");
+    let seq = TEMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{base_name}.tmp-{}-{seq}", std::process::id()));
+
+    ensure_not_symlink_or_reparse_point(sys, &temp_path, "temporary result file")?;
+    sys.write_file(&temp_path, payload)?;
+
+    if sys.is_symlink_or_reparse_point(result_path)? {
+        let _ = sys.remove_file(&temp_path);
+        return Err(InstallerError::InvalidArguments(format!(
+            "refusing to overwrite --result-file via symlink or reparse point: {}",
+            result_path.display()
+        )));
+    }
+
+    if let Err(err) = sys.rename_file(&temp_path, result_path) {
+        let _ = sys.remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 校验目标路径及其所有已存在祖先目录（排除系统根与常见系统临时根目录）均非符号链接或 Windows 重解析点。
+fn ensure_not_symlink_or_reparse_point(
+    sys: &dyn SystemAdapter,
+    path: &Path,
+    label: &str,
+) -> Result<()> {
+    if sys.is_symlink_or_reparse_point(path)? {
+        return Err(InstallerError::InvalidArguments(format!(
+            "refusing to access {label} through symlink or reparse point: {}",
+            path.display()
+        )));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || !should_check_ancestor_reparse_point(ancestor) {
+            continue;
+        }
+        if sys.is_symlink_or_reparse_point(ancestor)? {
+            return Err(InstallerError::InvalidArguments(format!(
+                "refusing to access {label} inside symlink or reparse point directory: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 判断祖先目录是否需要纳入重解析点校验（跳过盘符根、`/` 及系统级 `/tmp`、`/var`）。
+fn should_check_ancestor_reparse_point(ancestor: &Path) -> bool {
+    if ancestor.parent().is_none() {
+        return false;
+    }
+    let raw = ancestor.to_string_lossy();
+    !matches!(
+        raw.as_ref(),
+        "/tmp" | "/var" | "/private/tmp" | "/private/var"
+    )
+}
+
+/// 将 `ApplyOverallStatus` 映射为标准化进程退出码。
+const fn exit_code_for_apply_status(status: ApplyOverallStatus) -> ExitCode {
+    match status {
+        ApplyOverallStatus::Ok => ExitCode::Success,
+        ApplyOverallStatus::ElevationCancelled => ExitCode::Cancelled,
+        ApplyOverallStatus::Partial | ApplyOverallStatus::Failed => ExitCode::GeneralError,
+    }
 }
 
 /// 构造静默模式执行请求，并在 Upgrade/Repair/Modify 未显式传开关时复用核心不复活推导逻辑。
@@ -1423,10 +1974,7 @@ mod tests {
                 publisher: "Unbound".to_owned(),
                 executable: "app-real.exe".to_owned(),
                 running_processes: vec!["worker.exe".to_owned()],
-                hooks: Default::default(),
-                storage_paths: Vec::new(),
-                storage_pointer_file: None,
-                install_dir_cleanup_globs: Vec::new(),
+                ..ReceiptManifestSnapshot::default()
             }),
         };
         receipt
@@ -1508,11 +2056,7 @@ mod tests {
             manifest_snapshot: Some(ReceiptManifestSnapshot {
                 publisher: "Unbound".to_owned(),
                 executable: "bin/demo.exe".to_owned(),
-                running_processes: Vec::new(),
-                hooks: Default::default(),
-                storage_paths: Vec::new(),
-                storage_pointer_file: None,
-                install_dir_cleanup_globs: Vec::new(),
+                ..ReceiptManifestSnapshot::default()
             }),
         };
         receipt
@@ -1574,8 +2118,9 @@ mod tests {
     fn manifest_from_receipt_restores_snapshot_or_infers_executable() {
         use std::path::PathBuf;
         use unbound_installer_core::{
-            CURRENT_SCHEMA_VERSION, HookCommand, HooksSpec, InstallReceipt, InstallScope,
-            ReceiptManifestSnapshot,
+            ARTIFACTS_PROTOCOL_VERSION, CURRENT_SCHEMA_VERSION, FileAssociationSpec, HookCommand,
+            HooksSpec, InstallReceipt, InstallScope, PathEntrySpec, ReceiptManifestSnapshot,
+            ShortcutLocation, ShortcutSpec,
         };
 
         use super::manifest_from_receipt;
@@ -1618,6 +2163,37 @@ mod tests {
                 storage_paths: Vec::new(),
                 storage_pointer_file: None,
                 install_dir_cleanup_globs: vec!["*.old".to_owned()],
+                icon: Some("assets/app.ico".to_owned()),
+                artifacts_protocol_version: Some(ARTIFACTS_PROTOCOL_VERSION),
+                shortcuts: Some(vec![ShortcutSpec {
+                    name: "My Product".to_owned(),
+                    target: "bin/myproduct.exe".to_owned(),
+                    arguments: None,
+                    description: None,
+                    icon: None,
+                    icon_index: 0,
+                    working_dir: None,
+                    app_user_model_id: None,
+                    categories: Vec::new(),
+                    startup_wm_class: None,
+                    terminal: false,
+                    location: ShortcutLocation::Desktop,
+                    component: None,
+                    default_enabled: true,
+                    optional: true,
+                }]),
+                path_entries: Some(vec![PathEntrySpec {
+                    relative_dir: "bin".to_owned(),
+                    component: None,
+                }]),
+                file_associations: Some(vec![FileAssociationSpec {
+                    extension: ".myprod".to_owned(),
+                    prog_id: "Unbound.MyProduct.v1".to_owned(),
+                    description: Some("My Product Document".to_owned()),
+                    command_args: Some(r#""%1""#.to_owned()),
+                    icon: None,
+                    component: None,
+                }]),
             }),
         };
 
@@ -1627,6 +2203,10 @@ mod tests {
         assert_eq!(restored.install.running_processes, vec!["helper.exe"]);
         assert_eq!(restored.hooks.pre_uninstall.len(), 1);
         assert_eq!(restored.install.install_dir_cleanup_globs, vec!["*.old"]);
+        assert_eq!(restored.app.icon.as_deref(), Some("assets/app.ico"));
+        assert_eq!(restored.shortcuts.len(), 1);
+        assert_eq!(restored.path_entries.len(), 1);
+        assert_eq!(restored.file_associations.len(), 1);
 
         // 无快照（v1 历史收据）时从 installed_files 推断，不硬编码 app.exe。
         let mut legacy = with_snapshot;
@@ -1888,5 +2468,522 @@ mod tests {
         assert!(logged.contains("Warning: failed to launch"));
         assert!(logged.contains("demo.exe"));
         assert!(logged.contains("injected launch_application failure"));
+    }
+
+    fn seed_artifacts_install(
+        mock: &MockSystemAdapter,
+        install_dir: &std::path::Path,
+        scope: unbound_installer_core::InstallScope,
+        with_snapshot: bool,
+    ) -> unbound_installer_core::InstallReceipt {
+        use unbound_installer_core::{
+            ARTIFACTS_PROTOCOL_VERSION, CURRENT_SCHEMA_VERSION, InstallReceipt,
+            ReceiptManifestSnapshot, ShortcutLocation, ShortcutSpec,
+        };
+
+        let uninstaller = install_dir.join("uninstall.exe");
+        mock.set_current_executable(&uninstaller, b"PURE_STUB_NO_PAYLOAD".to_vec());
+        mock.seed_file(install_dir.join("demo.exe"), b"DEMO_APP".to_vec());
+
+        let snapshot = with_snapshot.then(|| ReceiptManifestSnapshot {
+            publisher: "Unbound Labs".to_owned(),
+            executable: "demo.exe".to_owned(),
+            artifacts_protocol_version: Some(ARTIFACTS_PROTOCOL_VERSION),
+            shortcuts: Some(vec![ShortcutSpec {
+                name: "Demo App".to_owned(),
+                target: "demo.exe".to_owned(),
+                arguments: None,
+                description: Some("Launch Demo App".to_owned()),
+                icon: None,
+                icon_index: 0,
+                working_dir: None,
+                app_user_model_id: None,
+                categories: Vec::new(),
+                startup_wm_class: None,
+                terminal: false,
+                location: ShortcutLocation::Desktop,
+                component: Some("core".to_owned()),
+                default_enabled: true,
+                optional: true,
+            }]),
+            ..ReceiptManifestSnapshot::default()
+        });
+
+        let receipt = InstallReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_id: "com.unbound.stub-artifacts".to_owned(),
+            app_name: "Demo App".to_owned(),
+            version: "1.0.0".to_owned(),
+            scope,
+            install_dir: install_dir.to_path_buf(),
+            installed_components: vec!["core".to_owned()],
+            installed_files: vec![install_dir.join("demo.exe")],
+            shortcuts: Vec::new(),
+            shortcut_locations_offered: vec![ShortcutLocation::Desktop],
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            created_registry_keys: Vec::new(),
+            arp_registered: true,
+            uninstaller_path: Some(uninstaller),
+            owns_install_dir: true,
+            storage_paths: Vec::new(),
+            storage_pointer_file: None,
+            install_dir_cleanup_globs: Vec::new(),
+            manifest_snapshot: snapshot,
+        };
+        receipt
+            .save_to_adapter(mock)
+            .expect("save seeded artifacts receipt");
+        receipt
+    }
+
+    #[test]
+    fn pure_stub_artifacts_dispatch_skips_payload_and_uninstall_launch() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ArtifactState, ArtifactsQueryResponse, InstallScope,
+        };
+
+        use super::{InstallerRuntime, detect_uninstall_launch};
+
+        let install_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/DemoStub");
+        let mock = MockSystemAdapter::new();
+        seed_artifacts_install(&mock, &install_dir, InstallScope::PerUser, true);
+
+        let args = RuntimeCliArgs::parse_args(["artifacts", "query", "--json"])
+            .expect("parse artifacts query");
+        assert!(
+            detect_uninstall_launch(&args, &mock).is_none(),
+            "artifacts subcommand must never enter uninstall launch flow"
+        );
+        assert!(
+            resolve_package_path(&args, &mock)
+                .expect("artifacts does not require UPKG payload")
+                .is_none()
+        );
+
+        let runtime = InstallerRuntime::default();
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::<u8>::new();
+        let code = runtime
+            .run_artifacts_with_io(&args, &mock, &mut stdin, &mut stdout)
+            .expect("run artifacts query");
+        assert_eq!(code, ExitCode::Success);
+
+        let resp: ArtifactsQueryResponse =
+            serde_json::from_slice(&stdout).expect("parse query response JSON");
+        assert_eq!(resp.app_id, "com.unbound.stub-artifacts");
+        assert_eq!(resp.scope, InstallScope::PerUser);
+        assert!(!resp.elevation_required);
+        assert_eq!(resp.artifacts.len(), 1);
+        assert_eq!(resp.artifacts[0].id, ARTIFACT_ID_DESKTOP_SHORTCUT);
+        assert_eq!(resp.artifacts[0].state, ArtifactState::Missing);
+    }
+
+    #[test]
+    fn artifacts_query_and_apply_gracefully_degrade_on_legacy_or_missing_receipt() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
+            ArtifactAction, ArtifactOperation, ArtifactsApplyPlan, ArtifactsApplyResult,
+            ArtifactsQueryResponse, InstallScope,
+        };
+
+        use super::InstallerRuntime;
+
+        let runtime = InstallerRuntime::default();
+
+        // 1. 旧收据缺少 manifest_snapshot：query 平稳返回空列表，不崩溃。
+        let legacy_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/LegacyApp");
+        let mock = MockSystemAdapter::new();
+        seed_artifacts_install(&mock, &legacy_dir, InstallScope::PerUser, false);
+
+        let query_args =
+            RuntimeCliArgs::parse_args(["artifacts", "query", "--json"]).expect("parse query");
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::<u8>::new();
+        let code = runtime
+            .run_artifacts_with_io(&query_args, &mock, &mut stdin, &mut stdout)
+            .expect("legacy query should succeed");
+        assert_eq!(code, ExitCode::Success);
+        let legacy_resp: ArtifactsQueryResponse =
+            serde_json::from_slice(&stdout).expect("parse legacy query JSON");
+        assert_eq!(legacy_resp.app_id, "com.unbound.stub-artifacts");
+        assert!(legacy_resp.artifacts.is_empty());
+
+        // 2. 收据完全缺失：query 平稳返回空列表，apply 输出结构化 Failed JSON 并返回非零退出码。
+        let missing_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/MissingApp");
+        let query_missing = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "query",
+            "--json",
+            "--dir",
+            "C:/Users/TestUser/AppData/Local/Programs/MissingApp",
+        ])
+        .expect("parse query missing");
+        let mut stdout_missing = Vec::<u8>::new();
+        let missing_code = runtime
+            .run_artifacts_with_io(&query_missing, &mock, &mut stdin, &mut stdout_missing)
+            .expect("missing receipt query should degrade cleanly");
+        assert_eq!(missing_code, ExitCode::Success);
+        let missing_resp: ArtifactsQueryResponse =
+            serde_json::from_slice(&stdout_missing).expect("parse missing query JSON");
+        assert!(missing_resp.artifacts.is_empty());
+
+        let plan = ArtifactsApplyPlan {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            operations: vec![ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            }],
+        };
+        let plan_bytes = serde_json::to_vec(&plan).expect("serialize plan");
+        let apply_missing = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--dir",
+            &missing_dir.to_string_lossy(),
+        ])
+        .expect("parse apply missing");
+        let mut plan_reader = Cursor::new(plan_bytes);
+        let mut apply_out = Vec::<u8>::new();
+        let apply_code = runtime
+            .run_artifacts_with_io(&apply_missing, &mock, &mut plan_reader, &mut apply_out)
+            .expect("missing receipt apply emits structured JSON");
+        assert_eq!(apply_code, ExitCode::GeneralError);
+        let apply_resp: ArtifactsApplyResult =
+            serde_json::from_slice(&apply_out).expect("parse missing apply result JSON");
+        assert_eq!(apply_resp.status, ApplyOverallStatus::Failed);
+        assert_eq!(apply_resp.results.len(), 1);
+        assert!(apply_resp.results[0].error.is_some());
+    }
+
+    #[test]
+    fn artifacts_apply_supports_stdio_and_file_channels() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
+            ArtifactAction, ArtifactOperation, ArtifactOperationOutcome, ArtifactState,
+            ArtifactsApplyPlan, ArtifactsApplyResult, InstallReceipt, InstallScope, SystemAdapter,
+        };
+
+        use super::InstallerRuntime;
+
+        let install_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/DualChannel");
+        let mock = MockSystemAdapter::new();
+        seed_artifacts_install(&mock, &install_dir, InstallScope::PerUser, true);
+        let runtime = InstallerRuntime::default();
+
+        // 1. stdin/stdout 通道启用桌面快捷方式。
+        let enable_plan = ArtifactsApplyPlan {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            operations: vec![ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            }],
+        };
+        let mut stdin = Cursor::new(serde_json::to_vec(&enable_plan).expect("serialize enable"));
+        let mut stdout = Vec::<u8>::new();
+        let args_stdio = RuntimeCliArgs::parse_args(["artifacts", "apply", "--json"])
+            .expect("parse stdio apply");
+        let code = runtime
+            .run_artifacts_with_io(&args_stdio, &mock, &mut stdin, &mut stdout)
+            .expect("apply via stdio");
+        assert_eq!(code, ExitCode::Success);
+        let res_stdio: ArtifactsApplyResult =
+            serde_json::from_slice(&stdout).expect("parse stdio result");
+        assert_eq!(res_stdio.status, ApplyOverallStatus::Ok);
+        assert_eq!(
+            res_stdio.results[0].outcome,
+            ArtifactOperationOutcome::Applied
+        );
+        assert_eq!(res_stdio.results[0].new_state, ArtifactState::Present);
+        assert_eq!(mock.shortcuts().len(), 1);
+
+        // 2. --plan-file / --result-file 通道禁用桌面快捷方式并核验收据同步与原子写回。
+        let plan_path = PathBuf::from("C:/Temp/maintenance-channel/plan.json");
+        let result_path = PathBuf::from("C:/Temp/maintenance-channel/result.json");
+        let disable_plan = ArtifactsApplyPlan {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            operations: vec![ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Disable,
+            }],
+        };
+        mock.write_file(
+            &plan_path,
+            &serde_json::to_vec(&disable_plan).expect("serialize disable"),
+        )
+        .expect("write plan file");
+
+        let args_file = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--plan-file",
+            "C:/Temp/maintenance-channel/plan.json",
+            "--result-file",
+            "C:/Temp/maintenance-channel/result.json",
+        ])
+        .expect("parse file apply");
+        let mut empty_stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout_file = Vec::<u8>::new();
+        let code_file = runtime
+            .run_artifacts_with_io(&args_file, &mock, &mut empty_stdin, &mut stdout_file)
+            .expect("apply via files");
+        assert_eq!(code_file, ExitCode::Success);
+
+        let file_bytes = mock.read_file(&result_path).expect("read result file");
+        let res_file: ArtifactsApplyResult =
+            serde_json::from_slice(&file_bytes).expect("parse result file JSON");
+        assert_eq!(res_file.status, ApplyOverallStatus::Ok);
+        assert_eq!(
+            res_file.results[0].outcome,
+            ArtifactOperationOutcome::Applied
+        );
+        assert_eq!(res_file.results[0].new_state, ArtifactState::Missing);
+        assert!(mock.shortcuts().is_empty());
+
+        let updated_receipt = InstallReceipt::load_from_adapter(&mock, &install_dir)
+            .expect("load updated receipt")
+            .expect("receipt exists");
+        assert!(updated_receipt.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn artifacts_apply_per_machine_elevates_and_cleans_temp_session_or_handles_cancel() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use unbound_installer_core::{
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ApplyOverallStatus,
+            ArtifactAction, ArtifactOperation, ArtifactState, ArtifactsApplyPlan,
+            ArtifactsApplyResult, InstallScope, SystemAdapter,
+        };
+
+        use super::InstallerRuntime;
+
+        let install_dir = PathBuf::from("C:/Program Files/ElevatedDemo");
+        let mock = Arc::new(MockSystemAdapter::new());
+        mock.set_elevated(false);
+        mock.set_interactive_elevation_supported(true);
+        seed_artifacts_install(&mock, &install_dir, InstallScope::PerMachine, true);
+
+        let plan = ArtifactsApplyPlan {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            operations: vec![ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            }],
+        };
+        let plan_bytes = serde_json::to_vec(&plan).expect("serialize plan");
+
+        // 1. Windows PerMachine 非提权 + stdin/stdout：自动落盘临时目录、提权透传、回读 stdout 并清理临时目录。
+        let mock_child = Arc::clone(&mock);
+        let seen_temp_plan = Arc::new(Mutex::new(None::<PathBuf>));
+        let seen_temp_plan_clone = Arc::clone(&seen_temp_plan);
+        mock.set_elevated_run_handler(Arc::new(move |child_argv| {
+            let child_args = RuntimeCliArgs::parse_args(child_argv.iter().cloned())?;
+            if let Some(unbound_installer_core::ArtifactsSubcommand::Apply {
+                plan_file: Some(ref p),
+                ..
+            }) = child_args.artifacts
+            {
+                *seen_temp_plan_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p.clone());
+            }
+            mock_child.set_elevated(true);
+            let mut empty_in = Cursor::new(Vec::<u8>::new());
+            let mut child_out = Vec::<u8>::new();
+            let code = InstallerRuntime::default().run_artifacts_with_io(
+                &child_args,
+                mock_child.as_ref(),
+                &mut empty_in,
+                &mut child_out,
+            )?;
+            mock_child.set_elevated(false);
+            Ok(u32::try_from(code.code()).unwrap_or(1))
+        }));
+
+        let runtime = InstallerRuntime::default();
+        let args = RuntimeCliArgs::parse_args(["artifacts", "apply", "--json"])
+            .expect("parse elevated stdio apply");
+        let mut stdin = Cursor::new(plan_bytes.clone());
+        let mut stdout = Vec::<u8>::new();
+        let code = runtime
+            .run_artifacts_with_io(&args, mock.as_ref(), &mut stdin, &mut stdout)
+            .expect("elevated apply should succeed");
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(mock.elevated_run_calls().len(), 1);
+        assert_eq!(mock.shortcuts().len(), 1);
+
+        let parsed: ArtifactsApplyResult =
+            serde_json::from_slice(&stdout).expect("parse elevated stdout JSON");
+        assert_eq!(parsed.status, ApplyOverallStatus::Ok);
+        assert_eq!(parsed.results[0].new_state, ArtifactState::Present);
+
+        // 临时会话目录应在退出前被清理。
+        let recorded_temp_plan = seen_temp_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("elevated child should receive temp plan path");
+        assert!(
+            !mock.path_exists(&recorded_temp_plan),
+            "temporary plan file must be cleaned up after elevated run"
+        );
+        if let Some(session_dir) = recorded_temp_plan.parent() {
+            assert!(
+                !mock.path_exists(session_dir),
+                "temporary session directory must be cleaned up after elevated run"
+            );
+        }
+
+        // 2. UAC 取消（ElevationCancelled）：返回 ExitCode::Cancelled 并同步写 --result-file 与 stdout。
+        let cancel_result_path = PathBuf::from("C:/Temp/uac-cancel/result.json");
+        mock.inject_elevation_cancelled();
+        let cancel_args = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--result-file",
+            "C:/Temp/uac-cancel/result.json",
+        ])
+        .expect("parse cancel args");
+        let mut stdin_cancel = Cursor::new(plan_bytes.clone());
+        let mut stdout_cancel = Vec::<u8>::new();
+        let cancel_code = runtime
+            .run_artifacts_with_io(
+                &cancel_args,
+                mock.as_ref(),
+                &mut stdin_cancel,
+                &mut stdout_cancel,
+            )
+            .expect("elevation cancelled emits valid JSON");
+        assert_eq!(cancel_code, ExitCode::Cancelled);
+
+        let cancel_stdout: ArtifactsApplyResult =
+            serde_json::from_slice(&stdout_cancel).expect("parse cancel stdout JSON");
+        assert_eq!(cancel_stdout.status, ApplyOverallStatus::ElevationCancelled);
+        let cancel_file: ArtifactsApplyResult = serde_json::from_slice(
+            &mock
+                .read_file(&cancel_result_path)
+                .expect("cancel result file written"),
+        )
+        .expect("parse cancel result file JSON");
+        assert_eq!(cancel_file.status, ApplyOverallStatus::ElevationCancelled);
+
+        // 3. Linux 非 root（不支持交互式提权）：直接输出 Failed JSON 并返回 ElevationRequired。
+        mock.set_interactive_elevation_supported(false);
+        let linux_result_path = PathBuf::from("C:/Temp/linux-denied/result.json");
+        let linux_args = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--result-file",
+            "C:/Temp/linux-denied/result.json",
+        ])
+        .expect("parse linux args");
+        let mut stdin_linux = Cursor::new(plan_bytes);
+        let mut stdout_linux = Vec::<u8>::new();
+        let linux_code = runtime
+            .run_artifacts_with_io(
+                &linux_args,
+                mock.as_ref(),
+                &mut stdin_linux,
+                &mut stdout_linux,
+            )
+            .expect("unsupported elevation emits Failed JSON");
+        assert_eq!(linux_code, ExitCode::ElevationRequired);
+        let linux_res: ArtifactsApplyResult =
+            serde_json::from_slice(&stdout_linux).expect("parse linux failed JSON");
+        assert_eq!(linux_res.status, ApplyOverallStatus::Failed);
+        assert!(!linux_res.snapshot.elevation_supported);
+        assert!(mock.path_exists(&linux_result_path));
+    }
+
+    #[test]
+    fn artifacts_apply_rejects_symlink_or_reparse_point_plan_and_result_files() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use unbound_installer_core::{
+            ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACTS_PROTOCOL_VERSION, ArtifactAction,
+            ArtifactOperation, ArtifactsApplyPlan, InstallScope, SystemAdapter,
+        };
+
+        use super::InstallerRuntime;
+
+        let install_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/SafeCheck");
+        let mock = MockSystemAdapter::new();
+        seed_artifacts_install(&mock, &install_dir, InstallScope::PerUser, true);
+        let runtime = InstallerRuntime::default();
+
+        let plan = ArtifactsApplyPlan {
+            protocol_version: ARTIFACTS_PROTOCOL_VERSION,
+            operations: vec![ArtifactOperation {
+                id: ARTIFACT_ID_DESKTOP_SHORTCUT.to_owned(),
+                action: ArtifactAction::Enable,
+            }],
+        };
+        let plan_bytes = serde_json::to_vec(&plan).expect("serialize plan");
+
+        // 1. --plan-file 为符号链接/重解析点时必须拒绝。
+        let evil_plan = PathBuf::from("C:/Temp/safe-check/plan-link.json");
+        mock.write_file(&evil_plan, &plan_bytes)
+            .expect("seed plan file");
+        mock.add_symlink(&evil_plan);
+
+        let args_bad_plan = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--plan-file",
+            "C:/Temp/safe-check/plan-link.json",
+        ])
+        .expect("parse bad plan");
+        let mut empty_in = Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::<u8>::new();
+        let err_plan = runtime
+            .run_artifacts_with_io(&args_bad_plan, &mock, &mut empty_in, &mut out)
+            .expect_err("symlink plan file must be rejected");
+        assert!(matches!(err_plan, InstallerError::InvalidArguments(_)));
+        assert!(mock.shortcuts().is_empty());
+
+        // 2. --result-file 为符号链接/重解析点时必须拒绝且不执行任何副作用。
+        let evil_result = PathBuf::from("C:/Temp/safe-check/result-link.json");
+        mock.add_symlink(&evil_result);
+        let args_bad_result = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--result-file",
+            "C:/Temp/safe-check/result-link.json",
+        ])
+        .expect("parse bad result");
+        let mut stdin_plan = Cursor::new(plan_bytes.clone());
+        let mut out2 = Vec::<u8>::new();
+        let err_result = runtime
+            .run_artifacts_with_io(&args_bad_result, &mock, &mut stdin_plan, &mut out2)
+            .expect_err("symlink result file must be rejected");
+        assert!(matches!(err_result, InstallerError::InvalidArguments(_)));
+        assert!(mock.shortcuts().is_empty());
+
+        // 3. 多层祖先目录存在符号链接/重解析点时同样必须拒绝（纵深防护）。
+        let junction_ancestor = PathBuf::from("C:/Temp/junction-ancestor");
+        mock.add_symlink(&junction_ancestor);
+        let args_nested_result = RuntimeCliArgs::parse_args([
+            "artifacts",
+            "apply",
+            "--result-file",
+            "C:/Temp/junction-ancestor/nested/result.json",
+        ])
+        .expect("parse nested junction result");
+        let mut stdin_plan3 = Cursor::new(plan_bytes);
+        let mut out3 = Vec::<u8>::new();
+        let err_nested = runtime
+            .run_artifacts_with_io(&args_nested_result, &mock, &mut stdin_plan3, &mut out3)
+            .expect_err("nested ancestor symlink must be rejected");
+        assert!(matches!(err_nested, InstallerError::InvalidArguments(_)));
+        assert!(mock.shortcuts().is_empty());
     }
 }

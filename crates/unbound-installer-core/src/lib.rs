@@ -6,6 +6,7 @@
 //! 事务日志与 LIFO 回滚（`TransactionJournal`）、安装收据（`InstallReceipt`）、
 //! 核心安装引擎（`InstallEngine`）以及标准化无头静默运行时 CLI 解析。
 
+pub mod artifacts;
 pub mod budget;
 pub mod cli;
 pub mod engine;
@@ -21,10 +22,19 @@ pub mod vars;
 #[cfg(test)]
 mod tests;
 
+pub use crate::artifacts::{
+    ARTIFACT_ID_DESKTOP_SHORTCUT, ARTIFACT_ID_FILE_ASSOCIATIONS, ARTIFACT_ID_PATH_ENTRY,
+    ARTIFACT_ID_START_MENU_SHORTCUT, ApplyOverallStatus, ArtifactAction, ArtifactApplyContext,
+    ArtifactCategory, ArtifactDescriptor, ArtifactKind, ArtifactOperation,
+    ArtifactOperationOutcome, ArtifactOperationResult, ArtifactProvider, ArtifactQueryContext,
+    ArtifactRegistry, ArtifactState, ArtifactsApplyPlan, ArtifactsApplyResult,
+    ArtifactsQueryResponse, DesktopShortcutProvider, FileAssociationProvider, PathEntryProvider,
+    StartMenuShortcutProvider,
+};
 pub use crate::budget::{
     BudgetRule, BudgetSummary, OwnershipBucket, PathOwnershipBudget, SizeScanReport,
 };
-pub use crate::cli::{ExitCode, RuntimeCliArgs};
+pub use crate::cli::{ArtifactsSubcommand, ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
     ResolvedShortcutDefaults, ShortcutResolveMode, UninstallSizeBreakdown, parse_loose_semver,
@@ -39,8 +49,8 @@ pub use crate::manifest::{
     ThemePreference, ThemeSpec, derive_default_aumid, validate_aumid, validate_shortcut_name,
 };
 pub use crate::receipt::{
-    InstallReceipt, RECEIPT_FILENAME, ReceiptCreatedRegistryKey, ReceiptFileAssociation,
-    ReceiptManifestSnapshot, ReceiptRegistryEntry,
+    ARTIFACTS_PROTOCOL_VERSION, InstallReceipt, RECEIPT_FILENAME, ReceiptCreatedRegistryKey,
+    ReceiptFileAssociation, ReceiptManifestSnapshot, ReceiptRegistryEntry,
 };
 pub use crate::step::{CustomStep, CustomStepPhase, StepContext};
 pub use crate::storage::{
@@ -52,8 +62,8 @@ pub use crate::storage::{
 };
 pub use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
-    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProgressSink,
-    ShortcutRequest, SystemAdapter,
+    FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProbeStatus,
+    ProgressSink, ShortcutRequest, SystemAdapter,
 };
 pub use crate::vars::{
     VarContext, expand_path, expand_path_checked, expand_template, find_unexpanded_env_vars,

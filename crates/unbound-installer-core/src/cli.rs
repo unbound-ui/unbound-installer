@@ -48,6 +48,25 @@ impl From<ExitCode> for std::process::ExitCode {
     }
 }
 
+/// 安装产物维护子命令枚举（供无载荷纯 Stub 执行 `artifacts query/apply`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactsSubcommand {
+    /// 查询当前安装目录已声明安装产物的实时状态（`artifacts query`）。
+    Query {
+        /// 是否显式指定 `--json` 输出标志。
+        json: bool,
+    },
+    /// 按声明式变更计划批量应用产物维护操作（`artifacts apply`）。
+    Apply {
+        /// 是否显式指定 `--json` 输出标志。
+        json: bool,
+        /// 可选的输入计划 JSON 文件路径（缺省时从标准输入读取）。
+        plan_file: Option<PathBuf>,
+        /// 可选的输出结果 JSON 文件路径（缺省时仅输出至标准输出；指定时原子写回该文件并输出至标准输出）。
+        result_file: Option<PathBuf>,
+    },
+}
+
 /// 运行时安装包 CLI 参数结构体（支持静默安装、覆盖目录、作用域与动作选择）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeCliArgs {
@@ -95,6 +114,8 @@ pub struct RuntimeCliArgs {
     pub cleanup_orphan: Option<(u32, PathBuf)>,
     /// 内部孤儿清理附带尝试删除的空安装目录路径（用于跨卷回退场景）。
     pub cleanup_dir: Option<PathBuf>,
+    /// 可选的安装产物维护子命令（`artifacts query` / `artifacts apply`）。
+    pub artifacts: Option<ArtifactsSubcommand>,
 }
 
 impl RuntimeCliArgs {
@@ -189,6 +210,14 @@ impl RuntimeCliArgs {
                     let val = next_value(&mut iter, "--cleanup-dir")?;
                     parsed.cleanup_dir = Some(PathBuf::from(val));
                 }
+                "artifacts" => {
+                    if parsed.artifacts.is_some() {
+                        return Err(InstallerError::InvalidArguments(
+                            "duplicate 'artifacts' subcommand".to_owned(),
+                        ));
+                    }
+                    parse_artifacts_subcommand(&mut iter, &mut parsed)?;
+                }
                 other => {
                     if let Some(val) = other.strip_prefix("--dir=") {
                         if val.is_empty() {
@@ -233,6 +262,13 @@ impl RuntimeCliArgs {
             }
         }
 
+        if parsed.artifacts.is_some() && !parsed.help && has_conflicting_install_flags(&parsed) {
+            return Err(InstallerError::InvalidArguments(
+                "'artifacts' subcommand cannot be combined with install or uninstall flags"
+                    .to_owned(),
+            ));
+        }
+
         Ok(parsed)
     }
 
@@ -265,9 +301,168 @@ impl RuntimeCliArgs {
                    --log <FILE>             Write execution log to file\n\
                    --package <FILE>         Use external UPKG package file\n\
                -h, --help                   Show this help message\n\
-               -V, --version                Show version information\n"
+               -V, --version                Show version information\n\n\
+             Maintenance Subcommands:\n\
+               artifacts query --json [--dir <PATH>]\n\
+                                            Query declared installation artifacts as JSON\n\
+               artifacts apply [--json] [--dir <PATH>] [--plan-file <FILE>] [--result-file <FILE>]\n\
+                                            Apply an installation artifacts plan from file or stdin\n"
         )
     }
+}
+
+/// 解析 `artifacts` 维护子命令及其专用选项参数。
+fn parse_artifacts_subcommand(
+    iter: &mut impl Iterator<Item = OsString>,
+    parsed: &mut RuntimeCliArgs,
+) -> Result<()> {
+    let Some(sub_raw) = iter.next() else {
+        return Err(InstallerError::InvalidArguments(
+            "subcommand 'artifacts' requires an action ('query' or 'apply')".to_owned(),
+        ));
+    };
+    let sub = sub_raw.to_string_lossy();
+    match sub.as_ref() {
+        "--help" | "-h" => {
+            parsed.help = true;
+            Ok(())
+        }
+        "query" => {
+            let mut json = false;
+            while let Some(raw_arg) = iter.next() {
+                let arg = raw_arg.to_string_lossy();
+                match arg.as_ref() {
+                    "--json" => json = true,
+                    "--help" | "-h" => parsed.help = true,
+                    "--dir" => {
+                        let val = next_value(iter, "--dir")?;
+                        parsed.dir = Some(PathBuf::from(val));
+                    }
+                    "--log" => {
+                        let val = next_value(iter, "--log")?;
+                        parsed.log = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--dir=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--dir requires a non-empty path".to_owned(),
+                                ));
+                            }
+                            parsed.dir = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--log=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--log requires a non-empty file path".to_owned(),
+                                ));
+                            }
+                            parsed.log = Some(PathBuf::from(val));
+                        } else {
+                            return Err(InstallerError::InvalidArguments(format!(
+                                "unknown argument for 'artifacts query': {other}"
+                            )));
+                        }
+                    }
+                }
+            }
+            parsed.artifacts = Some(ArtifactsSubcommand::Query { json });
+            Ok(())
+        }
+        "apply" => {
+            let mut json = false;
+            let mut plan_file: Option<PathBuf> = None;
+            let mut result_file: Option<PathBuf> = None;
+            while let Some(raw_arg) = iter.next() {
+                let arg = raw_arg.to_string_lossy();
+                match arg.as_ref() {
+                    "--json" => json = true,
+                    "--help" | "-h" => parsed.help = true,
+                    "--dir" => {
+                        let val = next_value(iter, "--dir")?;
+                        parsed.dir = Some(PathBuf::from(val));
+                    }
+                    "--plan-file" => {
+                        let val = next_value(iter, "--plan-file")?;
+                        plan_file = Some(PathBuf::from(val));
+                    }
+                    "--result-file" => {
+                        let val = next_value(iter, "--result-file")?;
+                        result_file = Some(PathBuf::from(val));
+                    }
+                    "--log" => {
+                        let val = next_value(iter, "--log")?;
+                        parsed.log = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--dir=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--dir requires a non-empty path".to_owned(),
+                                ));
+                            }
+                            parsed.dir = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--plan-file=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--plan-file requires a non-empty file path".to_owned(),
+                                ));
+                            }
+                            plan_file = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--result-file=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--result-file requires a non-empty file path".to_owned(),
+                                ));
+                            }
+                            result_file = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--log=") {
+                            if val.is_empty() {
+                                return Err(InstallerError::InvalidArguments(
+                                    "--log requires a non-empty file path".to_owned(),
+                                ));
+                            }
+                            parsed.log = Some(PathBuf::from(val));
+                        } else {
+                            return Err(InstallerError::InvalidArguments(format!(
+                                "unknown argument for 'artifacts apply': {other}"
+                            )));
+                        }
+                    }
+                }
+            }
+            parsed.artifacts = Some(ArtifactsSubcommand::Apply {
+                json,
+                plan_file,
+                result_file,
+            });
+            Ok(())
+        }
+        other => Err(InstallerError::InvalidArguments(format!(
+            "unknown 'artifacts' subcommand '{other}', expected 'query' or 'apply'"
+        ))),
+    }
+}
+
+/// 检查是否同时传入了与 `artifacts` 维护子命令互斥的安装或卸载扁平选项。
+fn has_conflicting_install_flags(args: &RuntimeCliArgs) -> bool {
+    args.silent
+        || args.action.is_some()
+        || args.scope.is_some()
+        || args.components.is_some()
+        || args.no_shortcuts
+        || args.desktop_shortcut.is_some()
+        || args.start_menu_shortcut.is_some()
+        || args.remove_data
+        || args.keep_cache
+        || args.remove_categories.is_some()
+        || args.no_path
+        || args.dry_run
+        || args.force
+        || args.close_running
+        || args.package.is_some()
+        || args.uninstall_relay.is_some()
+        || args.cleanup_orphan.is_some()
+        || args.cleanup_dir.is_some()
 }
 
 /// 读取需要跟随值的选项参数。
