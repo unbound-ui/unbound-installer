@@ -2714,9 +2714,10 @@ mod tests {
     }
 
     #[test]
-    fn headless_maintenance_selection_buttons_resize_dynamically_on_click() {
+    fn headless_maintenance_selection_buttons_align_to_settings_min_width_on_click() {
+        use unbound_theme::typography::geometry::SETTINGS_BUTTON_MIN_WIDTH;
+
         const WIDTH_EPSILON: f32 = 0.5;
-        const MIN_SELECTED_EXTRA_WIDTH: f32 = 1.0;
 
         let mut cfg = test_config(test_manifest(false, ThemeSpec::default()), noop_worker());
         cfg.existing_state = ExistingInstallState::SameVersion {
@@ -2746,30 +2747,21 @@ mod tests {
             InstallAction::Repair
         );
 
-        // 验证初始态：未选中按钮宽度一致，选中按钮宽度严格大于未选中按钮。
-        let initial_selected_w = widget_width(&harness, keys::MAINT_REPAIR);
-        let initial_modify_w = widget_width(&harness, keys::MAINT_MODIFY);
-        let initial_uninstall_w = widget_width(&harness, keys::MAINT_UNINSTALL);
-
-        assert!(
-            (initial_modify_w - initial_uninstall_w).abs() < WIDTH_EPSILON,
-            "initial unselected buttons should match in width: modify={initial_modify_w}, uninstall={initial_uninstall_w}"
-        );
-        assert!(
-            initial_selected_w > initial_modify_w + MIN_SELECTED_EXTRA_WIDTH,
-            "initial selected button should be wider than unselected: repair={initial_selected_w}, modify={initial_modify_w}"
-        );
-        assert!(
-            initial_selected_w > initial_uninstall_w + MIN_SELECTED_EXTRA_WIDTH,
-            "initial selected button should be wider than unselected: repair={initial_selected_w}, uninstall={initial_uninstall_w}"
-        );
-
-        // 依次通过真实指针点击切换 Modify -> Uninstall -> Repair，验证动态拓宽与回缩契约。
+        // 验证 ADR-0142 设置卡片右侧槽位最小宽契约：Select / Selected 按钮均对齐 90px 最小宽。
         let all_keys = [
             keys::MAINT_REPAIR,
             keys::MAINT_MODIFY,
             keys::MAINT_UNINSTALL,
         ];
+        for key in all_keys {
+            let width = widget_width(&harness, key);
+            assert!(
+                (width - SETTINGS_BUTTON_MIN_WIDTH).abs() < WIDTH_EPSILON,
+                "initial maintenance button {key} should match settings slot min width: got={width}, expected={SETTINGS_BUTTON_MIN_WIDTH}"
+            );
+        }
+
+        // 依次通过真实指针点击切换 Modify -> Uninstall -> Repair，验证状态切换且按钮保持零抖动等宽对齐。
         let transitions = [
             (keys::MAINT_MODIFY, InstallAction::Modify),
             (keys::MAINT_UNINSTALL, InstallAction::Uninstall),
@@ -2783,35 +2775,13 @@ mod tests {
                 expected_action
             );
 
-            let selected_w = widget_width(&harness, target_key);
-            assert!(
-                (selected_w - initial_selected_w).abs() < WIDTH_EPSILON,
-                "newly selected button {target_key} should expand to selected width: got={selected_w}, expected={initial_selected_w}"
-            );
-
-            let unselected_widths: Vec<f32> = all_keys
-                .iter()
-                .copied()
-                .filter(|&key| key != target_key)
-                .map(|key| widget_width(&harness, key))
-                .collect();
-            assert_eq!(unselected_widths.len(), 2);
-
-            let unselected_a = unselected_widths[0];
-            let unselected_b = unselected_widths[1];
-            assert!(
-                (unselected_a - unselected_b).abs() < WIDTH_EPSILON,
-                "unselected buttons should shrink back to equal width after selecting {target_key}: a={unselected_a}, b={unselected_b}"
-            );
-            assert!(
-                (unselected_a - initial_modify_w).abs() < WIDTH_EPSILON,
-                "unselected buttons should match initial unselected width after selecting {target_key}: got={unselected_a}, expected={initial_modify_w}"
-            );
-            assert!(
-                selected_w > unselected_a + MIN_SELECTED_EXTRA_WIDTH
-                    && selected_w > unselected_b + MIN_SELECTED_EXTRA_WIDTH,
-                "selected button {target_key} should stay wider than unselected buttons: selected={selected_w}, unselected=({unselected_a}, {unselected_b})"
-            );
+            for key in all_keys {
+                let width = widget_width(&harness, key);
+                assert!(
+                    (width - SETTINGS_BUTTON_MIN_WIDTH).abs() < WIDTH_EPSILON,
+                    "maintenance button {key} should stay aligned to settings slot min width after selecting {target_key}: got={width}, expected={SETTINGS_BUTTON_MIN_WIDTH}"
+                );
+            }
         }
     }
 
