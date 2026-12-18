@@ -1,4 +1,4 @@
-name: Release
+name: 手动发版流水线
 
 # 纯手动触发发版流程：按 tag_name 构建 Windows 预编译 unbound-installer-cli.exe 与 Default Stub unbound-installer.exe，
 # 生成 SHA256SUMS.txt 并发布至 GitHub Release；支持 prerelease、draft 与 dry_run（dry_run=true 时仅上传 Workflow Artifact，不建 Tag 或 Release）。
