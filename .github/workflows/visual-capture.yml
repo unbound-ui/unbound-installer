@@ -65,18 +65,7 @@ jobs:
       force_full: ${{ github.event_name == 'workflow_dispatch' && inputs.force_full || false }}
       install_mode: "archive"
       asset_patterns_json: '{"windows":"unbound-installer-windows-x64.zip"}'
-      capture_cmd_windows: |-
-        set -euo pipefail
-        APP_DIR="$(dirname "$VISUAL_APP_BIN")"
-        CLI="$APP_DIR/unbound-installer-cli.exe"
-        SRC="$RUNNER_TEMP/demo-payload"
-        mkdir -p "$SRC"
-        printf 'demo' > "$SRC/demo-app.exe"
-        MF="$RUNNER_TEMP/demo-installer.toml"
-        node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], ["schema_version = 2","[app]","id = \"dev.unbound-ui.demo\"","name = \"Unbound Demo App\"","version = \"0.3.1\"","publisher = \"Unbound UI\"","description = \"Visual verification demo package\"","executable = \"demo-app.exe\"","[install]","scope = \"user_choice\"","default_scope = \"per_user\"","default_dir_user = \"%LOCALAPPDATA%\\\\Programs\\\\Unbound Demo\"","default_dir_machine = \"%PROGRAMFILES%\\\\Unbound Demo\"","allow_dir_change = true","allow_scope_change = true","min_disk_space_bytes = 1048576","register_uninstaller = false","[[components]]","id = \"core\"","name = \"Core\"","description = \"Core files\"","required = true","default_selected = true","files = [\"demo-app.exe\"]",""].join("\n"));' "$MF"
-        UPKG="$RUNNER_TEMP/demo.upkg"
-        "$CLI" pack --manifest "$MF" --source "$SRC" --output "$UPKG"
-        node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --launch-arg --package --launch-arg "$UPKG" --settle-ms 2500
+      capture_cmd_windows: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/capture-installer-visuals.ps1"
       enable_lavapipe: true
       enable_vdd: true
       regression_issue_title: "[Visual Regression]"

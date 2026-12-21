@@ -26,6 +26,7 @@ use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
 use unbound_installer_ui::{
     DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, SplashConfig,
     UninstallSizeScannerFn, WizardExtension, WorkerCompletion, run_installer_gui,
+    run_visual_scene_gui,
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
 
@@ -217,6 +218,20 @@ impl InstallerRuntime {
 
         // 无载荷纯 Stub 安装产物维护模式（artifacts query / artifacts apply）：
         // 直接走无头维护分发，既不要求内嵌 UPKG 载荷，也不弹 GUI。
+        if let Some(scene) = &args.visual_scene {
+            #[cfg(feature = "gui")]
+            {
+                return run_visual_scene_gui(scene, args.visual_lang.as_deref());
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = scene;
+                return Err(InstallerError::InvalidArguments(
+                    "GUI support is disabled; cannot render --visual-scene".to_owned(),
+                ));
+            }
+        }
+
         if let Some(subcmd) = &args.artifacts {
             let mut stdin = std::io::stdin().lock();
             let mut stdout = std::io::stdout().lock();

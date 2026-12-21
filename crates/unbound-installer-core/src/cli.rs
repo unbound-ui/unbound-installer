@@ -116,6 +116,10 @@ pub struct RuntimeCliArgs {
     pub cleanup_dir: Option<PathBuf>,
     /// 可选的安装产物维护子命令（`artifacts query` / `artifacts apply`）。
     pub artifacts: Option<ArtifactsSubcommand>,
+    /// 内部视觉回归预览场景名（零副作用直接渲染指定向导页）。
+    pub visual_scene: Option<String>,
+    /// 内部视觉回归预览界面语言（如 `zh-cn` / `en`）。
+    pub visual_lang: Option<String>,
 }
 
 impl RuntimeCliArgs {
@@ -210,6 +214,14 @@ impl RuntimeCliArgs {
                     let val = next_value(&mut iter, "--cleanup-dir")?;
                     parsed.cleanup_dir = Some(PathBuf::from(val));
                 }
+                "--visual-scene" => {
+                    let val = next_value(&mut iter, "--visual-scene")?;
+                    parsed.visual_scene = Some(val.to_string_lossy().into_owned());
+                }
+                "--visual-lang" => {
+                    let val = next_value(&mut iter, "--visual-lang")?;
+                    parsed.visual_lang = Some(val.to_string_lossy().into_owned());
+                }
                 "artifacts" => {
                     if parsed.artifacts.is_some() {
                         return Err(InstallerError::InvalidArguments(
@@ -226,6 +238,20 @@ impl RuntimeCliArgs {
                             ));
                         }
                         parsed.dir = Some(PathBuf::from(val));
+                    } else if let Some(val) = other.strip_prefix("--visual-scene=") {
+                        if val.is_empty() {
+                            return Err(InstallerError::InvalidArguments(
+                                "--visual-scene requires a non-empty scene name".to_owned(),
+                            ));
+                        }
+                        parsed.visual_scene = Some(val.to_owned());
+                    } else if let Some(val) = other.strip_prefix("--visual-lang=") {
+                        if val.is_empty() {
+                            return Err(InstallerError::InvalidArguments(
+                                "--visual-lang requires a non-empty language code".to_owned(),
+                            ));
+                        }
+                        parsed.visual_lang = Some(val.to_owned());
                     } else if let Some(val) = other.strip_prefix("--scope=") {
                         parsed.scope = Some(parse_scope(val)?);
                     } else if let Some(val) = other.strip_prefix("--components=") {
