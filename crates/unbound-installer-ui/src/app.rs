@@ -16,7 +16,7 @@ use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
 use unbound_app::{
     AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, MultiWindowConfig,
-    TitleBarSlots, ViewBuilder, WindowCommand, run_multi_window_with_config,
+    ScrollViewConfig, TitleBarSlots, ViewBuilder, WindowCommand, run_multi_window_with_config,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -858,7 +858,7 @@ impl InstallerApp {
         ui.col_grow(1300, 10.0, |v| {
             v.text_muted(1301, s.license_instruction, 13.0);
             v.col_grow(1302, 0.0, |scroll_host| {
-                scroll_host.scroll_view(keys::SCROLL_LICENSE, true, |sv| {
+                scroll_host.scroll_view(keys::SCROLL_LICENSE, ScrollViewConfig::vertical(), |sv| {
                     sv.card(1303, CardDesc::new(Rect::ZERO), |card| {
                         card.text_wrapped(1304, license_text, 13.0, 400);
                     });
@@ -876,7 +876,7 @@ impl InstallerApp {
     /// 渲染安装选项与树形组件勾选页。
     fn view_options(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
         let current_dir = vm.install_dir().display().to_string();
-        ui.scroll_view(keys::SCROLL_OPTIONS, true, |sv| {
+        ui.scroll_view(keys::SCROLL_OPTIONS, ScrollViewConfig::vertical(), |sv| {
             sv.col_stretch(1400, 12.0, |v| {
                 // 作用域与目录配置卡片（集成上游 PathPicker 组件）。
                 v.card(1401, CardDesc::new(Rect::ZERO), |card| {
