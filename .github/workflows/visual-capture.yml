@@ -66,13 +66,13 @@ jobs:
       install_mode: "archive"
       asset_patterns_json: '{"windows":"unbound-installer-windows-x64.zip"}'
       capture_cmd_windows: |-
-        $appDir = Split-Path $env:VISUAL_APP_BIN -Parent
-        $cli = Join-Path $appDir 'unbound-installer-cli.exe'
-        $src = Join-Path $env:RUNNER_TEMP 'demo-payload'
-        New-Item -ItemType Directory -Force -Path $src | Out-Null
-        Set-Content -Path (Join-Path $src 'demo-app.exe') -Value 'demo' -Encoding ASCII
-        $mf = Join-Path $env:RUNNER_TEMP 'demo-installer.toml'
-        @'
+        APP_DIR="$(dirname "$VISUAL_APP_BIN")"
+        CLI="$APP_DIR/unbound-installer-cli.exe"
+        SRC="$RUNNER_TEMP/demo-payload"
+        mkdir -p "$SRC"
+        printf 'demo' > "$SRC/demo-app.exe"
+        MF="$RUNNER_TEMP/demo-installer.toml"
+        cat <<'TOML' > "$MF"
         schema_version = 2
         [app]
         id = "dev.unbound-ui.demo"
@@ -84,18 +84,18 @@ jobs:
         [install]
         scope = "user_choice"
         default_scope = "per_user"
-        default_dir_user = "%LOCALAPPDATA%\Programs\Unbound Demo"
-        default_dir_machine = "%PROGRAMFILES%\Unbound Demo"
+        default_dir_user = "%LOCALAPPDATA%\\Programs\\Unbound Demo"
+        default_dir_machine = "%PROGRAMFILES%\\Unbound Demo"
         allow_dir_change = true
         allow_scope_change = true
         min_disk_space_bytes = 1048576
         register_uninstaller = false
-        '@ | Set-Content -Path $mf -Encoding UTF8
-        $upkg = Join-Path $env:RUNNER_TEMP 'demo.upkg'
-        if (Test-Path $cli) { & $cli pack --manifest $mf --source $src --output $upkg }
-        node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --launch-arg --package --launch-arg $upkg --settle-ms 2500
-      watermark_var: "VISUAL_CAPTURE_WATERMARK"
-      sync_script: ".agents/skills/visual-boards/scripts/sync-visual-board.mjs"
+        TOML
+        UPKG="$RUNNER_TEMP/demo.upkg"
+        if [ -f "$CLI" ]; then
+          "$CLI" pack --manifest "$MF" --source "$SRC" --output "$UPKG"
+        fi
+        node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --launch-arg --package --launch-arg "$UPKG" --settle-ms 2500
       enable_lavapipe: true
       enable_vdd: true
       regression_issue_title: "[Visual Regression]"
