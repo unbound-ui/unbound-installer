@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 unbound-installer-core.workspace = true
 unbound-installer-win.workspace = true
+semver.workspace = true
 unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
 unbound-asset = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
@@ -18,7 +19,6 @@ unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f
 
 [dev-dependencies]
 unbound-headless = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8f5c7599b1fb70e2590ceccc01353eb39226ec53" }
-semver.workspace = true
 
 [lints]
 workspace = true

@@ -53,10 +53,10 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 780;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 560;
 
 /// 向导最小逻辑窗口宽度（像素）。
-const MIN_WINDOW_WIDTH: u32 = 680;
+pub(crate) const MIN_WINDOW_WIDTH: u32 = 680;
 
 /// 向导最小逻辑窗口高度（像素）。
-const MIN_WINDOW_HEIGHT: u32 = 480;
+pub(crate) const MIN_WINDOW_HEIGHT: u32 = 480;
 
 /// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
@@ -383,6 +383,29 @@ impl InstallerApp {
             on_launch_app: config.on_launch_app,
             uninstall_size_scanner: config.uninstall_size_scanner,
             extension: config.extension,
+            cached_icon_asset: None,
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            shared_exit_code: Arc::clone(&shared_exit_code),
+        };
+        (app, shared_exit_code)
+    }
+
+    /// 直接基于已构造好的 [`WizardViewModel`] 创建向导应用（供视觉预览场景使用）。
+    #[must_use]
+    pub(crate) fn from_view_model(
+        vm: WizardViewModel,
+        worker: InstallWorkerFn,
+        initial_language: Language,
+    ) -> (Self, Arc<Mutex<ExitCode>>) {
+        let shared_exit_code = Arc::new(Mutex::new(ExitCode::Success));
+        let app = Self {
+            initial_vm: vm,
+            initial_language,
+            worker,
+            default_dir_resolver: None,
+            on_launch_app: None,
+            uninstall_size_scanner: None,
+            extension: None,
             cached_icon_asset: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             shared_exit_code: Arc::clone(&shared_exit_code),

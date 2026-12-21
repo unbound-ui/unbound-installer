@@ -11,6 +11,7 @@ mod aurora_stage;
 pub mod extension;
 pub mod i18n;
 pub mod view_model;
+pub mod visual_scene;
 
 pub use unbound_app::splash::SplashConfig;
 
@@ -23,3 +24,4 @@ pub use crate::app::{
 pub use crate::extension::{CustomPageSpec, WizardExtension};
 pub use crate::i18n::{Language, UiStrings};
 pub use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};
+pub use crate::visual_scene::{build_visual_scene_app, parse_visual_scene, run_visual_scene_gui};
