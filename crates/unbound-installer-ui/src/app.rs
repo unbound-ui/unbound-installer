@@ -1935,6 +1935,7 @@ struct ControlledCheckboxWidget(CheckboxDesc);
 
 impl UiWidget for ControlledCheckboxWidget {
     type State = CheckState;
+    const FOCUS_CONTRACT: unbound_widgets::FocusContract = CheckboxDesc::FOCUS_CONTRACT;
 
     fn initial_state(&self) -> Self::State {
         self.0.state
