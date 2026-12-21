@@ -1,0 +1,189 @@
+# PENGJ_TEMPLATE_START
+# .github/visual-manifest.toml —— 声明式视觉交付契约（v2）
+#
+# 本文件是以下三条链路的单一事实源：
+# 1. 服务端视觉门禁（`gate.yml` / `gate check-visual`）：硬拦截任何空壳脚本条目，
+#    按需运行 `[capture].coverage_check_cmd` 界面覆盖对账钩子，并在 PR 改动命中
+#    `ui_paths` 时校验原生 `user-attachments` 证据（或 `[skip-visual: <理由>]` /
+#    `[visual-scenes-unchanged: <理由>]` 显式声明）。
+# 2. 免编译实况视觉采集 CI（`visual-capture-reusable.yml`）：永不从零编译，按显式
+#    `platforms` 列表与模块组成 `platform × board` 二维矩阵消费预编译产物并实拍上墙。
+# 3. 主干实况视觉画廊（`visual-boards`）：采用三级声明结构 `[[visual_boards]]` →
+#    `[[surfaces]]` → `states` / `flows`；模块画廊 Issue 通过正文顶部隐藏锚点
+#    `<!-- visual-board-id: <board_id> -->` 与 `visual-board` 标签幂等自发现或自动建单
+#    （绝不反向写回仓库文件）；异常画面如实覆盖上墙并原地标记告警，汇总至总览目录与
+#    仓库唯一「视觉回归追踪 Issue」。
+#
+# 省流量媒体红线：
+# - 统一通过 `gh >= v2.107.0 --attach` 直传目标仓原生 `user-attachments`（私有仓严禁上传至公开代理仓）。
+# - 静态图：统一 WebP（`q=82–85`，单张目标 `< 300 KB`、硬上限 `1 MiB`）；画廊预检 `--check-file`
+#   硬拦截 PNG。
+# - 短视频：统一高压缩 H.264 MP4（`libx264` + `yuv420p` + `CRF 28` + `15–20fps` + `-movflags +faststart`，
+#   无声加 `-an`，`<= 20s`、目标 `< 1.5 MiB`、硬上限 `4 MiB`），裸链接独占一行（严禁进 Markdown 表格；
+#   画廊预检硬拦截 WebM 与 GIF）。
+# - 自适应多平台排版：1 平台单图、2–3 平台并排对比表、4+ 平台与短视频纵向堆叠。
+#
+# 完整 Schema 说明见 pengj-templates 的 `docs/spec/visual-delivery-manifest.md`。
+# 顶部受管说明块随 `pengj-templates-cli update` 刷新；下方配置值归本项目所有（已列入 update_ignore）。
+# PENGJ_TEMPLATE_END
+
+schema_version = 2
+
+# 显式目标平台列表（安装器当前仅交付 Windows x64 预编译包）。
+platforms = ["windows"]
+
+# 触发服务端 PR 视觉证据门禁的路径模式（POSIX glob，支持 `**` 跨目录匹配）。
+ui_paths = [
+  "crates/unbound-installer-ui/**",
+  "src/**",
+  "assets/**",
+]
+
+[capture]
+# 免编译实况采集 CI 消费的预编译产物来源（Release 资产来自手动发版流水线）。
+artifact_source = "release"
+# 可选产物文件名匹配模式（与 release.yml 产出的组合包一致）。
+artifact_pattern = "unbound-installer-windows-x64.zip"
+# 通用无障碍语义树实况采图驱动入口。
+driver = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs"
+# 界面覆盖对账钩子（由 gate check-visual 执行，校验全部 WizardPage 变体均已登记到画廊）。
+coverage_check_cmd = "python3 scripts/check_visual_coverage.py"
+# 软光栅首帧/重绘收敛等待上限（毫秒）。
+settle_timeout_ms = 8000
+
+[release.asset_patterns]
+windows = "unbound-installer-windows-x64.zip"
+
+[defaults]
+viewport = "1280x800"
+# 可选本地/热机交互验收启动命令（免编译 CI 采集直接消费预编译安装包）。
+launch_cmd = "cargo run --bin unbound-installer"
+settle_timeout_ms = 8000
+
+[overlay]
+# 热机侧 Pillow 通用叠加：自动绘制鼠标点击点、拖拽轨迹与视口标尺（零应用侵入）。
+bridge_input_trace = true
+app_debug_env = ""
+
+[visual_status]
+issue_title = "[Visual Status]"
+mode = "hub-and-boards"
+label = "visual-board"
+regression_issue_title = "[Visual Regression]"
+regression_label = "visual-regression"
+
+# 第一级：模块画廊声明（issue_number 留空，由 <!-- visual-board-id: <id> --> 锚点幂等自发现或自动建单）。
+[[visual_boards]]
+id = "installer-wizard"
+name = "安装向导核心页"
+watch_paths = [
+  "crates/unbound-installer-ui/**",
+  "src/**",
+]
+
+[[visual_boards]]
+id = "installer-lifecycle"
+name = "执行、完成、错误与卸载流程"
+watch_paths = [
+  "crates/unbound-installer-ui/**",
+  "src/**",
+]
+
+# 第二/三级：界面 -> 多状态 WebP 截图（`states`）与交互 H.264 MP4 录屏（`flows`）。
+[[surfaces]]
+id = "welcome"
+board = "installer-wizard"
+name = "欢迎页（Welcome）"
+description = "展示应用名称、版本、发布者、简介及既有安装检测提示"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "默认欢迎页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "maintenance"
+board = "installer-wizard"
+name = "维护模式页（Maintenance）"
+description = "检测到已安装版本时提供升级、修复、修改与卸载入口"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "维护模式选项终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "license"
+board = "installer-wizard"
+name = "许可协议页（License）"
+description = "展示许可协议正文与同意确认复选框"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "许可协议页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "options"
+board = "installer-wizard"
+name = "安装选项页（Options）"
+description = "安装范围、目标目录、快捷方式、PATH 与可选组件树"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "路径与组件选项页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = [
+  { id = "wizard-navigation", description = "欢迎页经许可协议流转至安装选项页录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+
+[[surfaces]]
+id = "uninstall-confirm"
+board = "installer-lifecycle"
+name = "卸载确认页（UninstallConfirm）"
+description = "展示软件本体、缓存与用户数据分类体积及清理选项"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "卸载确认页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "installing"
+board = "installer-lifecycle"
+name = "安装执行页（Installing）"
+description = "实时展示阶段、进度条、日志输出与取消操作"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "安装进度与日志视图", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "complete"
+board = "installer-lifecycle"
+name = "完成页（Complete）"
+description = "展示安装完成摘要、可选启动应用勾选项与结束按钮"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "完成页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
+
+[[surfaces]]
+id = "error"
+board = "installer-lifecycle"
+name = "错误页（Error）"
+description = "展示错误明细、回滚状态与重试/关闭操作"
+viewport = "1280x800"
+overlay = false
+states = [
+  { id = "default", description = "错误与回滚提示页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+]
+flows = []
