@@ -128,16 +128,17 @@ public static class Win32WindowCapture {
 
     private static bool HasRichContent(Bitmap bmp) {
         var distinct = new HashSet<int>();
-        int stepX = Math.Max(1, bmp.Width / 10);
-        int stepY = Math.Max(1, bmp.Height / 10);
+        int stepX = Math.Max(1, bmp.Width / 24);
+        int stepY = Math.Max(1, bmp.Height / 24);
         for (int y = stepY; y < bmp.Height - stepY; y += stepY) {
             for (int x = stepX; x < bmp.Width - stepX; x += stepX) {
                 Color c = bmp.GetPixel(x, y);
                 int q = ((c.R >> 3) << 10) | ((c.G >> 3) << 5) | (c.B >> 3);
                 distinct.Add(q);
+                if (distinct.Count >= 3) return true;
             }
         }
-        return distinct.Count >= 6;
+        return distinct.Count >= 3;
     }
 
     public static bool CaptureWindowToPng(IntPtr hWnd, string outPath) {
@@ -305,15 +306,17 @@ $Report = [ordered]@{
     generated_at    = (Get-Date).ToUniversalTime().ToString("o")
 }
 
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $ReportPath = Join-Path $OutputDir "capture-report.json"
-$Report | ConvertTo-Json -Depth 6 | Set-Content -Path $ReportPath -Encoding UTF8
+[System.IO.File]::WriteAllText($ReportPath, ($Report | ConvertTo-Json -Depth 6), $Utf8NoBom)
 
 if ($Issues.Count -gt 0) {
     $HealthPath = Join-Path $OutputDir "driver-health.json"
-    [ordered]@{
+    $HealthJson = [ordered]@{
         issues = $Issues
         source = "capture-installer-visuals"
-    } | ConvertTo-Json -Depth 4 | Set-Content -Path $HealthPath -Encoding UTF8
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($HealthPath, $HealthJson, $Utf8NoBom)
 }
 
 if ($Media.Count -eq 0) {
