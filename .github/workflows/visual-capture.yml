@@ -66,35 +66,16 @@ jobs:
       install_mode: "archive"
       asset_patterns_json: '{"windows":"unbound-installer-windows-x64.zip"}'
       capture_cmd_windows: |-
+        set -euo pipefail
         APP_DIR="$(dirname "$VISUAL_APP_BIN")"
         CLI="$APP_DIR/unbound-installer-cli.exe"
         SRC="$RUNNER_TEMP/demo-payload"
         mkdir -p "$SRC"
         printf 'demo' > "$SRC/demo-app.exe"
         MF="$RUNNER_TEMP/demo-installer.toml"
-        cat <<'TOML' > "$MF"
-        schema_version = 2
-        [app]
-        id = "dev.unbound-ui.demo"
-        name = "Unbound Demo App"
-        version = "0.3.1"
-        publisher = "Unbound UI"
-        description = "Visual verification demo package"
-        executable = "demo-app.exe"
-        [install]
-        scope = "user_choice"
-        default_scope = "per_user"
-        default_dir_user = "%LOCALAPPDATA%\\Programs\\Unbound Demo"
-        default_dir_machine = "%PROGRAMFILES%\\Unbound Demo"
-        allow_dir_change = true
-        allow_scope_change = true
-        min_disk_space_bytes = 1048576
-        register_uninstaller = false
-        TOML
+        python3 -c 'import sys, pathlib; pathlib.Path(sys.argv[1]).write_text("schema_version = 2\n[app]\nid = \"dev.unbound-ui.demo\"\nname = \"Unbound Demo App\"\nversion = \"0.3.1\"\npublisher = \"Unbound UI\"\ndescription = \"Visual verification demo package\"\nexecutable = \"demo-app.exe\"\n[install]\nscope = \"user_choice\"\ndefault_scope = \"per_user\"\ndefault_dir_user = \"%LOCALAPPDATA%\\\\Programs\\\\Unbound Demo\"\ndefault_dir_machine = \"%PROGRAMFILES%\\\\Unbound Demo\"\nallow_dir_change = true\nallow_scope_change = true\nmin_disk_space_bytes = 1048576\nregister_uninstaller = false\n", encoding="utf-8")' "$MF"
         UPKG="$RUNNER_TEMP/demo.upkg"
-        if [ -f "$CLI" ]; then
-          "$CLI" pack --manifest "$MF" --source "$SRC" --output "$UPKG"
-        fi
+        "$CLI" pack --manifest "$MF" --source "$SRC" --output "$UPKG"
         node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --launch-arg --package --launch-arg "$UPKG" --settle-ms 2500
       enable_lavapipe: true
       enable_vdd: true
