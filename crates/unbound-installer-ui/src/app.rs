@@ -82,6 +82,10 @@ pub mod keys {
     pub const CONTENT_CARD: u64 = 111;
     /// 底部固定操作栏容器键。
     pub const FOOTER: u64 = 120;
+    /// 左侧曜石极光剧场舞台容器键。
+    pub const AURORA_STAGE: u64 = 130;
+    /// 左侧舞台底部极简章节进度导轨键。
+    pub const AURORA_RAIL: u64 = 131;
 
     /// 标题栏左侧应用图标键。
     pub const TITLE_APP_ICON: u64 = 150;
@@ -641,10 +645,9 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染欢迎页内容卡片（含可选应用图标）。
+    /// 渲染欢迎页内容区（右侧极简对比工作区，与左侧曜石极光舞台形成材质反差）。
     fn view_welcome(
         state: &InstallerState,
-        icon_asset: Option<AssetId>,
         lang: Language,
         s: &UiStrings,
         ui: &mut ViewBuilder<'_>,
@@ -665,30 +668,32 @@ impl InstallerApp {
             .clone()
             .filter(|_| lang == Language::En)
             .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
+        let estimated_size = format_bytes(vm.estimated_size_bytes());
 
         ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |v| {
-            if let Some(asset_id) = icon_asset {
-                v.row_center(1100, 14.0, |hdr| {
-                    hdr.image(
-                        keys::WELCOME_APP_ICON,
-                        ImageDesc::new(Rect::new(0.0, 0.0, 48.0, 48.0), Vec2::new(48.0, 48.0), 0)
-                            .with_asset(asset_id)
-                            .with_fit(ObjectFit::Contain)
-                            .without_placeholder(),
-                    );
-                    hdr.col_stretch(1108, 4.0, |titles| {
-                        titles.text_primary(1101, welcome_title, 20.0, 600);
-                        titles.text_muted(1102, welcome_subtitle, 13.0);
-                    });
-                });
-            } else {
-                v.text_primary(1101, welcome_title, 20.0, 600);
-                v.text_muted(1102, welcome_subtitle, 13.0);
-            }
+            v.col_stretch(1108, 4.0, |titles| {
+                titles.text_primary(1101, welcome_title, 21.0, 600);
+                titles.text_muted(1102, welcome_subtitle, 13.0);
+            });
 
             if let Some(description) = app.description.as_deref() {
-                v.text_wrapped(1103, description, 14.0, 400);
+                v.text_wrapped(1103, description, 13.5, 400);
             }
+
+            // 极简单行规格带：汇总版本与预计空间占用，保持克制的编辑感密度。
+            v.row_between(1109, |specs| {
+                specs.text_muted(
+                    1110,
+                    format!("v{}  ·  {}", app.version, app.publisher),
+                    12.0,
+                );
+                specs.text_accent(
+                    1111,
+                    format!("{} {estimated_size}", s.estimated_space_label),
+                    12.0,
+                    600,
+                );
+            });
 
             match vm.existing_state() {
                 ExistingInstallState::NotInstalled => {
@@ -1634,7 +1639,7 @@ impl Application for InstallerApp {
             &state.lang_menu,
         );
 
-        // 主内容区设置 Fluent 标准 24×20px 留白边距。
+        // 右侧极简对比工作区：自适应填充剩余宽度并保持 24×20px 呼吸留白。
         let mut content_desc = RawNodeDesc::container()
             .column()
             .gap(14.0)
@@ -1642,7 +1647,15 @@ impl Application for InstallerApp {
         content_desc.min_width = Dim::px(0.0);
         content_desc.min_height = Dim::px(0.0);
         content_desc.flex_grow = 1.0;
+        content_desc.flex_shrink = 1.0;
         content_desc.flex_basis = Dim::px(0.0);
+
+        let mut split_desc = RawNodeDesc::container().row();
+        split_desc.width = Dim::percent(100.0);
+        split_desc.height = Dim::percent(100.0);
+        split_desc.flex_grow = 1.0;
+        split_desc.min_width = Dim::px(0.0);
+        split_desc.min_height = Dim::px(0.0);
 
         let page_title = if let Some(spec) = vm.active_custom_page_spec() {
             spec.title.as_str()
@@ -1651,9 +1664,13 @@ impl Application for InstallerApp {
         };
         let ext_ref = self.extension.as_deref();
 
-        view.col_grow(10, 0.0, |root| {
-            root.container(11, content_desc, |content| {
-                // 顶部步骤条与页面标题。
+        view.container(10, split_desc, |split| {
+            // 左侧深曜石双色极光品牌舞台（固定宽度，恒定高对比深色材质）。
+            crate::aurora_stage::view_aurora_stage(vm, icon_asset, page_title, s, split);
+
+            // 右侧干净对比工作区（随系统/用户浅深主题切换）。
+            split.container(11, content_desc, |content| {
+                // 顶部精简步骤标题栏。
                 content.row_between(keys::HEADER, |hdr| {
                     hdr.col_stretch(101, 2.0, |left| {
                         left.text_primary(102, page_title, 18.0, 600);
@@ -1684,7 +1701,7 @@ impl Application for InstallerApp {
                         return;
                     }
                     match vm.page() {
-                        WizardPage::Welcome => Self::view_welcome(state, icon_asset, lang, s, body),
+                        WizardPage::Welcome => Self::view_welcome(state, lang, s, body),
                         WizardPage::Maintenance => Self::view_maintenance(vm, s, body),
                         WizardPage::License => Self::view_license(vm, s, body),
                         WizardPage::Options => Self::view_options(vm, s, body),
@@ -3300,5 +3317,62 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn obsidian_split_layout_renders_aurora_stage_and_workspace_without_overlap() {
+        for mode in [ThemePreference::Light, ThemePreference::Dark] {
+            let theme = ThemeSpec {
+                mode,
+                accent_color: Some("#4F46E5".to_owned()),
+                ..ThemeSpec::default()
+            };
+            let manifest = test_manifest(true, theme);
+            let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
+            let mut harness = HeadlessTestHarness::new(
+                app.with_language(Language::ZhCn),
+                DEFAULT_WINDOW_WIDTH,
+                DEFAULT_WINDOW_HEIGHT,
+            );
+            harness.runtime_mut().enable_debug_sanitizers(true);
+            let _ = harness.step_frame(1.0 / 60.0);
+
+            let stage_rect = harness
+                .runtime()
+                .widget_rect(keys::AURORA_STAGE)
+                .expect("obsidian aurora stage rect");
+            let rail_rect = harness
+                .runtime()
+                .widget_rect(keys::AURORA_RAIL)
+                .expect("obsidian chapter rail rect");
+            let body_rect = harness
+                .runtime()
+                .widget_rect(keys::BODY)
+                .expect("workspace body rect");
+
+            assert!(
+                (stage_rect.width() - crate::aurora_stage::STAGE_WIDTH).abs() <= 0.5,
+                "stage width should match STAGE_WIDTH: got={}",
+                stage_rect.width()
+            );
+            assert!(
+                rail_rect.min().x >= stage_rect.min().x
+                    && rail_rect.max().x <= stage_rect.max().x + 0.5,
+                "chapter rail should sit inside aurora stage: stage={stage_rect:?}, rail={rail_rect:?}"
+            );
+            assert!(
+                body_rect.min().x >= stage_rect.max().x - 0.5,
+                "right workspace body must not overlap left aurora stage: stage={stage_rect:?}, body={body_rect:?}"
+            );
+
+            // 沿 Welcome -> License -> Options 步进并验证调试洁净检查全程零告警。
+            click_widget(&mut harness, keys::BTN_NEXT);
+            click_widget(&mut harness, keys::CHECK_LICENSE);
+            click_widget(&mut harness, keys::BTN_NEXT);
+            assert_eq!(
+                harness.runtime().state().view_model().page(),
+                WizardPage::Options
+            );
+        }
     }
 }

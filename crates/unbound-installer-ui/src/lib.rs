@@ -1,11 +1,13 @@
-//! `unbound-installer-ui`：基于 Unbound-UI 的 Win11 Fluent 图形安装向导与无头状态机。
+//! `unbound-installer-ui`：基于 Unbound-UI 的曜石极光剧场（Obsidian Split）图形安装向导与无头状态机。
 //!
 //! - [`view_model`] 提供与渲染解耦的纯 Rust 向导状态机 [`WizardViewModel`]；
 //! - [`i18n`] 提供多语言国际化支持（[`Language`] 与 [`UiStrings`]）；
 //! - [`extension`] 提供 L2 向导页面覆写与自定义步骤扩展接缝（[`WizardExtension`] 与 [`CustomPageSpec`]）；
-//! - [`app`] 提供基于 `unbound-app`、`unbound-widgets` 与 `unbound-platform` 的 Fluent 向导应用壳 [`InstallerApp`] 与启动入口 [`run_installer_gui`]。
+//! - [`aurora_stage`] 提供左侧深曜石双色极光品牌舞台与极简章节导轨；
+//! - [`app`] 提供基于 `unbound-app`、`unbound-widgets` 与 `unbound-platform` 的向导应用壳 [`InstallerApp`] 与启动入口 [`run_installer_gui`]。
 
 pub mod app;
+mod aurora_stage;
 pub mod extension;
 pub mod i18n;
 pub mod view_model;
