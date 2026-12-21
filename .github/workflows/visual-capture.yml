@@ -65,7 +65,35 @@ jobs:
       force_full: ${{ github.event_name == 'workflow_dispatch' && inputs.force_full || false }}
       install_mode: "archive"
       asset_patterns_json: '{"windows":"unbound-installer-windows-x64.zip"}'
-      capture_cmd_windows: "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs"
+      capture_cmd_windows: |-
+        $appDir = Split-Path $env:VISUAL_APP_BIN -Parent
+        $cli = Join-Path $appDir 'unbound-installer-cli.exe'
+        $src = Join-Path $env:RUNNER_TEMP 'demo-payload'
+        New-Item -ItemType Directory -Force -Path $src | Out-Null
+        Set-Content -Path (Join-Path $src 'demo-app.exe') -Value 'demo' -Encoding ASCII
+        $mf = Join-Path $env:RUNNER_TEMP 'demo-installer.toml'
+        @'
+        schema_version = 2
+        [app]
+        id = "dev.unbound-ui.demo"
+        name = "Unbound Demo App"
+        version = "0.3.1"
+        publisher = "Unbound UI"
+        description = "Visual verification demo package"
+        executable = "demo-app.exe"
+        [install]
+        scope = "user_choice"
+        default_scope = "per_user"
+        default_dir_user = "%LOCALAPPDATA%\Programs\Unbound Demo"
+        default_dir_machine = "%PROGRAMFILES%\Unbound Demo"
+        allow_dir_change = true
+        allow_scope_change = true
+        min_disk_space_bytes = 1048576
+        register_uninstaller = false
+        '@ | Set-Content -Path $mf -Encoding UTF8
+        $upkg = Join-Path $env:RUNNER_TEMP 'demo.upkg'
+        if (Test-Path $cli) { & $cli pack --manifest $mf --source $src --output $upkg }
+        node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs --launch-arg --package --launch-arg $upkg --settle-ms 2500
       watermark_var: "VISUAL_CAPTURE_WATERMARK"
       sync_script: ".agents/skills/visual-boards/scripts/sync-visual-board.mjs"
       enable_lavapipe: true
