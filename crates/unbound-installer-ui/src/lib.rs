@@ -1,13 +1,15 @@
-//! `unbound-installer-ui`：基于 Unbound-UI 的曜石极光剧场（Obsidian Split）图形安装向导与无头状态机。
+//! `unbound-installer-ui`：基于 Unbound-UI 的静谧剧场（Editorial Noir / Ivory）图形安装向导与无头状态机。
 //!
 //! - [`view_model`] 提供与渲染解耦的纯 Rust 向导状态机 [`WizardViewModel`]；
 //! - [`i18n`] 提供多语言国际化支持（[`Language`] 与 [`UiStrings`]）；
 //! - [`extension`] 提供 L2 向导页面覆写与自定义步骤扩展接缝（[`WizardExtension`] 与 [`CustomPageSpec`]）；
-//! - [`aurora_stage`] 提供左侧深曜石双色极光品牌舞台与极简章节导轨；
+//! - [`editorial_theme`] 提供 ADR-0169 双主题自定义调色板与应用级组件默认样式表；
+//! - [`aurora_stage`] 提供左侧自适应浅/深建筑感章节舞台与极细 5 段进度导轨；
 //! - [`app`] 提供基于 `unbound-app`、`unbound-widgets` 与 `unbound-platform` 的向导应用壳 [`InstallerApp`] 与启动入口 [`run_installer_gui`]。
 
 pub mod app;
 mod aurora_stage;
+mod editorial_theme;
 pub mod extension;
 pub mod i18n;
 pub mod view_model;

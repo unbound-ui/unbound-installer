@@ -1,16 +1,17 @@
-//! Win11 Fluent 图形安装向导宿主应用（`InstallerApp`）与启动入口。
+//! 静谧剧场（Editorial Noir / Ivory）图形安装向导宿主应用（`InstallerApp`）与启动入口。
 //!
-//! 基于 `unbound-app` 的声明式布局树、`unbound-widgets` Fluent 组件、
-//! `unbound-platform` 原生目录选择器与 Win11 Mica 材质构建可缩放安装向导，
-//! 支持多语言实时切换、应用图标展示、树形组件选择、路径自动补全校验、
-//! 卸载分类体积确认，并通过 `AppEventSender::send_custom` + 线程安全队列安全承接后台安装线程进度。
+//! 基于 `unbound-app` 的声明式布局树、ADR-0169 三层自定义主题（`CustomPaletteSet` +
+//! `WidgetStyleDefaults` + `StylePatch`）、无边框透明覆盖标题栏与 `unbound-platform`
+//! 原生目录选择器构建自由可调整尺寸的编辑感安装向导，支持随系统自动切换浅/深主题与多语言、
+//! 树形组件选择、路径自动补全校验、卸载分类体积确认，并通过 `AppEventSender::send_custom`
+//! + 线程安全队列安全承接后台安装线程进度。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use unbound_abi::{Dim, Edges, RawNodeDesc};
+use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
 use unbound_app::splash::SplashConfig;
@@ -28,9 +29,9 @@ use unbound_platform::{
 };
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
-    AlertDesc, ButtonDesc, ButtonSize, ButtonVariant, CardDesc, CheckState, CheckboxDesc,
-    ContextClose, ContextMenuState, ControlState, ImageDesc, MenuDesc, MenuItem, ObjectFit,
-    PathPickerDesc, ProgressDesc, Severity, TerminalViewDesc, TextCtx, TitleBarDesc, UiWidget,
+    ButtonDesc, ButtonSize, ButtonVariant, CheckState, CheckboxDesc, ContextClose,
+    ContextMenuState, ControlState, MenuDesc, MenuItem, PathPickerDesc, ProgressDesc,
+    RichTextLineDesc, TerminalViewDesc, TextCtx, TitleBarBackdropMode, TitleBarDesc, UiWidget,
     WidgetInputEvent, WidgetOutput, WidgetReduceCtx, WidgetReduceOutcome, WindowCaptionLabels,
     append_subdir_if_missing,
 };
@@ -42,21 +43,31 @@ use unbound_installer_core::{
     UninstallSizeBreakdown,
 };
 
+use crate::editorial_theme::{
+    EditorialSurfaceColors, build_editorial_palettes, build_editorial_style_defaults,
+    danger_cta_patch, editorial_surface_colors, primary_cta_patch,
+};
 use crate::extension::WizardExtension;
 use crate::i18n::{Language, UiStrings};
 use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};
 
 /// 向导默认逻辑窗口宽度（像素）。
-pub const DEFAULT_WINDOW_WIDTH: u32 = 780;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 860;
 
 /// 向导默认逻辑窗口高度（像素）。
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 560;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 550;
 
 /// 向导最小逻辑窗口宽度（像素）。
-pub(crate) const MIN_WINDOW_WIDTH: u32 = 680;
+pub(crate) const MIN_WINDOW_WIDTH: u32 = 660;
 
 /// 向导最小逻辑窗口高度（像素）。
-pub(crate) const MIN_WINDOW_HEIGHT: u32 = 480;
+pub(crate) const MIN_WINDOW_HEIGHT: u32 = 450;
+
+/// 顶部透明覆盖标题栏高度（像素）。
+const OVERLAY_TITLE_BAR_HEIGHT: f32 = 36.0;
+
+/// 维护页右侧选择按钮最小宽度（与 ADR-0142 设置行按钮等宽防抖契约对齐）。
+const MAINTENANCE_ACTION_BTN_MIN_WIDTH: f32 = 90.0;
 
 /// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
@@ -78,22 +89,22 @@ pub mod keys {
     pub const HEADER: u64 = 100;
     /// 主内容滚动/自适应区域键。
     pub const BODY: u64 = 110;
-    /// 主内容卡片容器键。
+    /// 主内容区域容器键。
     pub const CONTENT_CARD: u64 = 111;
     /// 底部固定操作栏容器键。
     pub const FOOTER: u64 = 120;
-    /// 左侧曜石极光剧场舞台容器键。
+    /// 左侧静谧剧场建筑感章节舞台容器键。
     pub const AURORA_STAGE: u64 = 130;
-    /// 左侧舞台底部极简章节进度导轨键。
+    /// 左侧舞台章节进度导轨键。
     pub const AURORA_RAIL: u64 = 131;
 
-    /// 标题栏左侧应用图标键。
+    /// 标题栏左侧应用图标键（保留向后兼容节点键）。
     pub const TITLE_APP_ICON: u64 = 150;
     /// 标题栏右侧语言切换按钮键（位于最小化按钮旁）。
     pub const BTN_LANGUAGE: u64 = 151;
     /// 语言切换弹出菜单键。
     pub const MENU_LANGUAGE: u64 = 152;
-    /// 欢迎页应用图标键。
+    /// 左侧舞台应用图标键。
     pub const WELCOME_APP_ICON: u64 = 153;
 
     /// 上一步按钮键。
@@ -210,7 +221,7 @@ pub type LaunchAppFn = Arc<dyn Fn(&InstallOutcome) + Send + Sync>;
 pub type UninstallSizeScannerFn =
     Arc<dyn Fn(&Path) -> Result<UninstallSizeBreakdown> + Send + Sync>;
 
-/// 启动 Win11 Fluent 图形安装向导所需的完整配置。
+/// 启动静谧剧场图形安装向导所需的完整配置。
 pub struct GuiLaunchConfig {
     /// 已校验的安装清单。
     pub manifest: InstallerManifest,
@@ -255,11 +266,13 @@ enum WorkerMessage {
 pub struct InstallerState {
     /// 无头向导状态机。
     vm: WizardViewModel,
+    /// 当前生效主题（Light Ivory / Dark Noir，随系统主题事件实时同步）。
+    current_theme: ThemeKind,
     /// 当前界面显示语言。
     language: Language,
     /// 标题栏语言切换下拉菜单状态。
     lang_menu: ContextMenuState,
-    /// 可选的内嵌应用 PNG 图标原始字节（用于标题栏与欢迎页）。
+    /// 可选的内嵌应用 PNG 图标原始字节（用于左侧舞台徽章）。
     app_icon_png: Option<Vec<u8>>,
     /// 当前活跃安装任务的协作式取消令牌。
     cancel_token: Option<CancellationToken>,
@@ -276,6 +289,12 @@ impl InstallerState {
     #[must_use]
     pub const fn view_model(&self) -> &WizardViewModel {
         &self.vm
+    }
+
+    /// 返回当前生效的主题模式。
+    #[must_use]
+    pub const fn current_theme(&self) -> ThemeKind {
+        self.current_theme
     }
 
     /// 返回当前界面语言。
@@ -320,7 +339,7 @@ impl Drop for InstallerState {
     }
 }
 
-/// 基于 Unbound-UI 的 Win11 Fluent 图形安装向导应用壳。
+/// 基于 Unbound-UI 的静谧剧场（Editorial Noir / Ivory）图形安装向导应用壳。
 #[derive(Clone)]
 pub struct InstallerApp {
     /// 初始向导视图模型模板（在 `init` 中克隆移入状态）。
@@ -483,7 +502,7 @@ impl InstallerApp {
         });
     }
 
-    /// 将当前清单的主题偏好与可选强调色应用到 `AppContext`。
+    /// 将当前清单的主题偏好与静谧剧场自定义调色板/样式表应用到 `AppContext`。
     fn apply_manifest_theme(manifest: &InstallerManifest, ctx: &mut AppContext) {
         match manifest.theme.mode {
             ThemePreference::System => {
@@ -505,11 +524,10 @@ impl InstallerApp {
             }
         }
 
-        if let Some(hex) = manifest.theme.accent_color.as_deref()
-            && let Some(color) = parse_hex_accent(hex)
-        {
-            ctx.set_system_accent(Some(color));
-        }
+        ctx.set_custom_palettes(build_editorial_palettes(
+            manifest.theme.accent_color.as_deref(),
+        ));
+        ctx.set_widget_style_defaults(build_editorial_style_defaults());
     }
 
     /// 提取清单内嵌的应用 PNG 图标字节（零解压直接读取）。
@@ -626,7 +644,6 @@ impl InstallerApp {
                         .finish_error_with_processes(message, rolled_back, running_processes);
                 }
                 WorkerMessage::FolderPicked(path) => {
-                    // 用户选择目录后，若末尾不是软件名则自动补全应用目录名。
                     let app_folder = sanitize_app_folder_name(&state.vm.manifest().app.name);
                     let raw = path.display().to_string();
                     let completed = append_subdir_if_missing(&raw, &app_folder);
@@ -668,11 +685,12 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染欢迎页内容区（右侧极简对比工作区，与左侧曜石极光舞台形成材质反差）。
+    /// 渲染欢迎页（零卡片包裹，以编辑感标题、极细分割线规格表与克制状态提示呈现）。
     fn view_welcome(
         state: &InstallerState,
         lang: Language,
         s: &UiStrings,
+        colors: EditorialSurfaceColors,
         ui: &mut ViewBuilder<'_>,
     ) {
         let vm = &state.vm;
@@ -692,190 +710,242 @@ impl InstallerApp {
             .filter(|_| lang == Language::En)
             .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
         let estimated_size = format_bytes(vm.estimated_size_bytes());
+        let scope_label = match vm.scope() {
+            InstallScope::PerUser => s.scope_current_user,
+            InstallScope::PerMachine => s.scope_all_users,
+        };
 
-        ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |v| {
-            v.col_stretch(1108, 4.0, |titles| {
-                titles.text_primary(1101, welcome_title, 21.0, 600);
-                titles.text_muted(1102, welcome_subtitle, 13.0);
+        let mut root = RawNodeDesc::container().column().gap(16.0);
+        root.width = Dim::percent(100.0);
+        root.min_width = Dim::px(0.0);
+
+        ui.container(keys::CONTENT_CARD, root, |v| {
+            // 标题与副标题块。
+            let mut intro = RawNodeDesc::container().column().gap(6.0);
+            intro.width = Dim::percent(100.0);
+            intro.min_width = Dim::px(0.0);
+            v.container(1108, intro, |titles| {
+                editorial_text_wrapped(titles, 1101, &welcome_title, 20.0, 600, colors.ink_1);
+                editorial_text_wrapped(titles, 1102, &welcome_subtitle, 13.0, 400, colors.ink_2);
+                if let Some(description) = app.description.as_deref() {
+                    editorial_text_wrapped(titles, 1103, description, 12.5, 400, colors.ink_3);
+                }
             });
 
-            if let Some(description) = app.description.as_deref() {
-                v.text_wrapped(1103, description, 13.5, 400);
-            }
-
-            // 极简单行规格带：汇总版本与预计空间占用，保持克制的编辑感密度。
-            v.row_between(1109, |specs| {
-                specs.text_muted(
-                    1110,
-                    format!("v{}  ·  {}", app.version, app.publisher),
-                    12.0,
-                );
-                specs.text_accent(
+            // 极细 1px 水平分割线规格表（零圆角卡片堆叠）。
+            let mut spec_table = RawNodeDesc::container().column().gap(0.0);
+            spec_table.width = Dim::percent(100.0);
+            spec_table.min_width = Dim::px(0.0);
+            v.container(1109, spec_table, |tbl| {
+                editorial_hairline(tbl, 1110, colors.hairline);
+                editorial_spec_row(
+                    tbl,
                     1111,
-                    format!("{} {estimated_size}", s.estimated_space_label),
-                    12.0,
-                    600,
+                    "VERSION",
+                    &format!("v{}", app.version),
+                    colors.ink_3,
+                    colors.ink_1,
+                    true,
+                    colors.hairline,
+                );
+                editorial_spec_row(
+                    tbl,
+                    1115,
+                    "PUBLISHER",
+                    &app.publisher,
+                    colors.ink_3,
+                    colors.ink_1,
+                    false,
+                    colors.hairline,
+                );
+                editorial_spec_row(
+                    tbl,
+                    1119,
+                    s.estimated_space_label,
+                    &estimated_size,
+                    colors.ink_3,
+                    colors.signal,
+                    true,
+                    colors.hairline,
+                );
+                editorial_spec_row(
+                    tbl,
+                    1123,
+                    s.scope_heading,
+                    scope_label,
+                    colors.ink_3,
+                    colors.ink_1,
+                    false,
+                    colors.hairline,
                 );
             });
 
             match vm.existing_state() {
                 ExistingInstallState::NotInstalled => {
-                    v.text_wrapped_muted(1104, s.welcome_default_guide, 13.0);
+                    editorial_text_wrapped(
+                        v,
+                        1104,
+                        s.welcome_default_guide,
+                        12.5,
+                        400,
+                        colors.ink_3,
+                    );
                 }
                 ExistingInstallState::UpgradeAvailable {
                     current, target, ..
                 } => {
-                    v.alert(
+                    let msg = s.upgrade_available_message(
+                        lang,
+                        &current.to_string(),
+                        &target.to_string(),
+                    );
+                    editorial_notice(
+                        v,
                         1105,
-                        AlertDesc::new(Rect::ZERO, Severity::Info, s.alert_upgrade_title)
-                            .with_message(s.upgrade_available_message(
-                                lang,
-                                &current.to_string(),
-                                &target.to_string(),
-                            )),
+                        colors.signal,
+                        colors.subtle_plane,
+                        s.alert_upgrade_title,
+                        &msg,
+                        colors,
                     );
                 }
                 ExistingInstallState::SameVersion { version, .. } => {
-                    v.alert(
+                    let msg = s.same_version_message(lang, &version.to_string());
+                    editorial_notice(
+                        v,
                         1106,
-                        AlertDesc::new(Rect::ZERO, Severity::Info, s.alert_same_version_title)
-                            .with_message(s.same_version_message(lang, &version.to_string())),
+                        colors.signal,
+                        colors.subtle_plane,
+                        s.alert_same_version_title,
+                        &msg,
+                        colors,
                     );
                 }
                 ExistingInstallState::DowngradeDetected {
                     current, target, ..
                 } => {
-                    v.alert(
+                    let msg = s.downgrade_detected_message(
+                        lang,
+                        &current.to_string(),
+                        &target.to_string(),
+                    );
+                    editorial_notice(
+                        v,
                         1107,
-                        AlertDesc::new(Rect::ZERO, Severity::Warning, s.alert_downgrade_title)
-                            .with_message(s.downgrade_detected_message(
-                                lang,
-                                &current.to_string(),
-                                &target.to_string(),
-                            )),
+                        colors.warn,
+                        colors.subtle_plane,
+                        s.alert_downgrade_title,
+                        &msg,
+                        colors,
                     );
                 }
             }
         });
     }
 
-    /// 渲染维护模式选择页。
-    fn view_maintenance(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    /// 渲染维护模式选择页（极细分割线行表 + 90px 等宽单色选中按钮）。
+    fn view_maintenance(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let actions = vm.available_maintenance_actions();
-        ui.settings_card(keys::CONTENT_CARD, |card| {
-            if actions.contains(&InstallAction::Upgrade) {
-                card.row(
+        let mut list = RawNodeDesc::container().column().gap(0.0);
+        list.width = Dim::percent(100.0);
+        list.min_width = Dim::px(0.0);
+
+        ui.container(keys::CONTENT_CARD, list, |col| {
+            editorial_hairline(col, 1200, colors.hairline);
+
+            let rows = [
+                (
+                    InstallAction::Upgrade,
                     1201u64,
+                    keys::MAINT_UPGRADE,
                     s.maint_upgrade_title,
                     s.maint_upgrade_desc,
-                    |v, _| {
-                        let selected = vm.action() == InstallAction::Upgrade;
-                        v.button(
-                            keys::MAINT_UPGRADE,
-                            ButtonDesc::new(
-                                Rect::ZERO,
-                                if selected {
-                                    s.btn_selected
-                                } else {
-                                    s.btn_select
-                                },
-                            )
-                            .with_variant(if selected {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .with_size(ButtonSize::Sm),
-                        );
-                    },
-                );
-            }
-            if actions.contains(&InstallAction::Repair) {
-                card.row(
+                ),
+                (
+                    InstallAction::Repair,
                     1202u64,
+                    keys::MAINT_REPAIR,
                     s.maint_repair_title,
                     s.maint_repair_desc,
-                    |v, _| {
-                        let selected = vm.action() == InstallAction::Repair;
-                        v.button(
-                            keys::MAINT_REPAIR,
-                            ButtonDesc::new(
-                                Rect::ZERO,
-                                if selected {
-                                    s.btn_selected
-                                } else {
-                                    s.btn_select
-                                },
-                            )
-                            .with_variant(if selected {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .with_size(ButtonSize::Sm),
-                        );
-                    },
-                );
-            }
-            if actions.contains(&InstallAction::Modify) {
-                card.row(
+                ),
+                (
+                    InstallAction::Modify,
                     1203u64,
+                    keys::MAINT_MODIFY,
                     s.maint_modify_title,
                     s.maint_modify_desc,
-                    |v, _| {
-                        let selected = vm.action() == InstallAction::Modify;
-                        v.button(
-                            keys::MAINT_MODIFY,
-                            ButtonDesc::new(
-                                Rect::ZERO,
-                                if selected {
-                                    s.btn_selected
-                                } else {
-                                    s.btn_select
-                                },
-                            )
-                            .with_variant(if selected {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .with_size(ButtonSize::Sm),
-                        );
-                    },
-                );
-            }
-            if actions.contains(&InstallAction::Uninstall) {
-                card.row(
+                ),
+                (
+                    InstallAction::Uninstall,
                     1204u64,
+                    keys::MAINT_UNINSTALL,
                     s.maint_uninstall_title,
                     s.maint_uninstall_desc,
-                    |v, _| {
-                        let selected = vm.action() == InstallAction::Uninstall;
-                        v.button(
-                            keys::MAINT_UNINSTALL,
-                            ButtonDesc::new(
-                                Rect::ZERO,
-                                if selected {
-                                    s.btn_selected
-                                } else {
-                                    s.btn_select
-                                },
-                            )
-                            .with_variant(if selected {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .with_size(ButtonSize::Sm),
-                        );
-                    },
-                );
+                ),
+            ];
+
+            for (action, row_key, btn_key, title, desc) in rows {
+                if !actions.contains(&action) {
+                    continue;
+                }
+                let selected = vm.action() == action;
+                let mut row_desc = RawNodeDesc::container()
+                    .row()
+                    .align(Align::Center)
+                    .justify(Justify::SpaceBetween)
+                    .gap(16.0)
+                    .padding(Edges::xy(0.0, 12.0));
+                row_desc.width = Dim::percent(100.0);
+                row_desc.min_width = Dim::px(0.0);
+
+                col.container(row_key, row_desc, |row| {
+                    let mut text_col = RawNodeDesc::container().column().gap(3.0);
+                    text_col.flex_grow = 1.0;
+                    text_col.flex_shrink = 1.0;
+                    text_col.min_width = Dim::px(0.0);
+                    row.container(row_key + 20, text_col, |tc| {
+                        editorial_text_wrapped(tc, row_key + 30, title, 13.5, 600, colors.ink_1);
+                        editorial_text_wrapped(tc, row_key + 40, desc, 12.0, 400, colors.ink_2);
+                    });
+
+                    let btn_label = if selected {
+                        s.btn_selected
+                    } else {
+                        s.btn_select
+                    };
+                    let mut btn_desc = ButtonDesc::new(Rect::ZERO, btn_label)
+                        .with_variant(if selected {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .with_size(ButtonSize::Sm);
+                    if selected {
+                        btn_desc = btn_desc.with_style_patch(primary_cta_patch());
+                    }
+                    let mut btn_layout = RawNodeDesc::container();
+                    btn_layout.width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
+                    btn_layout.min_width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
+                    btn_layout.flex_shrink = 0.0;
+                    row.add_with_layout(btn_key, btn_layout, btn_desc);
+                });
+                editorial_hairline(col, row_key + 60, colors.hairline);
             }
         });
     }
 
-    /// 渲染许可协议页（可滚动正文 + 必须勾选同意复选框）。
-    fn view_license(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    /// 渲染许可协议页（平直细线可滚动正文框 + 同意复选框）。
+    fn view_license(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let license_text = vm
             .manifest()
             .app
@@ -883,15 +953,28 @@ impl InstallerApp {
             .as_deref()
             .unwrap_or(s.license_empty_fallback);
 
-        ui.col_grow(1300, 10.0, |v| {
-            v.text_muted(1301, s.license_instruction, 13.0);
-            v.col_grow(1302, 0.0, |scroll_host| {
+        ui.col_grow(1300, 12.0, |v| {
+            editorial_text_wrapped(v, 1301, s.license_instruction, 12.5, 400, colors.ink_2);
+
+            let mut frame = RawNodeDesc::container()
+                .column()
+                .fill_rgba(colors.subtle_plane)
+                .border_rgba(colors.hairline, 1.0)
+                .radius(4.0)
+                .padding(Edges::all(14.0))
+                .flags(NodeFlags::CLIP);
+            frame.width = Dim::percent(100.0);
+            frame.flex_grow = 1.0;
+            frame.flex_shrink = 1.0;
+            frame.min_width = Dim::px(0.0);
+            frame.min_height = Dim::px(120.0);
+
+            v.container(1302, frame, |scroll_host| {
                 scroll_host.scroll_view(keys::SCROLL_LICENSE, ScrollViewConfig::vertical(), |sv| {
-                    sv.card(1303, CardDesc::new(Rect::ZERO), |card| {
-                        card.text_wrapped(1304, license_text, 13.0, 400);
-                    });
+                    editorial_text_wrapped(sv, 1304, license_text, 12.5, 400, colors.ink_1);
                 });
             });
+
             controlled_checkbox(
                 v,
                 keys::CHECK_LICENSE,
@@ -901,52 +984,84 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染安装选项与树形组件勾选页。
-    fn view_options(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    /// 渲染安装选项与树形组件勾选页（零嵌套卡片，以极细分割线划分作用域、路径与组件树）。
+    fn view_options(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let current_dir = vm.install_dir().display().to_string();
         ui.scroll_view(keys::SCROLL_OPTIONS, ScrollViewConfig::vertical(), |sv| {
-            sv.col_stretch(1400, 12.0, |v| {
-                // 作用域与目录配置卡片（集成上游 PathPicker 组件）。
-                v.card(1401, CardDesc::new(Rect::ZERO), |card| {
+            sv.col_stretch(1400, 14.0, |v| {
+                // 1. 安装作用域与目录路径。
+                let mut dest_sec = RawNodeDesc::container().column().gap(10.0);
+                dest_sec.width = Dim::percent(100.0);
+                dest_sec.min_width = Dim::px(0.0);
+                v.container(1401, dest_sec, |sec| {
                     if vm.can_change_scope() {
-                        card.row_between(1402, |row| {
-                            row.text_primary(1403, s.scope_heading, 13.0, 600);
-                            row.row_center(1404, 8.0, |btns| {
+                        sec.row_between(1402, |row| {
+                            editorial_text(
+                                row,
+                                1403,
+                                s.scope_heading,
+                                12.5,
+                                600,
+                                colors.ink_1,
+                                false,
+                            );
+                            row.row_center(1404, 6.0, |btns| {
                                 let is_user = vm.scope() == InstallScope::PerUser;
-                                btns.button(
-                                    keys::SCOPE_USER,
+                                let mut user_btn =
                                     ButtonDesc::new(Rect::ZERO, s.scope_current_user)
                                         .with_variant(if is_user {
                                             ButtonVariant::Primary
                                         } else {
                                             ButtonVariant::Secondary
                                         })
-                                        .with_size(ButtonSize::Sm),
-                                );
-                                btns.button(
-                                    keys::SCOPE_MACHINE,
+                                        .with_size(ButtonSize::Sm);
+                                if is_user {
+                                    user_btn = user_btn.with_style_patch(primary_cta_patch());
+                                }
+                                btns.button(keys::SCOPE_USER, user_btn);
+
+                                let mut machine_btn =
                                     ButtonDesc::new(Rect::ZERO, s.scope_all_users)
                                         .with_variant(if !is_user {
                                             ButtonVariant::Primary
                                         } else {
                                             ButtonVariant::Secondary
                                         })
-                                        .with_size(ButtonSize::Sm),
-                                );
+                                        .with_size(ButtonSize::Sm);
+                                if !is_user {
+                                    machine_btn = machine_btn.with_style_patch(primary_cta_patch());
+                                }
+                                btns.button(keys::SCOPE_MACHINE, machine_btn);
                             });
                         });
                     }
 
-                    card.text_primary(1405, s.destination_heading, 13.0, 600);
+                    editorial_text(
+                        sec,
+                        1405,
+                        s.destination_heading,
+                        12.5,
+                        600,
+                        colors.ink_1,
+                        false,
+                    );
                     let picker_desc = PathPickerDesc::directory(current_dir)
                         .with_placeholder(s.destination_placeholder)
                         .with_read_only(!vm.can_change_dir())
                         .with_auto_validate(true);
-                    card.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
+                    sec.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
-                    let mut opts_col = RawNodeDesc::container().column().gap(8.0);
+                    let mut opts_col = RawNodeDesc::container()
+                        .column()
+                        .gap(8.0)
+                        .padding(Edges::ltrb(0.0, 4.0, 0.0, 0.0));
                     opts_col.min_width = Dim::px(0.0);
-                    card.container(1408, opts_col, |opts| {
+                    sec.container(1408, opts_col, |opts| {
                         if vm.has_start_menu_shortcuts() {
                             controlled_checkbox(
                                 opts,
@@ -974,22 +1089,38 @@ impl InstallerApp {
                     });
                 });
 
-                // 树形组件勾选列表卡片（根节点三态全选 + 展开/折叠 + 缩进子节点）。
-                v.card(1410, CardDesc::new(Rect::ZERO), |card| {
-                    card.row_between(1411, |hdr| {
-                        hdr.text_primary(1412, s.components_heading, 13.0, 600);
-                        hdr.text_muted(
+                editorial_hairline(v, 1409, colors.hairline);
+
+                // 2. 树形组件勾选列表（根节点三态全选 + 展开/折叠 + 缩进子节点）。
+                let mut comp_sec = RawNodeDesc::container().column().gap(8.0);
+                comp_sec.width = Dim::percent(100.0);
+                comp_sec.min_width = Dim::px(0.0);
+                v.container(1410, comp_sec, |sec| {
+                    sec.row_between(1411, |hdr| {
+                        editorial_text(
+                            hdr,
+                            1412,
+                            s.components_heading,
+                            12.5,
+                            600,
+                            colors.ink_1,
+                            false,
+                        );
+                        editorial_text(
+                            hdr,
                             1413,
-                            format!(
+                            &format!(
                                 "{} {}",
                                 s.estimated_space_label,
                                 format_bytes(vm.estimated_size_bytes())
                             ),
-                            12.0,
+                            11.5,
+                            500,
+                            colors.signal,
+                            true,
                         );
                     });
 
-                    // 树形根节点：展开/折叠箭头 + 三态复选框（全必选时禁用，否则一键控制全部可选项）。
                     let expanded = vm.is_components_tree_expanded();
                     let all_locked = vm.are_all_components_locked();
                     let root_state = if vm.are_all_components_selected() {
@@ -1004,7 +1135,7 @@ impl InstallerApp {
                         vm.manifest().app.name,
                         format_bytes(vm.estimated_size_bytes())
                     );
-                    card.row_center(1414, 6.0, |root_row| {
+                    sec.row_center(1414, 6.0, |root_row| {
                         let expand_icon = if expanded {
                             FluentIcon::ChevronDown
                         } else {
@@ -1030,10 +1161,10 @@ impl InstallerApp {
                         let mut tree_children_desc = RawNodeDesc::container()
                             .column()
                             .gap(6.0)
-                            .padding(Edges::ltrb(28.0, 4.0, 0.0, 0.0));
+                            .padding(Edges::ltrb(28.0, 2.0, 0.0, 0.0));
                         tree_children_desc.min_width = Dim::px(0.0);
 
-                        card.container(1415, tree_children_desc, |children| {
+                        sec.container(1415, tree_children_desc, |children| {
                             Self::render_component_tree_level(children, vm, s, None, 0);
                         });
                     }
@@ -1085,7 +1216,6 @@ impl InstallerApp {
                             .with_size(ButtonSize::Sm),
                     );
                 } else {
-                    // 无子节点的叶子行保留与展开箭头按钮等宽的透明占位容器，保证同层复选框垂直严格对齐。
                     let mut spacer = RawNodeDesc::container();
                     spacer.width = Dim::px(TREE_EXPAND_BTN_WIDTH);
                     spacer.height = Dim::px(TREE_EXPAND_BTN_HEIGHT);
@@ -1124,8 +1254,13 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染卸载确认页（软件本体必选 + 缓存默认勾选 + 用户数据默认不勾选及分类体积统计）。
-    fn view_uninstall_confirm(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    /// 渲染卸载确认页（极细分割线分类体积明细 + 危险提示条 + 预计释放总计）。
+    fn view_uninstall_confirm(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let breakdown = vm.uninstall_breakdown();
         let fallback_size_label = if vm.uninstall_scan_state() == UninstallScanState::Scanning {
             s.uninstall_size_calculating
@@ -1150,12 +1285,31 @@ impl InstallerApp {
         );
 
         ui.col_grow(1450, 12.0, |v| {
-            v.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
-                card.text_primary(1451, s.uninstall_confirm_heading, 15.0, 600);
-                card.text_wrapped_muted(1452, s.uninstall_confirm_warning, 12.5);
+            let mut root = RawNodeDesc::container().column().gap(10.0);
+            root.width = Dim::percent(100.0);
+            root.min_width = Dim::px(0.0);
+
+            v.container(keys::CONTENT_CARD, root, |col| {
+                editorial_text_wrapped(
+                    col,
+                    1451,
+                    s.uninstall_confirm_heading,
+                    14.0,
+                    600,
+                    colors.ink_1,
+                );
+                editorial_text_wrapped(
+                    col,
+                    1452,
+                    s.uninstall_confirm_warning,
+                    12.5,
+                    400,
+                    colors.ink_2,
+                );
+                editorial_hairline(col, 1470, colors.hairline);
 
                 // 1. 软件本体（必选，默认勾选）。
-                card.row_between(1453, |row| {
+                col.row_between(1453, |row| {
                     controlled_checkbox(
                         row,
                         1454,
@@ -1168,39 +1322,59 @@ impl InstallerApp {
                         )
                         .with_checked(true),
                     );
-                    row.text_primary(1455, app_size_text, 13.0, 600);
+                    editorial_text(row, 1455, &app_size_text, 12.5, 500, colors.ink_1, true);
                 });
-                card.text_wrapped_muted(1456, s.uninstall_app_files_desc, 12.0);
+                editorial_text_wrapped(
+                    col,
+                    1456,
+                    s.uninstall_app_files_desc,
+                    12.0,
+                    400,
+                    colors.ink_3,
+                );
+                editorial_hairline(col, 1471, colors.hairline);
 
                 // 2. 缓存文件（默认勾选，可取消）。
-                card.row_between(1457, |row| {
+                col.row_between(1457, |row| {
                     controlled_checkbox(
                         row,
                         keys::CHECK_REMOVE_CACHE,
                         CheckboxDesc::new(Rect::ZERO, s.uninstall_cache_title)
                             .with_checked(vm.remove_cache()),
                     );
-                    row.text_primary(1458, cache_size_text, 13.0, 600);
+                    editorial_text(row, 1458, &cache_size_text, 12.5, 500, colors.ink_1, true);
                 });
-                card.text_wrapped_muted(1459, s.uninstall_cache_desc, 12.0);
+                editorial_text_wrapped(col, 1459, s.uninstall_cache_desc, 12.0, 400, colors.ink_3);
+                editorial_hairline(col, 1472, colors.hairline);
 
-                // 3. 用户数据（默认不勾选，勾选时提示不可恢复风险）。
-                card.row_between(1460, |row| {
+                // 3. 用户数据（默认不勾选，勾选时展示不可恢复风险提示条）。
+                col.row_between(1460, |row| {
                     controlled_checkbox(
                         row,
                         keys::CHECK_REMOVE_DATA,
                         CheckboxDesc::new(Rect::ZERO, s.uninstall_user_data_title)
                             .with_checked(vm.remove_data()),
                     );
-                    row.text_primary(1461, data_size_text, 13.0, 600);
+                    editorial_text(row, 1461, &data_size_text, 12.5, 500, colors.ink_1, true);
                 });
-                card.text_wrapped_muted(1462, s.uninstall_user_data_desc, 12.0);
+                editorial_text_wrapped(
+                    col,
+                    1462,
+                    s.uninstall_user_data_desc,
+                    12.0,
+                    400,
+                    colors.ink_3,
+                );
 
                 if vm.remove_data() {
-                    card.alert(
+                    editorial_notice(
+                        col,
                         1463,
-                        AlertDesc::new(Rect::ZERO, Severity::Warning, s.uninstall_user_data_title)
-                            .with_message(s.uninstall_user_data_warning),
+                        colors.danger,
+                        colors.danger_soft,
+                        s.uninstall_user_data_title,
+                        s.uninstall_user_data_warning,
+                        colors,
                     );
                 }
 
@@ -1210,27 +1384,60 @@ impl InstallerApp {
                     let partial_msg = s
                         .uninstall_size_partial_note
                         .replace("{count}", &b.skipped_entries.to_string());
-                    card.text_wrapped_muted(1467, partial_msg, 12.0);
+                    editorial_text_wrapped(col, 1467, &partial_msg, 11.5, 400, colors.ink_3);
                 }
 
-                card.row_between(1464, |summary| {
-                    summary.text_muted(1465, s.uninstall_total_reclaim_label, 13.0);
-                    summary.text_accent(1466, total_reclaim_text, 14.0, 600);
+                editorial_hairline(col, 1473, colors.hairline);
+                col.row_between(1464, |summary| {
+                    editorial_text(
+                        summary,
+                        1465,
+                        s.uninstall_total_reclaim_label,
+                        12.5,
+                        500,
+                        colors.ink_2,
+                        false,
+                    );
+                    editorial_text(
+                        summary,
+                        1466,
+                        &total_reclaim_text,
+                        13.5,
+                        600,
+                        colors.signal,
+                        true,
+                    );
                 });
             });
         });
     }
 
-    /// 渲染安装执行页（实时阶段、进度条、日志滚动区）。
-    fn view_installing(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    /// 渲染安装执行页（实时阶段 + 3px 纤细进度条 + 平直细线日志框）。
+    fn view_installing(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let fraction = f32::from(vm.progress_percent()) / 100.0;
-        ui.col_grow(1500, 12.0, |v| {
-            v.card(1501, CardDesc::new(Rect::ZERO), |card| {
-                card.row_between(1502, |hdr| {
-                    hdr.text_primary(1503, vm.stage_label(), 14.0, 600);
-                    hdr.text_accent(1504, format!("{}%", vm.progress_percent()), 14.0, 600);
+        ui.col_grow(1500, 14.0, |v| {
+            let mut progress_col = RawNodeDesc::container().column().gap(8.0);
+            progress_col.width = Dim::percent(100.0);
+            progress_col.min_width = Dim::px(0.0);
+            v.container(1501, progress_col, |hdr_box| {
+                hdr_box.row_between(1502, |hdr| {
+                    editorial_text(hdr, 1503, vm.stage_label(), 13.0, 500, colors.ink_1, false);
+                    editorial_text(
+                        hdr,
+                        1504,
+                        &format!("{}%", vm.progress_percent()),
+                        13.0,
+                        600,
+                        colors.signal,
+                        true,
+                    );
                 });
-                card.progress(
+                hdr_box.progress(
                     keys::PROGRESS_BAR,
                     ProgressDesc::new(Rect::ZERO)
                         .value(fraction)
@@ -1238,7 +1445,19 @@ impl InstallerApp {
                 );
             });
 
-            v.col_grow(1505, 0.0, |log_host| {
+            let mut log_frame = RawNodeDesc::container()
+                .column()
+                .fill_rgba(colors.subtle_plane)
+                .border_rgba(colors.hairline, 1.0)
+                .radius(4.0)
+                .flags(NodeFlags::CLIP);
+            log_frame.width = Dim::percent(100.0);
+            log_frame.flex_grow = 1.0;
+            log_frame.flex_shrink = 1.0;
+            log_frame.min_width = Dim::px(0.0);
+            log_frame.min_height = Dim::px(160.0);
+
+            v.container(1505, log_frame, |log_host| {
                 let terminal_desc = TerminalViewDesc::new(Rect::ZERO)
                     .with_buffer(Arc::clone(vm.console_buffer()))
                     .with_follow_tail(true)
@@ -1246,17 +1465,18 @@ impl InstallerApp {
                 let mut terminal_layout = RawNodeDesc::container();
                 terminal_layout.width = Dim::percent(100.0);
                 terminal_layout.flex_grow = 1.0;
-                terminal_layout.min_height = Dim::px(160.0);
+                terminal_layout.min_height = Dim::px(156.0);
                 log_host.add_with_layout(keys::SCROLL_LOGS, terminal_layout, terminal_desc);
             });
         });
     }
 
-    /// 渲染安装完成页。
+    /// 渲染安装完成页（翠绿细线完成提示条 + 安装结果规格行 + 启动复选框）。
     fn view_complete(
         vm: &WizardViewModel,
         lang: Language,
         s: &UiStrings,
+        colors: EditorialSurfaceColors,
         ui: &mut ViewBuilder<'_>,
     ) {
         let app_name = &vm.manifest().app.name;
@@ -1284,19 +1504,56 @@ impl InstallerApp {
             None => format!("{app_name} - {}", s.complete_alert_title),
         };
 
-        ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
-            card.alert(
+        let mut root = RawNodeDesc::container().column().gap(16.0);
+        root.width = Dim::percent(100.0);
+        root.min_width = Dim::px(0.0);
+
+        ui.container(keys::CONTENT_CARD, root, |col| {
+            editorial_notice(
+                col,
                 1601,
-                AlertDesc::new(Rect::ZERO, Severity::Success, s.complete_alert_title)
-                    .with_message(summary),
+                colors.ok,
+                colors.ok_soft,
+                s.complete_alert_title,
+                &summary,
+                colors,
             );
+
+            if let Some(outcome) = vm.outcome() {
+                let mut rows = RawNodeDesc::container().column().gap(0.0);
+                rows.width = Dim::percent(100.0);
+                rows.min_width = Dim::px(0.0);
+                col.container(1605, rows, |tbl| {
+                    editorial_hairline(tbl, 1606, colors.hairline);
+                    editorial_spec_row(
+                        tbl,
+                        1607,
+                        s.destination_heading,
+                        &outcome.install_dir.display().to_string(),
+                        colors.ink_3,
+                        colors.ink_1,
+                        true,
+                        colors.hairline,
+                    );
+                    editorial_spec_row(
+                        tbl,
+                        1611,
+                        "VERSION",
+                        &format!("v{}", vm.manifest().app.version),
+                        colors.ink_3,
+                        colors.ink_1,
+                        true,
+                        colors.hairline,
+                    );
+                });
+            }
 
             let can_launch = vm
                 .outcome()
                 .is_none_or(|outcome| outcome.action != InstallAction::Uninstall);
             if can_launch {
                 controlled_checkbox(
-                    card,
+                    col,
                     keys::CHECK_LAUNCH,
                     CheckboxDesc::new(Rect::ZERO, format!("{} {app_name}", s.launch_app_prefix))
                         .with_checked(vm.launch_after_finish()),
@@ -1306,7 +1563,12 @@ impl InstallerApp {
     }
 
     /// 渲染错误与回滚状态页（若检测到目标程序正在运行则展示进程清单与自动关闭提示）。
-    fn view_error(vm: &WizardViewModel, s: &UiStrings, ui: &mut ViewBuilder<'_>) {
+    fn view_error(
+        vm: &WizardViewModel,
+        s: &UiStrings,
+        colors: EditorialSurfaceColors,
+        ui: &mut ViewBuilder<'_>,
+    ) {
         let detail = vm.error_message().unwrap_or(s.error_default_detail);
         let rollback_note = if vm.rolled_back() {
             s.error_rolled_back_note
@@ -1315,167 +1577,215 @@ impl InstallerApp {
         };
         let running = vm.blocking_processes();
 
-        ui.card(keys::CONTENT_CARD, CardDesc::new(Rect::ZERO), |card| {
+        let mut root = RawNodeDesc::container().column().gap(14.0);
+        root.width = Dim::percent(100.0);
+        root.min_width = Dim::px(0.0);
+
+        ui.container(keys::CONTENT_CARD, root, |col| {
             if !running.is_empty() {
                 let proc_list = running.join(", ");
-                card.alert(
+                let msg = format!("{} {proc_list}", s.error_running_process_hint);
+                editorial_notice(
+                    col,
                     1701,
-                    AlertDesc::new(Rect::ZERO, Severity::Warning, s.error_running_process_title)
-                        .with_message(format!("{} {proc_list}", s.error_running_process_hint)),
+                    colors.warn,
+                    colors.subtle_plane,
+                    s.error_running_process_title,
+                    &msg,
+                    colors,
                 );
             } else {
-                card.alert(
+                editorial_notice(
+                    col,
                     1701,
-                    AlertDesc::new(Rect::ZERO, Severity::Error, s.error_alert_title)
-                        .with_message(detail),
+                    colors.danger,
+                    colors.danger_soft,
+                    s.error_alert_title,
+                    detail,
+                    colors,
                 );
-                card.text_wrapped_muted(1702, rollback_note, 13.0);
+                editorial_text_wrapped(col, 1702, rollback_note, 12.5, 400, colors.ink_2);
             }
         });
     }
 
-    /// 渲染底部固定操作栏。
+    /// 渲染底部固定操作栏（顶部 1px 极细分割线 + 单色高对比主按钮）。
     fn view_footer(
         vm: &WizardViewModel,
         extension: Option<&dyn WizardExtension>,
         s: &UiStrings,
+        colors: EditorialSurfaceColors,
         ui: &mut ViewBuilder<'_>,
     ) {
-        ui.row_between(keys::FOOTER, |row| {
-            if vm.active_custom_page().is_some() {
-                row.button(
-                    keys::BTN_CANCEL,
-                    ButtonDesc::new(Rect::ZERO, s.btn_cancel).with_variant(ButtonVariant::Subtle),
-                );
-            } else {
-                match vm.page() {
-                    WizardPage::Welcome
-                    | WizardPage::Maintenance
-                    | WizardPage::License
-                    | WizardPage::Options
-                    | WizardPage::UninstallConfirm => {
-                        row.button(
-                            keys::BTN_CANCEL,
-                            ButtonDesc::new(Rect::ZERO, s.btn_cancel)
-                                .with_variant(ButtonVariant::Subtle),
-                        );
-                    }
-                    WizardPage::Installing => {
-                        let cancel_label = if vm.is_cancelling() {
-                            s.btn_cancelling
-                        } else {
-                            s.btn_cancel
-                        };
-                        row.button(
-                            keys::BTN_CANCEL,
-                            ButtonDesc::new(Rect::ZERO, cancel_label)
-                                .with_variant(ButtonVariant::Secondary),
-                        );
-                    }
-                    WizardPage::Complete => {
-                        row.text_muted(1801, s.complete_footer_hint, 12.0);
-                    }
-                    WizardPage::Error => {
-                        row.button(
-                            keys::BTN_CANCEL,
-                            ButtonDesc::new(Rect::ZERO, s.btn_close)
-                                .with_variant(ButtonVariant::Secondary),
-                        );
-                    }
-                }
-            }
+        let mut footer_wrap = RawNodeDesc::container().column().gap(14.0);
+        footer_wrap.width = Dim::percent(100.0);
+        footer_wrap.min_width = Dim::px(0.0);
+        footer_wrap.flex_shrink = 0.0;
 
-            row.row_center(1802, 8.0, |right| {
-                if vm.can_go_back() {
-                    right.button(
-                        keys::BTN_BACK,
-                        ButtonDesc::new(Rect::ZERO, s.btn_back)
-                            .with_variant(ButtonVariant::Secondary),
-                    );
-                }
+        ui.container(1800, footer_wrap, |fw| {
+            editorial_hairline(fw, 1809, colors.hairline);
 
-                if let Some(custom_id) = vm.active_custom_page() {
-                    let allowed = extension.is_none_or(|ext| ext.can_go_next(custom_id, vm));
-                    let variant = if allowed {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    };
-                    right.button(
-                        keys::BTN_NEXT,
-                        ButtonDesc::new(Rect::ZERO, s.btn_next).with_variant(variant),
+            fw.row_between(keys::FOOTER, |row| {
+                if vm.active_custom_page().is_some() {
+                    row.button(
+                        keys::BTN_CANCEL,
+                        ButtonDesc::new(Rect::ZERO, s.btn_cancel)
+                            .with_variant(ButtonVariant::Subtle),
                     );
                 } else {
                     match vm.page() {
-                        WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
-                            let label = if vm.page() == WizardPage::Maintenance
-                                && vm.action() == InstallAction::Repair
-                            {
-                                s.btn_repair
-                            } else {
-                                s.btn_next
-                            };
-                            right.button(
-                                keys::BTN_NEXT,
-                                ButtonDesc::new(Rect::ZERO, label)
-                                    .with_variant(ButtonVariant::Primary),
-                            );
-                        }
-                        WizardPage::Options => {
-                            let label = match vm.action() {
-                                InstallAction::Upgrade => s.btn_upgrade,
-                                InstallAction::Modify => s.btn_apply,
-                                _ => s.btn_install,
-                            };
-                            let variant = if vm.can_go_next() {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            };
-                            right.button(
-                                keys::BTN_NEXT,
-                                ButtonDesc::new(Rect::ZERO, label).with_variant(variant),
-                            );
-                        }
-                        WizardPage::UninstallConfirm => {
-                            right.button(
-                                keys::BTN_NEXT,
-                                ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
-                                    .with_variant(ButtonVariant::Primary),
+                        WizardPage::Welcome
+                        | WizardPage::Maintenance
+                        | WizardPage::License
+                        | WizardPage::Options
+                        | WizardPage::UninstallConfirm => {
+                            row.button(
+                                keys::BTN_CANCEL,
+                                ButtonDesc::new(Rect::ZERO, s.btn_cancel)
+                                    .with_variant(ButtonVariant::Subtle),
                             );
                         }
                         WizardPage::Installing => {
-                            right.text_muted(1803, s.installing_please_wait, 12.0);
+                            let cancel_label = if vm.is_cancelling() {
+                                s.btn_cancelling
+                            } else {
+                                s.btn_cancel
+                            };
+                            row.button(
+                                keys::BTN_CANCEL,
+                                ButtonDesc::new(Rect::ZERO, cancel_label)
+                                    .with_variant(ButtonVariant::Secondary),
+                            );
                         }
                         WizardPage::Complete => {
-                            right.button(
-                                keys::BTN_FINISH,
-                                ButtonDesc::new(Rect::ZERO, s.btn_finish)
-                                    .with_variant(ButtonVariant::Primary),
+                            editorial_text(
+                                row,
+                                1801,
+                                s.complete_footer_hint,
+                                12.0,
+                                400,
+                                colors.ink_3,
+                                false,
                             );
                         }
                         WizardPage::Error => {
-                            if !vm.blocking_processes().is_empty() {
-                                right.button(
-                                    keys::BTN_RETRY,
-                                    ButtonDesc::new(Rect::ZERO, s.btn_retry)
-                                        .with_variant(ButtonVariant::Secondary),
-                                );
-                                right.button(
-                                    keys::BTN_CLOSE_AND_RETRY,
-                                    ButtonDesc::new(Rect::ZERO, s.btn_close_and_retry)
-                                        .with_variant(ButtonVariant::Primary),
-                                );
-                            } else {
-                                right.button(
-                                    keys::BTN_RETRY,
-                                    ButtonDesc::new(Rect::ZERO, s.btn_retry)
-                                        .with_variant(ButtonVariant::Primary),
-                                );
-                            }
+                            row.button(
+                                keys::BTN_CANCEL,
+                                ButtonDesc::new(Rect::ZERO, s.btn_close)
+                                    .with_variant(ButtonVariant::Secondary),
+                            );
                         }
                     }
                 }
+
+                row.row_center(1802, 8.0, |right| {
+                    if vm.can_go_back() {
+                        right.button(
+                            keys::BTN_BACK,
+                            ButtonDesc::new(Rect::ZERO, s.btn_back)
+                                .with_variant(ButtonVariant::Secondary),
+                        );
+                    }
+
+                    if let Some(custom_id) = vm.active_custom_page() {
+                        let allowed = extension.is_none_or(|ext| ext.can_go_next(custom_id, vm));
+                        let mut btn =
+                            ButtonDesc::new(Rect::ZERO, s.btn_next).with_variant(if allowed {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            });
+                        if allowed {
+                            btn = btn.with_style_patch(primary_cta_patch());
+                        }
+                        right.button(keys::BTN_NEXT, btn);
+                    } else {
+                        match vm.page() {
+                            WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
+                                let label = if vm.page() == WizardPage::Maintenance
+                                    && vm.action() == InstallAction::Repair
+                                {
+                                    s.btn_repair
+                                } else {
+                                    s.btn_next
+                                };
+                                right.button(
+                                    keys::BTN_NEXT,
+                                    ButtonDesc::new(Rect::ZERO, label)
+                                        .with_variant(ButtonVariant::Primary)
+                                        .with_style_patch(primary_cta_patch()),
+                                );
+                            }
+                            WizardPage::Options => {
+                                let label = match vm.action() {
+                                    InstallAction::Upgrade => s.btn_upgrade,
+                                    InstallAction::Modify => s.btn_apply,
+                                    _ => s.btn_install,
+                                };
+                                let enabled = vm.can_go_next();
+                                let mut btn =
+                                    ButtonDesc::new(Rect::ZERO, label).with_variant(if enabled {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    });
+                                if enabled {
+                                    btn = btn.with_style_patch(primary_cta_patch());
+                                }
+                                right.button(keys::BTN_NEXT, btn);
+                            }
+                            WizardPage::UninstallConfirm => {
+                                right.button(
+                                    keys::BTN_NEXT,
+                                    ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
+                                        .with_variant(ButtonVariant::Primary)
+                                        .with_style_patch(danger_cta_patch()),
+                                );
+                            }
+                            WizardPage::Installing => {
+                                editorial_text(
+                                    right,
+                                    1803,
+                                    s.installing_please_wait,
+                                    12.0,
+                                    400,
+                                    colors.ink_3,
+                                    false,
+                                );
+                            }
+                            WizardPage::Complete => {
+                                right.button(
+                                    keys::BTN_FINISH,
+                                    ButtonDesc::new(Rect::ZERO, s.btn_finish)
+                                        .with_variant(ButtonVariant::Primary)
+                                        .with_style_patch(primary_cta_patch()),
+                                );
+                            }
+                            WizardPage::Error => {
+                                if !vm.blocking_processes().is_empty() {
+                                    right.button(
+                                        keys::BTN_RETRY,
+                                        ButtonDesc::new(Rect::ZERO, s.btn_retry)
+                                            .with_variant(ButtonVariant::Secondary),
+                                    );
+                                    right.button(
+                                        keys::BTN_CLOSE_AND_RETRY,
+                                        ButtonDesc::new(Rect::ZERO, s.btn_close_and_retry)
+                                            .with_variant(ButtonVariant::Primary)
+                                            .with_style_patch(primary_cta_patch()),
+                                    );
+                                } else {
+                                    right.button(
+                                        keys::BTN_RETRY,
+                                        ButtonDesc::new(Rect::ZERO, s.btn_retry)
+                                            .with_variant(ButtonVariant::Primary)
+                                            .with_style_patch(primary_cta_patch()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
             });
         });
     }
@@ -1502,6 +1812,7 @@ impl Application for InstallerApp {
 
         let mut state = InstallerState {
             vm,
+            current_theme: ctx.theme,
             language: self.initial_language,
             lang_menu: ContextMenuState::default(),
             app_icon_png,
@@ -1579,6 +1890,7 @@ impl Application for InstallerApp {
             AppEvent::Theme { kind } => {
                 if state.vm.manifest().theme.mode == ThemePreference::System {
                     ctx.theme = kind;
+                    state.current_theme = kind;
                     EventOutcome::new(DirtyFlags::PAINT)
                 } else {
                     EventOutcome::new(DirtyFlags::NONE)
@@ -1604,6 +1916,10 @@ impl Application for InstallerApp {
         let vm = &state.vm;
         let lang = state.language;
         let s = lang.strings();
+        let colors = editorial_surface_colors(
+            state.current_theme,
+            vm.manifest().theme.accent_color.as_deref(),
+        );
 
         // 首帧为应用图标申请一次 GPU 资产句柄并跨帧复用，避免逐帧重建导致图片始终处于加载态。
         if self.cached_icon_asset.is_none()
@@ -1613,73 +1929,6 @@ impl Application for InstallerApp {
         }
         let icon_asset = self.cached_icon_asset;
 
-        // 复用上游标准无底部分割线融合标题栏：左侧应用图标 + 右侧最小化旁纯地球图标按钮。
-        let window_title = s.window_title(&vm.manifest().app.name);
-        let caption_labels = WindowCaptionLabels::new()
-            .minimize(s.caption_minimize)
-            .maximize(s.caption_maximize)
-            .restore(s.caption_restore)
-            .close(s.caption_close);
-        let left_reserved = if icon_asset.is_some() { 26.0 } else { 0.0 };
-        let title_bar = TitleBarDesc::new(window_title)
-            .show_minimize(true)
-            .show_maximize(true)
-            .show_close(true)
-            .show_bottom_divider(false)
-            .caption_labels(caption_labels)
-            .with_reserved_widths(left_reserved, 36.0);
-
-        let mut slots = TitleBarSlots::default().actions(|bar| {
-            bar.button(
-                keys::BTN_LANGUAGE,
-                ButtonDesc::icon_btn("")
-                    .with_shell_icon(FluentIcon::Globe)
-                    .with_variant(ButtonVariant::Subtle)
-                    .with_size(ButtonSize::Sm),
-            );
-        });
-        if let Some(asset_id) = icon_asset {
-            slots = slots.leading(move |bar| {
-                bar.image(
-                    keys::TITLE_APP_ICON,
-                    ImageDesc::new(Rect::new(0.0, 0.0, 18.0, 18.0), Vec2::new(18.0, 18.0), 0)
-                        .with_asset(asset_id)
-                        .with_fit(ObjectFit::Contain)
-                        .without_placeholder(),
-                );
-            });
-        }
-        view.title_bar_custom(title_bar, slots);
-
-        // 语言切换下拉菜单浮层（显式指定宽度与右键菜单亚克力样式，避免 Rect::ZERO 导致宽为 0）。
-        let lang_items: Vec<MenuItem> = Language::all()
-            .iter()
-            .map(|&item| MenuItem::radio(item.display_name(), item == lang))
-            .collect();
-        view.context_menu(
-            keys::MENU_LANGUAGE,
-            MenuDesc::context_menu(Rect::new(0.0, 0.0, 176.0, 0.0), lang_items),
-            &state.lang_menu,
-        );
-
-        // 右侧极简对比工作区：自适应填充剩余宽度并保持 24×20px 呼吸留白。
-        let mut content_desc = RawNodeDesc::container()
-            .column()
-            .gap(14.0)
-            .padding(Edges::xy(24.0, 20.0));
-        content_desc.min_width = Dim::px(0.0);
-        content_desc.min_height = Dim::px(0.0);
-        content_desc.flex_grow = 1.0;
-        content_desc.flex_shrink = 1.0;
-        content_desc.flex_basis = Dim::px(0.0);
-
-        let mut split_desc = RawNodeDesc::container().row();
-        split_desc.width = Dim::percent(100.0);
-        split_desc.height = Dim::percent(100.0);
-        split_desc.flex_grow = 1.0;
-        split_desc.min_width = Dim::px(0.0);
-        split_desc.min_height = Dim::px(0.0);
-
         let page_title = if let Some(spec) = vm.active_custom_page_spec() {
             spec.title.as_str()
         } else {
@@ -1687,31 +1936,62 @@ impl Application for InstallerApp {
         };
         let ext_ref = self.extension.as_deref();
 
-        view.container(10, split_desc, |split| {
-            // 左侧深曜石双色极光品牌舞台（固定宽度，恒定高对比深色材质）。
-            crate::aurora_stage::view_aurora_stage(vm, icon_asset, page_title, s, split);
+        // 1. 全窗非对称 30/70 编辑感舞台（纵向贯穿 y=0..height，彻底消除顶部白色 L 型标题条）。
+        let mut split_desc = RawNodeDesc::container().row().fill_rgba(colors.window_bg);
+        split_desc.width = Dim::percent(100.0);
+        split_desc.height = Dim::percent(100.0);
+        split_desc.flex_grow = 1.0;
+        split_desc.min_width = Dim::px(0.0);
+        split_desc.min_height = Dim::px(0.0);
 
-            // 右侧干净对比工作区（随系统/用户浅深主题切换）。
+        let mut content_desc = RawNodeDesc::container()
+            .column()
+            .gap(16.0)
+            .padding(Edges::ltrb(36.0, 46.0, 36.0, 24.0))
+            .fill_rgba(colors.window_bg);
+        content_desc.min_width = Dim::px(0.0);
+        content_desc.min_height = Dim::px(0.0);
+        content_desc.flex_grow = 1.0;
+        content_desc.flex_shrink = 1.0;
+        content_desc.flex_basis = Dim::px(0.0);
+
+        view.container(10, split_desc, |split| {
+            // 左侧自适应浅/深静谧剧场建筑感导轨。
+            crate::aurora_stage::view_aurora_stage(
+                vm,
+                state.current_theme,
+                icon_asset,
+                page_title,
+                s,
+                split,
+            );
+
+            // 右侧通透编辑感工作区（象牙纸 #FCFCFB / 静谧炭黑 #0E0F12）。
             split.container(11, content_desc, |content| {
-                // 顶部精简步骤标题栏。
+                // 顶部极简眉标 + 页面标题（Welcome 页自身已有完整主标题，仅保留极简眉标）。
                 content.row_between(keys::HEADER, |hdr| {
-                    hdr.col_stretch(101, 2.0, |left| {
-                        left.text_primary(102, page_title, 18.0, 600);
-                        left.text_muted(
+                    hdr.col_stretch(101, 4.0, |left| {
+                        editorial_text(
+                            left,
                             103,
-                            s.step_indicator(
-                                &vm.manifest().app.name,
-                                &vm.manifest().app.version,
-                                vm.step_index(),
-                                vm.total_steps(),
+                            &format!(
+                                "{}  ·  v{}",
+                                vm.manifest().app.name.to_uppercase(),
+                                vm.manifest().app.version
                             ),
-                            12.0,
+                            10.5,
+                            500,
+                            colors.ink_3,
+                            true,
                         );
+                        if vm.active_custom_page().is_some() || vm.page() != WizardPage::Welcome {
+                            editorial_text(left, 102, page_title, 19.0, 600, colors.ink_1, false);
+                        }
                     });
                 });
 
                 // 主内容区域（优先委托给 L2 扩展自定义页或内置页覆写）。
-                content.col_grow(keys::BODY, 10.0, |body| {
+                content.col_grow(keys::BODY, 12.0, |body| {
                     if let Some(custom_id) = vm.active_custom_page() {
                         if let Some(ext) = ext_ref {
                             ext.render_custom_page(custom_id, vm, lang, body);
@@ -1724,21 +2004,71 @@ impl Application for InstallerApp {
                         return;
                     }
                     match vm.page() {
-                        WizardPage::Welcome => Self::view_welcome(state, lang, s, body),
-                        WizardPage::Maintenance => Self::view_maintenance(vm, s, body),
-                        WizardPage::License => Self::view_license(vm, s, body),
-                        WizardPage::Options => Self::view_options(vm, s, body),
-                        WizardPage::UninstallConfirm => Self::view_uninstall_confirm(vm, s, body),
-                        WizardPage::Installing => Self::view_installing(vm, s, body),
-                        WizardPage::Complete => Self::view_complete(vm, lang, s, body),
-                        WizardPage::Error => Self::view_error(vm, s, body),
+                        WizardPage::Welcome => Self::view_welcome(state, lang, s, colors, body),
+                        WizardPage::Maintenance => Self::view_maintenance(vm, s, colors, body),
+                        WizardPage::License => Self::view_license(vm, s, colors, body),
+                        WizardPage::Options => Self::view_options(vm, s, colors, body),
+                        WizardPage::UninstallConfirm => {
+                            Self::view_uninstall_confirm(vm, s, colors, body)
+                        }
+                        WizardPage::Installing => Self::view_installing(vm, s, colors, body),
+                        WizardPage::Complete => Self::view_complete(vm, lang, s, colors, body),
+                        WizardPage::Error => Self::view_error(vm, s, colors, body),
                     }
                 });
 
                 // 底部固定操作栏。
-                Self::view_footer(vm, ext_ref, s, content);
+                Self::view_footer(vm, ext_ref, s, colors, content);
             });
         });
+
+        // 2. 全窗透明覆盖标题栏（绝对定位浮于顶部，保留系统拖拽、最小化/最大化/关闭与右侧语言切换按钮）。
+        let window_title = s.window_title(&vm.manifest().app.name);
+        let caption_labels = WindowCaptionLabels::new()
+            .minimize(s.caption_minimize)
+            .maximize(s.caption_maximize)
+            .restore(s.caption_restore)
+            .close(s.caption_close);
+        let title_bar = TitleBarDesc::new(window_title)
+            .height(OVERLAY_TITLE_BAR_HEIGHT)
+            .show_title(false)
+            .show_minimize(true)
+            .show_maximize(true)
+            .show_close(true)
+            .show_bottom_divider(false)
+            .backdrop_mode(TitleBarBackdropMode::Transparent)
+            .caption_labels(caption_labels)
+            .with_reserved_widths(0.0, 36.0);
+
+        let slots = TitleBarSlots::default().actions(|bar| {
+            bar.button(
+                keys::BTN_LANGUAGE,
+                ButtonDesc::icon_btn("")
+                    .with_shell_icon(FluentIcon::Globe)
+                    .with_variant(ButtonVariant::Subtle)
+                    .with_size(ButtonSize::Sm),
+            );
+        });
+
+        let overlay_host = RawNodeDesc::container()
+            .absolute()
+            .inset(Edges::ltrb(0.0, 0.0, 0.0, 0.0))
+            .width(Dim::percent(100.0))
+            .height(Dim::px(OVERLAY_TITLE_BAR_HEIGHT));
+        view.container(12, overlay_host, |bar_host| {
+            bar_host.title_bar_custom(title_bar, slots);
+        });
+
+        // 3. 语言切换下拉菜单浮层。
+        let lang_items: Vec<MenuItem> = Language::all()
+            .iter()
+            .map(|&item| MenuItem::radio(item.display_name(), item == lang))
+            .collect();
+        view.context_menu(
+            keys::MENU_LANGUAGE,
+            MenuDesc::context_menu(Rect::new(0.0, 0.0, 176.0, 0.0), lang_items),
+            &state.lang_menu,
+        );
     }
 }
 
@@ -1969,6 +2299,118 @@ impl InstallerApp {
     }
 }
 
+/// 发射 1px 全宽极细水平分割线。
+fn editorial_hairline(ui: &mut ViewBuilder<'_>, key: u64, color: [u8; 4]) {
+    let mut line = RawNodeDesc::container()
+        .width(Dim::percent(100.0))
+        .height(Dim::px(1.0))
+        .fill_rgba(color);
+    line.flex_shrink = 0.0;
+    ui.container(key, line, |_| {});
+}
+
+/// 发射静谧剧场单行规格表条目（左标签 + 右等宽/正文值 + 底部 1px 分割线）。
+#[allow(clippy::too_many_arguments)]
+fn editorial_spec_row(
+    ui: &mut ViewBuilder<'_>,
+    base_key: u64,
+    label: &str,
+    value: &str,
+    label_color: [u8; 4],
+    value_color: [u8; 4],
+    mono_value: bool,
+    hairline: [u8; 4],
+) {
+    let mut row_desc = RawNodeDesc::container()
+        .row()
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .gap(12.0)
+        .padding(Edges::xy(0.0, 9.0));
+    row_desc.width = Dim::percent(100.0);
+    row_desc.min_width = Dim::px(0.0);
+    ui.container(base_key, row_desc, |row| {
+        editorial_text(row, base_key + 1, label, 11.5, 500, label_color, true);
+        editorial_text(row, base_key + 2, value, 12.5, 500, value_color, mono_value);
+    });
+    editorial_hairline(ui, base_key + 3, hairline);
+}
+
+/// 发射极简左侧 2px 强调竖条提示带（替代厚重 Fluent Alert 弹窗感）。
+fn editorial_notice(
+    ui: &mut ViewBuilder<'_>,
+    key: u64,
+    accent: [u8; 4],
+    bg: [u8; 4],
+    title: &str,
+    message: &str,
+    colors: EditorialSurfaceColors,
+) {
+    let mut box_desc = RawNodeDesc::container()
+        .row()
+        .gap(12.0)
+        .fill_rgba(bg)
+        .border_rgba(colors.hairline, 1.0)
+        .radius(4.0)
+        .padding(Edges::ltrb(0.0, 10.0, 14.0, 10.0))
+        .flags(NodeFlags::CLIP);
+    box_desc.width = Dim::percent(100.0);
+    box_desc.min_width = Dim::px(0.0);
+
+    ui.container(key, box_desc, |row| {
+        let mut bar = RawNodeDesc::container()
+            .width(Dim::px(3.0))
+            .height(Dim::percent(100.0))
+            .fill_rgba(accent);
+        bar.flex_shrink = 0.0;
+        row.container(key + 1000, bar, |_| {});
+
+        let mut text_col = RawNodeDesc::container().column().gap(3.0);
+        text_col.flex_grow = 1.0;
+        text_col.flex_shrink = 1.0;
+        text_col.min_width = Dim::px(0.0);
+        row.container(key + 2000, text_col, |tc| {
+            editorial_text_wrapped(tc, key + 3000, title, 13.0, 600, colors.ink_1);
+            editorial_text_wrapped(tc, key + 4000, message, 12.0, 400, colors.ink_2);
+        });
+    });
+}
+
+/// 发射单行编辑感文本。
+fn editorial_text(
+    ui: &mut ViewBuilder<'_>,
+    key: u64,
+    text: &str,
+    size: f32,
+    weight: u16,
+    color: [u8; 4],
+    monospace: bool,
+) {
+    let mut desc = RichTextLineDesc::new(Rect::ZERO, text, Vec::new())
+        .with_default_color(color)
+        .with_monospace(monospace);
+    desc.base_style.font_size = size;
+    desc.base_style.weight = weight;
+    ui.rich_text_line(key, desc);
+}
+
+/// 发射自动换行编辑感文本。
+fn editorial_text_wrapped(
+    ui: &mut ViewBuilder<'_>,
+    key: u64,
+    text: &str,
+    size: f32,
+    weight: u16,
+    color: [u8; 4],
+) {
+    let mut desc = RichTextLineDesc::new(Rect::ZERO, text, Vec::new())
+        .with_default_color(color)
+        .with_word_wrap(true);
+    desc.base_style.font_size = size;
+    desc.base_style.weight = weight;
+    ui.rich_text_line(key, desc);
+}
+
 /// 受控复选框包装器：每帧以外部 [`CheckboxDesc::state`] 同步内部状态，避免与视图模型不同步。
 #[derive(Clone, Debug)]
 struct ControlledCheckboxWidget(CheckboxDesc);
@@ -2048,10 +2490,9 @@ pub fn parse_hex_accent(hex: &str) -> Option<Color> {
     Some(Color::from_srgb8(r, g, b, 255))
 }
 
-/// 启动 Win11 Fluent 图形安装向导窗口并阻塞直到用户关闭窗口，返回标准化退出码。
+/// 启动静谧剧场（Editorial Noir / Ivory）图形安装向导窗口并阻塞直到用户关闭窗口，返回标准化退出码。
 ///
-/// 通过 `unbound-app` 多窗口协调器启动，自动启用自定义应用图标与原生单窗口同宿启动画面
-/// （零白屏冷启动、居中展示应用图标并在防闪烁驻留后平滑淡出）。
+/// 通过 `unbound-app` 多窗口协调器启动，自动启用自定义应用图标、自由调整窗口尺寸与原生单窗口同宿启动画面。
 pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     // 启用进程内标准输出与日志捕获，使无控制台 GUI 安装器可通过 F12 DevTools Console 查看完整诊断日志。
     let _ = install_console_capture(ConsoleCaptureConfig::default());
@@ -2077,6 +2518,8 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
         height: DEFAULT_WINDOW_HEIGHT,
         min_width: MIN_WINDOW_WIDTH,
         min_height: MIN_WINDOW_HEIGHT,
+        max_width: None,
+        max_height: None,
         resizable: true,
         position: WindowPosition::CenterPrimary,
         backdrop: use_mica.then_some(WindowBackdropMaterial::Mica),
@@ -3395,6 +3838,49 @@ mod tests {
             assert_eq!(
                 harness.runtime().state().view_model().page(),
                 WizardPage::Options
+            );
+        }
+    }
+
+    #[test]
+    fn editorial_layout_reflows_cleanly_across_window_resize_dimensions() {
+        let manifest = test_manifest(true, ThemeSpec::default());
+        let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
+        let mut harness = HeadlessTestHarness::new(
+            app.with_language(Language::ZhCn),
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        );
+        harness.runtime_mut().enable_debug_sanitizers(true);
+
+        for (w, h) in [
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            (1160, 740),
+        ] {
+            harness.runtime_mut().resize(Vec2::new(w as f32, h as f32));
+            let _ = harness.step_frame(1.0 / 60.0);
+
+            let stage_rect = harness
+                .runtime()
+                .widget_rect(keys::AURORA_STAGE)
+                .expect("stage rect after resize");
+            let body_rect = harness
+                .runtime()
+                .widget_rect(keys::BODY)
+                .expect("body rect after resize");
+            assert!(
+                (stage_rect.height() - h as f32).abs() <= 1.0,
+                "left rail should span full height {h}, got {}",
+                stage_rect.height()
+            );
+            assert!(
+                body_rect.min().x >= stage_rect.max().x - 0.5,
+                "workspace body should never overlap left rail at {w}x{h}"
+            );
+            assert!(
+                body_rect.max().x <= w as f32 + 0.5,
+                "workspace body should stay within window width {w}"
             );
         }
     }
