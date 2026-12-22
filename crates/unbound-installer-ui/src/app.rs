@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
-use unbound_app::splash::{SplashConfig, SplashController};
+use unbound_app::splash::{SplashConfig, SplashController, StartupHandle};
 use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
     AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, ScrollViewConfig,
@@ -2548,11 +2548,10 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     }
     if splash_cfg.enabled {
         let policy = runner.runtime().motion_policy();
-        runner = runner.with_splash_controller(SplashController::new(
-            splash_cfg,
-            std::time::Instant::now(),
-            policy,
-        ));
+        runner = runner.with_splash_controller(
+            SplashController::new(splash_cfg, std::time::Instant::now(), policy),
+            StartupHandle::default(),
+        );
     }
 
     PlatformWindow::new(&window_config)
