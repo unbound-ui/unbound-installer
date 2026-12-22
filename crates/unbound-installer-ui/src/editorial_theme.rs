@@ -320,6 +320,7 @@ pub(crate) const fn primary_cta_patch() -> StylePatch {
         .with_bg(TOKEN_MONO_CTA_BG)
         .with_bg_hover(TOKEN_MONO_CTA_HOVER)
         .with_fg(TOKEN_MONO_CTA_FG)
+        .with_border(TOKEN_MONO_CTA_BG)
         .with_radius(4.0)
 }
 
@@ -329,6 +330,7 @@ pub(crate) const fn danger_cta_patch() -> StylePatch {
     StylePatch::new()
         .with_bg(Token::ERROR)
         .with_fg(Token::ON_ERROR)
+        .with_border(Token::ERROR)
         .with_radius(4.0)
 }
 

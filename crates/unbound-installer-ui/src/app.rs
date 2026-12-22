@@ -14,14 +14,16 @@ use std::sync::{Arc, Mutex};
 use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
-use unbound_app::splash::SplashConfig;
+use unbound_app::splash::{SplashConfig, SplashController};
+use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
-    AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, MultiWindowConfig,
-    ScrollViewConfig, TitleBarSlots, ViewBuilder, WindowCommand, run_multi_window_with_config,
+    AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, ScrollViewConfig,
+    TitleBarSlots, ViewBuilder, WindowCommand,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
 use unbound_math::{Color, Rect, Vec2};
+use unbound_platform::backend::PlatformWindow;
 use unbound_platform::dialogs::{FileDialogConfig, pick_folder_async};
 use unbound_platform::{
     WindowBackdropMaterial, WindowConfig, WindowCornerPreference, WindowPosition,
@@ -993,7 +995,13 @@ impl InstallerApp {
     ) {
         let current_dir = vm.install_dir().display().to_string();
         ui.scroll_view(keys::SCROLL_OPTIONS, ScrollViewConfig::vertical(), |sv| {
-            sv.col_stretch(1400, 14.0, |v| {
+            let mut opts_root = RawNodeDesc::container()
+                .column()
+                .gap(14.0)
+                .padding(Edges::ltrb(0.0, 0.0, 12.0, 4.0));
+            opts_root.width = Dim::percent(100.0);
+            opts_root.min_width = Dim::px(0.0);
+            sv.container(1400, opts_root, |v| {
                 // 1. 安装作用域与目录路径。
                 let mut dest_sec = RawNodeDesc::container().column().gap(10.0);
                 dest_sec.width = Dim::percent(100.0);
@@ -2512,6 +2520,7 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     let (app, exit_code) = InstallerApp::new(config);
     let app = app.with_language(lang);
 
+    let initial_dark = system_prefers_dark_mode().unwrap_or(false);
     let window_config = WindowConfig {
         title,
         width: DEFAULT_WINDOW_WIDTH,
@@ -2521,29 +2530,37 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
         max_width: None,
         max_height: None,
         resizable: true,
+        decorations: false,
         position: WindowPosition::CenterPrimary,
         backdrop: use_mica.then_some(WindowBackdropMaterial::Mica),
         corner_preference: WindowCornerPreference::Round,
         ..WindowConfig::default()
     };
+    let window_config = if let Some(icon) = window_icon.as_ref() {
+        icon.apply_to_window_config_for_theme(window_config, initial_dark)
+    } else {
+        AppIcon::framework_default().apply_to_window_config_for_theme(window_config, initial_dark)
+    };
 
-    let mut mw_config = MultiWindowConfig::new(window_config).with_splash(splash_cfg);
+    let mut runner = WindowedRunner::new(app, &window_config);
     if let Some(icon) = window_icon {
-        mw_config = mw_config.with_app_icon(icon);
+        runner = runner.with_app_icon(icon);
+    }
+    if splash_cfg.enabled {
+        let policy = runner.runtime().motion_policy();
+        runner = runner.with_splash_controller(SplashController::new(
+            splash_cfg,
+            std::time::Instant::now(),
+            policy,
+        ));
     }
 
-    let fallback_app = app.clone();
-    let mut primary_app = Some(app);
-    run_multi_window_with_config(
-        mw_config,
-        move |_id: unbound_platform::WindowId, _cfg: &WindowConfig| {
-            primary_app.take().unwrap_or_else(|| fallback_app.clone())
-        },
-    )
-    .map_err(|err| InstallerError::System {
-        operation: "run_multi_window_with_config".to_owned(),
-        detail: err.to_string(),
-    })?;
+    PlatformWindow::new(&window_config)
+        .and_then(|win| win.run(runner))
+        .map_err(|err| InstallerError::System {
+            operation: "run_installer_gui".to_owned(),
+            detail: err.to_string(),
+        })?;
 
     let code = *exit_code
         .lock()
