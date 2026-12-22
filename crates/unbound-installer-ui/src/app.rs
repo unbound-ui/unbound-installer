@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
-use unbound_app::splash::{SplashConfig, SplashController};
+use unbound_app::splash::{SplashConfig, SplashController, StartupHandle};
 use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
     AppContext, AppEvent, Application, DevToolsPolicy, DirtyFlags, EventOutcome, ScrollViewConfig,
@@ -2563,32 +2563,57 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
         AppIcon::framework_default().apply_to_window_config_for_theme(window_config, initial_dark)
     };
 
-    let mut runner = WindowedRunner::new(app, &window_config);
-    if let Some(icon) = window_icon {
-        runner = runner.with_app_icon(icon);
-    }
-    if let Some(splash_cfg) = splash_cfg
-        && splash_cfg.enabled
-    {
-        let policy = runner.runtime().motion_policy();
-        runner = runner.with_splash_controller(SplashController::new(
-            splash_cfg,
-            std::time::Instant::now(),
-            policy,
-        ));
-    }
-
-    PlatformWindow::new(&window_config)
-        .and_then(|win| win.run(runner))
-        .map_err(|err| InstallerError::System {
-            operation: "run_installer_gui".to_owned(),
-            detail: err.to_string(),
-        })?;
+    let runner = create_runner_with_icon(app, &window_config, window_icon);
+    let win = PlatformWindow::new(&window_config).map_err(|err| InstallerError::System {
+        operation: "run_installer_gui".to_owned(),
+        detail: err.to_string(),
+    })?;
+    run_window_with_splash(win, runner, splash_cfg)?;
 
     let code = *exit_code
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(code)
+}
+
+/// 在堆上构造并按需绑定应用图标的桌面窗口运行器，避免调试构建单函数栈帧过大。
+fn create_runner_with_icon(
+    app: InstallerApp,
+    window_config: &WindowConfig,
+    window_icon: Option<AppIcon>,
+) -> Box<WindowedRunner<InstallerApp>> {
+    let runner = WindowedRunner::new(app, window_config);
+    Box::new(if let Some(icon) = window_icon {
+        runner.with_app_icon(icon)
+    } else {
+        runner
+    })
+}
+
+/// 按需挂载启动画面控制器并运行桌面窗口事件循环。
+fn run_window_with_splash(
+    win: PlatformWindow,
+    runner: Box<WindowedRunner<InstallerApp>>,
+    splash_cfg: Option<SplashConfig>,
+) -> Result<()> {
+    let runner = *runner;
+    let run_result = if let Some(splash_cfg) = splash_cfg
+        && splash_cfg.enabled
+    {
+        let policy = runner.runtime().motion_policy();
+        let startup_handle = StartupHandle::default();
+        startup_handle.mark_ready();
+        win.run(runner.with_splash_controller(
+            SplashController::new(splash_cfg, std::time::Instant::now(), policy),
+            startup_handle,
+        ))
+    } else {
+        win.run(runner)
+    };
+    run_result.map_err(|err| InstallerError::System {
+        operation: "run_installer_gui".to_owned(),
+        detail: err.to_string(),
+    })
 }
 
 #[cfg(test)]

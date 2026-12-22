@@ -265,8 +265,7 @@ impl InstallerRuntime {
             return Ok(ExitCode::Success);
         }
 
-        let (manifest, payload, fallback_dir) =
-            load_runtime_context_from_args(args, sys.as_ref())?;
+        let (manifest, payload, fallback_dir) = load_runtime_context_from_args(args, sys.as_ref())?;
 
         let result = if args.silent {
             run_silent(
@@ -1332,13 +1331,8 @@ fn run_silent(
     uninstall_receipt_dir: Option<PathBuf>,
     custom_steps: &[Arc<dyn CustomStep>],
 ) -> Result<ExitCode> {
-    let request = build_silent_install_request(
-        args,
-        sys,
-        manifest,
-        fallback_dir,
-        uninstall_receipt_dir,
-    )?;
+    let request =
+        build_silent_install_request(args, sys, manifest, fallback_dir, uninstall_receipt_dir)?;
 
     let logger = LogSink::new(args.log.as_deref())?;
     let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
@@ -2410,7 +2404,7 @@ mod tests {
 
         // 1. 磁盘仍有桌面快捷方式：静默升级未传开关应继承 true。
         let args = RuntimeCliArgs::parse_args(["--silent", "--upgrade"]).expect("parse");
-        let req_present = build_silent_install_request(&args, &mock, manifest.clone(), None)
+        let req_present = build_silent_install_request(&args, &mock, manifest.clone(), None, None)
             .expect("build silent upgrade request");
         assert!(req_present.create_desktop_shortcuts);
         assert!(req_present.create_start_menu_shortcuts);
@@ -2418,7 +2412,7 @@ mod tests {
         // 2. 用户手动删除桌面快捷方式：静默升级未传开关应不复活（false）。
         mock.remove_file(&desktop_lnk)
             .expect("delete desktop shortcut");
-        let req_deleted = build_silent_install_request(&args, &mock, manifest.clone(), None)
+        let req_deleted = build_silent_install_request(&args, &mock, manifest.clone(), None, None)
             .expect("build silent upgrade request after delete");
         assert!(!req_deleted.create_desktop_shortcuts);
         assert!(req_deleted.create_start_menu_shortcuts);
@@ -2428,7 +2422,7 @@ mod tests {
             RuntimeCliArgs::parse_args(["--silent", "--upgrade", "--desktop-shortcut"])
                 .expect("parse");
         let req_override =
-            build_silent_install_request(&override_args, &mock, manifest.clone(), None)
+            build_silent_install_request(&override_args, &mock, manifest.clone(), None, None)
                 .expect("build silent upgrade with explicit override");
         assert!(req_override.create_desktop_shortcuts);
         assert!(req_override.create_start_menu_shortcuts);
@@ -2437,7 +2431,7 @@ mod tests {
         receipt.shortcuts = vec![start_lnk];
         receipt.shortcut_locations_offered.clear();
         receipt.save_to_adapter(&mock).expect("save legacy receipt");
-        let req_legacy = build_silent_install_request(&args, &mock, manifest, None)
+        let req_legacy = build_silent_install_request(&args, &mock, manifest, None, None)
             .expect("build silent upgrade for legacy receipt");
         assert!(!req_legacy.create_desktop_shortcuts);
         assert!(req_legacy.create_start_menu_shortcuts);
