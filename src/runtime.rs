@@ -221,7 +221,11 @@ impl InstallerRuntime {
         if let Some(scene) = &args.visual_scene {
             #[cfg(feature = "gui")]
             {
-                return run_visual_scene_gui(scene, args.visual_lang.as_deref());
+                return run_visual_scene_gui(
+                    scene,
+                    args.visual_lang.as_deref(),
+                    args.visual_theme.as_deref(),
+                );
             }
             #[cfg(not(feature = "gui"))]
             {

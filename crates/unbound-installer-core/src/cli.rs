@@ -120,6 +120,8 @@ pub struct RuntimeCliArgs {
     pub visual_scene: Option<String>,
     /// 内部视觉回归预览界面语言（如 `zh-cn` / `en`）。
     pub visual_lang: Option<String>,
+    /// 内部视觉回归预览主题模式（`light` / `dark` / `system`）。
+    pub visual_theme: Option<String>,
 }
 
 impl RuntimeCliArgs {
@@ -222,6 +224,10 @@ impl RuntimeCliArgs {
                     let val = next_value(&mut iter, "--visual-lang")?;
                     parsed.visual_lang = Some(val.to_string_lossy().into_owned());
                 }
+                "--visual-theme" => {
+                    let val = next_value(&mut iter, "--visual-theme")?;
+                    parsed.visual_theme = Some(val.to_string_lossy().into_owned());
+                }
                 "artifacts" => {
                     if parsed.artifacts.is_some() {
                         return Err(InstallerError::InvalidArguments(
@@ -252,6 +258,13 @@ impl RuntimeCliArgs {
                             ));
                         }
                         parsed.visual_lang = Some(val.to_owned());
+                    } else if let Some(val) = other.strip_prefix("--visual-theme=") {
+                        if val.is_empty() {
+                            return Err(InstallerError::InvalidArguments(
+                                "--visual-theme requires a non-empty theme mode".to_owned(),
+                            ));
+                        }
+                        parsed.visual_theme = Some(val.to_owned());
                     } else if let Some(val) = other.strip_prefix("--scope=") {
                         parsed.scope = Some(parse_scope(val)?);
                     } else if let Some(val) = other.strip_prefix("--components=") {
