@@ -93,19 +93,7 @@ impl UpkgReader {
 
         let footer = UpkgFooter::from_bytes(&footer_bytes)?;
         let layout = footer.compute_layout(total_len)?;
-
-        // 零解压定位并读取 UTF-8 TOML 清单。
-        file.seek(SeekFrom::Start(layout.manifest_offset))?;
-        let manifest_len = usize::try_from(layout.manifest_len).map_err(|_| {
-            InstallerError::PayloadError("manifest length exceeds addressable memory".to_owned())
-        })?;
-        let mut manifest_buf = vec![0u8; manifest_len];
-        file.read_exact(&mut manifest_buf)?;
-
-        let manifest_str = String::from_utf8(manifest_buf).map_err(|err| {
-            InstallerError::ManifestParse(format!("embedded manifest is not valid UTF-8: {err}"))
-        })?;
-        let manifest = InstallerManifest::from_toml_str(&manifest_str)?;
+        let manifest = read_manifest_from_file(&mut file, &layout)?;
 
         Ok(Self {
             path,
@@ -114,6 +102,42 @@ impl UpkgReader {
             manifest,
             max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
         })
+    }
+
+    /// 尝试单次打开并探测指定文件是否挂载合法 `UPKG` 尾缀。
+    ///
+    /// 对文件过小、魔数不匹配或尾缀/区段布局无效返回 `Ok(None)`；真实 I/O 错误与清单解析错误返回 `Err`。
+    pub fn try_open(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = File::open(&path)?;
+        let total_len = file.metadata()?.len();
+        if total_len < UPKG_FOOTER_SIZE as u64 {
+            return Ok(None);
+        }
+
+        file.seek(SeekFrom::End(-(UPKG_FOOTER_SIZE as i64)))?;
+        let mut footer_bytes = [0u8; UPKG_FOOTER_SIZE];
+        file.read_exact(&mut footer_bytes)?;
+
+        if !UpkgFooter::has_magic(&footer_bytes) {
+            return Ok(None);
+        }
+
+        let Ok(footer) = UpkgFooter::from_bytes(&footer_bytes) else {
+            return Ok(None);
+        };
+        let Ok(layout) = footer.compute_layout(total_len) else {
+            return Ok(None);
+        };
+
+        let manifest = read_manifest_from_file(&mut file, &layout)?;
+        Ok(Some(Self {
+            path,
+            footer,
+            layout,
+            manifest,
+            max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+        }))
     }
 
     /// 配置解压总字节数上限（默认 4 GiB，可用于单元测试或受限环境）。
@@ -512,6 +536,21 @@ fn push_relative_dirs(rel_dir: &Path, dirs: &mut Vec<PathBuf>, seen: &mut HashSe
     }
 }
 
+/// 零解压定位并读取 UTF-8 TOML 内嵌安装清单。
+fn read_manifest_from_file(file: &mut File, layout: &UpkgLayout) -> Result<InstallerManifest> {
+    file.seek(SeekFrom::Start(layout.manifest_offset))?;
+    let manifest_len = usize::try_from(layout.manifest_len).map_err(|_| {
+        InstallerError::PayloadError("manifest length exceeds addressable memory".to_owned())
+    })?;
+    let mut manifest_buf = vec![0u8; manifest_len];
+    file.read_exact(&mut manifest_buf)?;
+
+    let manifest_str = String::from_utf8(manifest_buf).map_err(|err| {
+        InstallerError::ManifestParse(format!("embedded manifest is not valid UTF-8: {err}"))
+    })?;
+    InstallerManifest::from_toml_str(&manifest_str)
+}
+
 /// 基于 `UpkgReader` 的 `PayloadSource` 标准实现，可直接注入 `InstallEngine`。
 #[derive(Debug, Clone)]
 pub struct UpkgPayloadSource {
@@ -524,6 +563,11 @@ impl UpkgPayloadSource {
         Ok(Self {
             reader: UpkgReader::open(path)?,
         })
+    }
+
+    /// 尝试单次打开文件路径，若文件有效挂载了 `UPKG` 尾缀则返回 `Ok(Some(Self))`。
+    pub fn try_from_path(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        Ok(UpkgReader::try_open(path)?.map(Self::from_reader))
     }
 
     /// 从已打开的 `UpkgReader` 包装构建 `PayloadSource`。
@@ -578,5 +622,153 @@ impl PayloadSource for UpkgPayloadSource {
 
     fn stub_size_bytes(&self) -> Option<u64> {
         Some(self.reader.layout().stub_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use unbound_installer_core::{
+        AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, InstallConfig, InstallScope,
+        InstallerManifest, ScopePolicy, ThemeSpec,
+    };
+
+    use super::{UpkgPayloadSource, UpkgReader};
+    use crate::format::{UPKG_FOOTER_MAGIC, UPKG_FOOTER_SIZE, UPKG_MAGIC, UpkgFooter};
+    use crate::packer::UpkgPacker;
+
+    /// 构造用于测试 `try_open` 的最小合法安装清单。
+    fn sample_manifest() -> InstallerManifest {
+        InstallerManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app: AppMetadata {
+                id: "com.unbound.try-open-test".to_owned(),
+                name: "Try Open Test".to_owned(),
+                version: "1.0.0".to_owned(),
+                publisher: "Unbound".to_owned(),
+                description: None,
+                homepage: None,
+                support_url: None,
+                license_file: None,
+                license_text: None,
+                executable: "app.exe".to_owned(),
+                icon: None,
+                version_probe_args: Vec::new(),
+            },
+            install: InstallConfig {
+                scope: ScopePolicy::PerUser,
+                default_scope: InstallScope::PerUser,
+                ..InstallConfig::default()
+            },
+            components: vec![ComponentSpec {
+                id: "core".to_owned(),
+                name: "Core".to_owned(),
+                description: None,
+                required: true,
+                default_selected: true,
+                size_bytes: 16,
+                depends_on: Vec::new(),
+                payload_prefix: String::new(),
+                parent: None,
+            }],
+            storage_paths: Vec::new(),
+            shortcuts: Vec::new(),
+            path_entries: Vec::new(),
+            file_associations: Vec::new(),
+            registry_entries: Vec::new(),
+            hooks: Default::default(),
+            theme: ThemeSpec::default(),
+        }
+    }
+
+    #[test]
+    fn try_open_returns_none_for_plain_stub() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 小于 72 字节的纯 Stub。
+        let tiny_stub = tmp.path().join("tiny_stub.exe");
+        std::fs::write(&tiny_stub, b"PLAIN_STUB").expect("write tiny stub");
+        assert!(
+            UpkgReader::try_open(&tiny_stub)
+                .expect("tiny stub should not error")
+                .is_none()
+        );
+        assert!(
+            UpkgPayloadSource::try_from_path(&tiny_stub)
+                .expect("tiny stub payload source should not error")
+                .is_none()
+        );
+
+        // 大于等于 72 字节但末尾无 UPKG 魔数的纯 Stub。
+        let large_stub = tmp.path().join("large_stub.exe");
+        std::fs::write(&large_stub, vec![0x41u8; UPKG_FOOTER_SIZE + 128])
+            .expect("write large stub");
+        assert!(
+            UpkgReader::try_open(&large_stub)
+                .expect("large stub should not error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn try_open_returns_none_for_corrupted_footer() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 含合法起止魔数，但 manifest_len 越界导致尾缀布局无效。
+        let bad_layout_path = tmp.path().join("corrupted_layout.exe");
+        let footer = UpkgFooter::new(1024, 512, [0xAAu8; 32]);
+        let mut bytes = vec![0u8; 16];
+        bytes.extend_from_slice(&footer.to_bytes());
+        std::fs::write(&bad_layout_path, &bytes).expect("write corrupted layout file");
+        assert!(
+            UpkgReader::try_open(&bad_layout_path)
+                .expect("corrupted layout should return Ok(None)")
+                .is_none()
+        );
+
+        // 含合法起止魔数，但 reserved 非零导致尾缀解码失败。
+        let bad_reserved_path = tmp.path().join("corrupted_reserved.exe");
+        let mut footer_bytes = [0u8; UPKG_FOOTER_SIZE];
+        footer_bytes[0..8].copy_from_slice(&UPKG_MAGIC);
+        footer_bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+        footer_bytes[12..20].copy_from_slice(&16u64.to_le_bytes());
+        footer_bytes[60..64].copy_from_slice(&[1, 2, 3, 4]);
+        footer_bytes[64..72].copy_from_slice(&UPKG_FOOTER_MAGIC);
+        std::fs::write(&bad_reserved_path, footer_bytes).expect("write corrupted reserved file");
+        assert!(
+            UpkgReader::try_open(&bad_reserved_path)
+                .expect("corrupted reserved footer should return Ok(None)")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn try_open_returns_some_for_valid_upkg_and_err_for_missing_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let payload_dir = tmp.path().join("payload");
+        std::fs::create_dir_all(&payload_dir).expect("create payload dir");
+        std::fs::write(payload_dir.join("app.exe"), b"binary-content").expect("write app");
+
+        let manifest = sample_manifest();
+        let pkg_path = tmp.path().join("installer.exe");
+        UpkgPacker::new()
+            .pack_with_stub_bytes(b"STUB", &manifest, &payload_dir, &pkg_path)
+            .expect("pack valid UPKG");
+
+        let reader = UpkgReader::try_open(&pkg_path)
+            .expect("valid UPKG try_open should succeed")
+            .expect("valid UPKG should return Some(reader)");
+        assert_eq!(reader.manifest().app.id, manifest.app.id);
+
+        let source = UpkgPayloadSource::try_from_path(&pkg_path)
+            .expect("valid UPKG try_from_path should succeed")
+            .expect("valid UPKG should return Some(source)");
+        assert_eq!(source.reader().manifest().app.version, "1.0.0");
+
+        let missing_path = tmp.path().join("does_not_exist.exe");
+        assert!(
+            UpkgReader::try_open(&missing_path).is_err(),
+            "missing file must surface real I/O error"
+        );
     }
 }
