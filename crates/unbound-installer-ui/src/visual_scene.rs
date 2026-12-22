@@ -23,7 +23,7 @@ use crate::app::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, InstallWorkerFn, InstallerApp, MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH,
 };
-use crate::i18n::Language;
+use crate::i18n::{Locale, UiStrings, from_locale_tag};
 use crate::view_model::{WizardPage, WizardViewModel};
 
 /// 解析命令行 `--visual-scene` 名称为对应的 [`WizardPage`] 变体。
@@ -44,18 +44,10 @@ pub fn parse_visual_scene(raw: &str) -> Option<WizardPage> {
     }
 }
 
-/// 解析命令行 `--visual-lang` 语言代码为 [`Language`]（缺省回落至简体中文）。
+/// 解析命令行 `--visual-lang` 语言代码为 [`Locale`]（缺省回落至简体中文）。
 #[must_use]
-pub fn parse_visual_language(raw: Option<&str>) -> Language {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("en" | "en-us") => Language::En,
-        Some("zh-tw" | "zh-hk" | "zh-hant") => Language::ZhTw,
-        Some("ja" | "ja-jp") => Language::Ja,
-        Some("de" | "de-de") => Language::De,
-        Some("fr" | "fr-fr") => Language::Fr,
-        Some("zh" | "zh-cn" | "zh-hans") | None => Language::ZhCn,
-        _ => Language::ZhCn,
-    }
+pub fn parse_visual_language(raw: Option<&str>) -> Locale {
+    raw.and_then(from_locale_tag).unwrap_or(Locale::ZhCn)
 }
 
 /// 解析命令行 `--visual-theme` 或环境变量 `UNBOUND_THEME` 为 [`ThemePreference`]（缺省回落至浅色）。
@@ -206,7 +198,7 @@ pub fn build_visual_scene_app(
     scene: &str,
     lang_code: Option<&str>,
     theme_mode: Option<&str>,
-) -> Result<(InstallerApp, Arc<Mutex<ExitCode>>, Language, String)> {
+) -> Result<(InstallerApp, Arc<Mutex<ExitCode>>, Locale, String)> {
     let page = parse_visual_scene(scene).ok_or_else(|| {
         InstallerError::InvalidArguments(format!(
             "unknown --visual-scene '{scene}' (expected: welcome, maintenance, license, options, uninstall-confirm, installing, complete, error)"
@@ -332,7 +324,7 @@ pub fn build_visual_scene_app(
     }
 
     let noop_worker: InstallWorkerFn = Arc::new(|_, _, _, _| {});
-    let title = lang.strings().window_title(&manifest.app.name);
+    let title = UiStrings::for_locale(lang).window_title(&manifest.app.name);
     let (app, exit_code) = InstallerApp::from_view_model(vm, noop_worker, lang);
     Ok((app, exit_code, lang, title))
 }
@@ -394,7 +386,7 @@ mod tests {
                 let (app, _exit, lang, _title) =
                     build_visual_scene_app(name, Some("zh-cn"), Some(theme_arg))
                         .expect("scene should build");
-                assert_eq!(lang, Language::ZhCn);
+                assert_eq!(lang, Locale::ZhCn);
                 let mut harness =
                     HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
                 harness.runtime_mut().enable_debug_sanitizers(true);
