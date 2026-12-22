@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use semver::Version;
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
-use unbound_app::splash::SplashConfig;
-use unbound_app::{MultiWindowConfig, run_multi_window_with_config};
+use unbound_app::window_runner::run_windowed;
 use unbound_platform::{WindowConfig, WindowCornerPreference, WindowPosition};
 
 use unbound_installer_core::{
@@ -341,16 +340,7 @@ pub fn run_visual_scene_gui(scene: &str, lang_code: Option<&str>) -> Result<Exit
         ..WindowConfig::default()
     };
 
-    let mw_config = MultiWindowConfig::new(window_config).with_splash(SplashConfig::disabled());
-    let fallback_app = app.clone();
-    let mut primary_app = Some(app);
-    run_multi_window_with_config(
-        mw_config,
-        move |_id: unbound_platform::WindowId, _cfg: &WindowConfig| {
-            primary_app.take().unwrap_or_else(|| fallback_app.clone())
-        },
-    )
-    .map_err(|err| InstallerError::System {
+    run_windowed(app, window_config).map_err(|err| InstallerError::System {
         operation: "run_visual_scene_gui".to_owned(),
         detail: err.to_string(),
     })?;
