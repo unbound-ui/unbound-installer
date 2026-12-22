@@ -16,6 +16,10 @@ unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = 
 unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
 unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
 unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
+unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
+
+[build-dependencies]
+unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }
 
 [dev-dependencies]
 unbound-headless = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "041a7d3bd659c41ea1727f67844765d94cdf0c8f" }

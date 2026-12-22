@@ -7,7 +7,7 @@
 
 use unbound_app::{AppContext, AppEvent, DirtyFlags, EventOutcome, ViewBuilder};
 
-use crate::i18n::Language;
+use crate::i18n::Locale;
 use crate::view_model::{WizardPage, WizardViewModel};
 
 /// 自定义向导步骤页的声明元数据。
@@ -51,7 +51,7 @@ pub trait WizardExtension: Send + Sync {
         &self,
         page: WizardPage,
         vm: &WizardViewModel,
-        lang: Language,
+        lang: Locale,
         ui: &mut ViewBuilder<'_>,
     ) -> bool {
         let _ = (page, vm, lang, ui);
@@ -63,7 +63,7 @@ pub trait WizardExtension: Send + Sync {
         &self,
         page_id: &str,
         vm: &WizardViewModel,
-        lang: Language,
+        lang: Locale,
         ui: &mut ViewBuilder<'_>,
     ) {
         let _ = (page_id, vm, lang, ui);

@@ -50,7 +50,7 @@ use crate::editorial_theme::{
     danger_cta_patch, editorial_surface_colors, primary_cta_patch,
 };
 use crate::extension::WizardExtension;
-use crate::i18n::{Language, UiStrings};
+use crate::i18n::{Locale, UiStrings, detect_system_locale};
 use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};
 
 /// 向导默认逻辑窗口宽度（像素）。
@@ -271,7 +271,7 @@ pub struct InstallerState {
     /// 当前生效主题（Light Ivory / Dark Noir，随系统主题事件实时同步）。
     current_theme: ThemeKind,
     /// 当前界面显示语言。
-    language: Language,
+    language: Locale,
     /// 标题栏语言切换下拉菜单状态。
     lang_menu: ContextMenuState,
     /// 可选的内嵌应用 PNG 图标原始字节（用于左侧舞台徽章）。
@@ -301,14 +301,14 @@ impl InstallerState {
 
     /// 返回当前界面语言。
     #[must_use]
-    pub const fn language(&self) -> Language {
+    pub const fn language(&self) -> Locale {
         self.language
     }
 
     /// 切换当前界面语言，并同步更新 `unbound-ui` 框架全局语种。
-    pub fn set_language(&mut self, language: Language) {
+    pub fn set_language(&mut self, language: Locale) {
         self.language = language;
-        unbound_widgets::set_global_locale(language.to_unbound_locale());
+        unbound_widgets::set_global_locale(language);
     }
 
     /// 返回当前记录的退出码快照。
@@ -347,7 +347,7 @@ pub struct InstallerApp {
     /// 初始向导视图模型模板（在 `init` 中克隆移入状态）。
     initial_vm: WizardViewModel,
     /// 初始界面语言（默认自动探测系统语言）。
-    initial_language: Language,
+    initial_language: Locale,
     /// 后台安装执行器。
     worker: InstallWorkerFn,
     /// 可选的作用域默认目录解析器。
@@ -372,14 +372,14 @@ impl InstallerApp {
     /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
-        Self::new_with_language(config, Language::detect_system())
+        Self::new_with_language(config, detect_system_locale())
     }
 
     /// 使用已探测的初始语言构造向导应用实例，避免与 `run_installer_gui` 重复探测系统语言。
     #[must_use]
     fn new_with_language(
         config: GuiLaunchConfig,
-        initial_language: Language,
+        initial_language: Locale,
     ) -> (Self, Arc<Mutex<ExitCode>>) {
         let default_sys = if config.system.is_none() {
             Some(unbound_installer_win::default_system_adapter())
@@ -428,7 +428,7 @@ impl InstallerApp {
     pub(crate) fn from_view_model(
         vm: WizardViewModel,
         worker: InstallWorkerFn,
-        initial_language: Language,
+        initial_language: Locale,
     ) -> (Self, Arc<Mutex<ExitCode>>) {
         let shared_exit_code = Arc::new(Mutex::new(ExitCode::Success));
         let app = Self {
@@ -462,7 +462,7 @@ impl InstallerApp {
 
     /// 指定初始界面语言（链式构造，便于无头测试固定语言断言）。
     #[must_use]
-    pub const fn with_language(mut self, language: Language) -> Self {
+    pub const fn with_language(mut self, language: Locale) -> Self {
         self.initial_language = language;
         self
     }
@@ -710,7 +710,7 @@ impl InstallerApp {
     /// 渲染欢迎页（零卡片包裹，以编辑感标题、极细分割线规格表与克制状态提示呈现）。
     fn view_welcome(
         state: &InstallerState,
-        lang: Language,
+        lang: Locale,
         s: &UiStrings,
         colors: EditorialSurfaceColors,
         ui: &mut ViewBuilder<'_>,
@@ -722,14 +722,14 @@ impl InstallerApp {
             .theme
             .welcome_title
             .clone()
-            .filter(|_| lang == Language::En)
+            .filter(|_| lang == Locale::EnUs)
             .unwrap_or_else(|| s.welcome_title(&app.name));
         let welcome_subtitle = vm
             .manifest()
             .theme
             .welcome_subtitle
             .clone()
-            .filter(|_| lang == Language::En)
+            .filter(|_| lang == Locale::EnUs)
             .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
         let estimated_size = format_bytes(vm.estimated_size_bytes());
         let scope_label = match vm.scope() {
@@ -816,11 +816,7 @@ impl InstallerApp {
                 ExistingInstallState::UpgradeAvailable {
                     current, target, ..
                 } => {
-                    let msg = s.upgrade_available_message(
-                        lang,
-                        &current.to_string(),
-                        &target.to_string(),
-                    );
+                    let msg = s.fmt_upgrade_available_message(current, target);
                     editorial_notice(
                         v,
                         1105,
@@ -832,7 +828,7 @@ impl InstallerApp {
                     );
                 }
                 ExistingInstallState::SameVersion { version, .. } => {
-                    let msg = s.same_version_message(lang, &version.to_string());
+                    let msg = s.fmt_same_version_message(version);
                     editorial_notice(
                         v,
                         1106,
@@ -846,11 +842,7 @@ impl InstallerApp {
                 ExistingInstallState::DowngradeDetected {
                     current, target, ..
                 } => {
-                    let msg = s.downgrade_detected_message(
-                        lang,
-                        &current.to_string(),
-                        &target.to_string(),
-                    );
+                    let msg = s.fmt_downgrade_detected_message(current, target);
                     editorial_notice(
                         v,
                         1107,
@@ -1409,9 +1401,7 @@ impl InstallerApp {
                 if let Some(b) = breakdown
                     && b.skipped_entries > 0
                 {
-                    let partial_msg = s
-                        .uninstall_size_partial_note
-                        .replace("{count}", &b.skipped_entries.to_string());
+                    let partial_msg = s.fmt_uninstall_size_partial_note(b.skipped_entries);
                     editorial_text_wrapped(col, 1467, &partial_msg, 11.5, 400, colors.ink_3);
                 }
 
@@ -1502,7 +1492,6 @@ impl InstallerApp {
     /// 渲染安装完成页（翠绿细线完成提示条 + 安装结果规格行 + 启动复选框）。
     fn view_complete(
         vm: &WizardViewModel,
-        lang: Language,
         s: &UiStrings,
         colors: EditorialSurfaceColors,
         ui: &mut ViewBuilder<'_>,
@@ -1512,20 +1501,18 @@ impl InstallerApp {
             Some(outcome) => {
                 let dir_str = outcome.install_dir.display().to_string();
                 match outcome.action {
-                    InstallAction::Uninstall => s.complete_summary_uninstall(lang, app_name),
-                    InstallAction::Repair => s.complete_summary_repair(lang, app_name, &dir_str),
-                    InstallAction::Modify => s.complete_summary_modify(lang, app_name, &dir_str),
-                    InstallAction::Upgrade => s.complete_summary_upgrade(
-                        lang,
+                    InstallAction::Uninstall => s.fmt_complete_summary_uninstall(app_name),
+                    InstallAction::Repair => s.fmt_complete_summary_repair(app_name, &dir_str),
+                    InstallAction::Modify => s.fmt_complete_summary_modify(app_name, &dir_str),
+                    InstallAction::Upgrade => s.fmt_complete_summary_upgrade(
                         app_name,
-                        &vm.manifest().app.version,
                         &dir_str,
+                        &vm.manifest().app.version,
                     ),
-                    InstallAction::Install => s.complete_summary_install(
-                        lang,
+                    InstallAction::Install => s.fmt_complete_summary_install(
                         app_name,
-                        &vm.manifest().app.version,
                         &dir_str,
+                        &vm.manifest().app.version,
                     ),
                 }
             }
@@ -1824,7 +1811,7 @@ impl Application for InstallerApp {
 
     fn init(&mut self, ctx: &mut AppContext) -> Self::State {
         let vm = self.initial_vm.clone();
-        ctx.set_locale_enum(self.initial_language.to_unbound_locale());
+        ctx.set_locale_enum(self.initial_language);
         Self::apply_manifest_theme(vm.manifest(), ctx);
         // 默认禁止向业务下拉菜单注入「Inspect Element」，开发者仍可通过热键或设置 `UNBOUND_DEVTOOLS` 开启。
         let devtools_policy = if std::env::var_os("UNBOUND_DEVTOOLS").is_some() {
@@ -1871,9 +1858,9 @@ impl Application for InstallerApp {
     ) -> EventOutcome {
         // 检查标题栏语言菜单项激活事件。
         if let Some(idx) = ctx.take_context_menu_activated(keys::MENU_LANGUAGE) {
-            if let Some(&lang) = Language::all().get(idx) {
+            if let Some(&lang) = Locale::ALL.as_slice().get(idx) {
                 state.set_language(lang);
-                ctx.set_locale_enum(lang.to_unbound_locale());
+                ctx.set_locale_enum(lang);
             }
             state.lang_menu.close(ContextClose::Selection);
             return EventOutcome::new(DirtyFlags::PAINT);
@@ -1911,7 +1898,7 @@ impl Application for InstallerApp {
                 path,
             } => {
                 if let Some(&idx) = path.first()
-                    && let Some(&lang) = Language::all().get(idx)
+                    && let Some(&lang) = Locale::ALL.as_slice().get(idx)
                 {
                     state.set_language(lang);
                 }
@@ -1946,7 +1933,7 @@ impl Application for InstallerApp {
     fn view(&mut self, state: &Self::State, view: &mut ViewBuilder<'_>) {
         let vm = &state.vm;
         let lang = state.language;
-        let s = lang.strings();
+        let s = &UiStrings::for_locale(lang);
         let colors = editorial_surface_colors(
             state.current_theme,
             vm.manifest().theme.accent_color.as_deref(),
@@ -2043,7 +2030,7 @@ impl Application for InstallerApp {
                             Self::view_uninstall_confirm(vm, s, colors, body)
                         }
                         WizardPage::Installing => Self::view_installing(vm, s, colors, body),
-                        WizardPage::Complete => Self::view_complete(vm, lang, s, colors, body),
+                        WizardPage::Complete => Self::view_complete(vm, s, colors, body),
                         WizardPage::Error => Self::view_error(vm, s, colors, body),
                     }
                 });
@@ -2091,7 +2078,8 @@ impl Application for InstallerApp {
         });
 
         // 3. 语言切换下拉菜单浮层。
-        let lang_items: Vec<MenuItem> = Language::all()
+        let lang_items: Vec<MenuItem> = Locale::ALL
+            .as_slice()
             .iter()
             .map(|&item| MenuItem::radio(item.display_name(), item == lang))
             .collect();
@@ -2119,7 +2107,7 @@ impl InstallerApp {
                 let queue = Arc::clone(&self.queue);
                 let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
-                    .title(state.language.strings().destination_heading)
+                    .title(UiStrings::for_locale(state.language).destination_heading)
                     .initial_dir(initial);
                 pick_folder_async(cfg, move |picked| {
                     if let Some(path) = picked {
@@ -2529,8 +2517,8 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     // 启用进程内标准输出与日志捕获，使无控制台 GUI 安装器可通过 F12 DevTools Console 查看完整诊断日志。
     let _ = install_console_capture(ConsoleCaptureConfig::default());
 
-    let lang = Language::detect_system();
-    let title = lang.strings().window_title(&config.manifest.app.name);
+    let lang = detect_system_locale();
+    let title = UiStrings::for_locale(lang).window_title(&config.manifest.app.name);
     let use_mica = config.manifest.theme.use_mica;
     let splash_cfg = config.splash.clone();
     let icon_png = config.manifest.theme.icon_png_bytes().ok().flatten();
@@ -2781,7 +2769,7 @@ mod tests {
             },
         );
         let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
-        let app = app.with_language(Language::En);
+        let app = app.with_language(Locale::EnUs);
 
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
@@ -2875,7 +2863,7 @@ mod tests {
         });
 
         let (app, _exit) = InstallerApp::new(cfg);
-        let app = app.with_language(Language::ZhCn);
+        let app = app.with_language(Locale::ZhCn);
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
@@ -3086,12 +3074,12 @@ mod tests {
             test_manifest(false, ThemeSpec::default()),
             noop_worker(),
         ));
-        let app = app.with_language(Language::En);
+        let app = app.with_language(Locale::EnUs);
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        assert_eq!(harness.runtime().state().language(), Language::En);
+        assert_eq!(harness.runtime().state().language(), Locale::EnUs);
 
         // 点击标题栏语言地球按钮弹出菜单。
         click_widget(&mut harness, keys::BTN_LANGUAGE);
@@ -3104,7 +3092,7 @@ mod tests {
             path: vec![1],
         });
         let _ = harness.step_frame(1.0 / 60.0);
-        assert_eq!(harness.runtime().state().language(), Language::ZhCn);
+        assert_eq!(harness.runtime().state().language(), Locale::ZhCn);
         assert!(!harness.runtime().state().lang_menu.is_open());
 
         // 再次打开后通过 OverlayDismissed 关闭。
@@ -3167,7 +3155,7 @@ mod tests {
             &self,
             page: WizardPage,
             _vm: &WizardViewModel,
-            _lang: Language,
+            _lang: Locale,
             ui: &mut ViewBuilder<'_>,
         ) -> bool {
             if page == WizardPage::Welcome {
@@ -3182,7 +3170,7 @@ mod tests {
             &self,
             page_id: &str,
             _vm: &WizardViewModel,
-            _lang: Language,
+            _lang: Locale,
             ui: &mut ViewBuilder<'_>,
         ) {
             if page_id == "activation" {
@@ -3275,7 +3263,7 @@ mod tests {
         };
 
         let (app, _exit_code) = InstallerApp::new(cfg);
-        let app = app.with_language(Language::En);
+        let app = app.with_language(Locale::EnUs);
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         harness.runtime_mut().enable_debug_sanitizers(true);
@@ -3379,7 +3367,7 @@ mod tests {
         let cfg = test_config(manifest, noop_worker());
         let (app, _) = InstallerApp::new(cfg);
         let mut harness = HeadlessTestHarness::new(
-            app.with_language(Language::En),
+            app.with_language(Locale::EnUs),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );
@@ -3450,7 +3438,7 @@ mod tests {
         let (app, _) = InstallerApp::new(cfg);
         let app_handle = app.clone();
         let mut harness = HeadlessTestHarness::new(
-            app.with_language(Language::En),
+            app.with_language(Locale::EnUs),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );
@@ -3531,7 +3519,7 @@ mod tests {
             },
         ];
 
-        for &lang in Language::all() {
+        for &lang in Locale::ALL.as_slice() {
             let cfg = test_config(manifest.clone(), noop_worker());
             let (app, _) = InstallerApp::new(cfg);
             let mut harness = HeadlessTestHarness::new(
@@ -3663,7 +3651,7 @@ mod tests {
         let cfg = test_config(manifest, noop_worker());
         let (app, _) = InstallerApp::new(cfg);
         let mut harness = HeadlessTestHarness::new(
-            app.with_language(Language::En),
+            app.with_language(Locale::EnUs),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );
@@ -3744,7 +3732,7 @@ mod tests {
 
         let (app_checked, _) = InstallerApp::new(cfg_checked);
         let mut harness = HeadlessTestHarness::new(
-            app_checked.with_language(Language::En),
+            app_checked.with_language(Locale::EnUs),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );
@@ -3808,7 +3796,7 @@ mod tests {
 
         let (app_unchecked, _) = InstallerApp::new(cfg_unchecked);
         let mut harness2 = HeadlessTestHarness::new(
-            app_unchecked.with_language(Language::En),
+            app_unchecked.with_language(Locale::EnUs),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );
@@ -3861,7 +3849,7 @@ mod tests {
             let manifest = test_manifest(true, theme);
             let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
             let mut harness = HeadlessTestHarness::new(
-                app.with_language(Language::ZhCn),
+                app.with_language(Locale::ZhCn),
                 DEFAULT_WINDOW_WIDTH,
                 DEFAULT_WINDOW_HEIGHT,
             );
@@ -3912,7 +3900,7 @@ mod tests {
         let manifest = test_manifest(true, ThemeSpec::default());
         let (app, _exit) = InstallerApp::new(test_config(manifest, noop_worker()));
         let mut harness = HeadlessTestHarness::new(
-            app.with_language(Language::ZhCn),
+            app.with_language(Locale::ZhCn),
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
         );

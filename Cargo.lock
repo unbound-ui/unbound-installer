@@ -2428,6 +2428,8 @@ dependencies = [
  "unbound-app",
  "unbound-asset",
  "unbound-headless",
+ "unbound-i18n",
+ "unbound-i18n-codegen",
  "unbound-icons",
  "unbound-installer-core",
  "unbound-installer-win",
