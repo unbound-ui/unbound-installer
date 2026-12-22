@@ -245,7 +245,7 @@ pub struct GuiLaunchConfig {
     pub uninstall_size_scanner: Option<UninstallSizeScannerFn>,
     /// 可选的 L2 向导扩展（覆写内置页或插入自定义步骤页）。
     pub extension: Option<Arc<dyn WizardExtension>>,
-    /// 可选的启动画面配置；为 `None` 时默认启用 `SplashConfig::default()`。
+    /// 可选的启动画面配置；为 `None` 时默认禁用启动画面，零延迟直出首帧。
     pub splash: Option<SplashConfig>,
     /// 可选的平台系统适配器（用于解析平台原生根目录与旧收据快捷方式状态）；未传入时回落到默认平台适配器。
     pub system: Option<Arc<dyn SystemAdapter>>,
@@ -360,6 +360,8 @@ pub struct InstallerApp {
     extension: Option<Arc<dyn WizardExtension>>,
     /// 缓存的应用图标资产句柄（首帧申请一次并跨帧复用，避免逐帧重建导致图片无法就绪）。
     cached_icon_asset: Option<AssetId>,
+    /// 预解码的应用 PNG 图标原始字节（`None` 表示尚未解码，将在 `init` 中兜底解码）。
+    predecoded_icon_png: Option<Option<Vec<u8>>>,
     /// 跨线程事件缓冲队列（由 `AppEventSender::send_custom` 唤醒排空）。
     queue: Arc<Mutex<VecDeque<WorkerMessage>>>,
     /// 与外部启动入口共享的最终退出码。
@@ -370,6 +372,15 @@ impl InstallerApp {
     /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
+        Self::new_with_language(config, Language::detect_system())
+    }
+
+    /// 使用已探测的初始语言构造向导应用实例，避免与 `run_installer_gui` 重复探测系统语言。
+    #[must_use]
+    fn new_with_language(
+        config: GuiLaunchConfig,
+        initial_language: Language,
+    ) -> (Self, Arc<Mutex<ExitCode>>) {
         let default_sys = if config.system.is_none() {
             Some(unbound_installer_win::default_system_adapter())
         } else {
@@ -398,13 +409,14 @@ impl InstallerApp {
         let shared_exit_code = Arc::new(Mutex::new(ExitCode::Cancelled));
         let app = Self {
             initial_vm: vm,
-            initial_language: Language::detect_system(),
+            initial_language,
             worker: config.worker,
             default_dir_resolver: config.default_dir_resolver,
             on_launch_app: config.on_launch_app,
             uninstall_size_scanner: config.uninstall_size_scanner,
             extension: config.extension,
             cached_icon_asset: None,
+            predecoded_icon_png: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             shared_exit_code: Arc::clone(&shared_exit_code),
         };
@@ -428,10 +440,18 @@ impl InstallerApp {
             uninstall_size_scanner: None,
             extension: None,
             cached_icon_asset: None,
+            predecoded_icon_png: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             shared_exit_code: Arc::clone(&shared_exit_code),
         };
         (app, shared_exit_code)
+    }
+
+    /// 注入已预解码的应用 PNG 图标原始字节，避免在 `init` 中重复 Base64 解码。
+    #[must_use]
+    fn with_predecoded_icon_png(mut self, icon_png: Option<Vec<u8>>) -> Self {
+        self.predecoded_icon_png = Some(icon_png);
+        self
     }
 
     /// 返回当前已缓存的应用图标资产句柄（供无头测试验证资产未逐帧重复申请）。
@@ -1813,7 +1833,10 @@ impl Application for InstallerApp {
             DevToolsPolicy::HotkeyOnly
         };
         ctx.set_devtools_policy(devtools_policy);
-        let app_icon_png = Self::extract_manifest_icon_png(vm.manifest());
+        let app_icon_png = match self.predecoded_icon_png.clone() {
+            Some(predecoded) => predecoded,
+            None => Self::extract_manifest_icon_png(vm.manifest()),
+        };
 
         let initial_dir = vm.install_dir().display().to_string();
         ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, initial_dir.clone());
@@ -2500,7 +2523,8 @@ pub fn parse_hex_accent(hex: &str) -> Option<Color> {
 
 /// 启动静谧剧场（Editorial Noir / Ivory）图形安装向导窗口并阻塞直到用户关闭窗口，返回标准化退出码。
 ///
-/// 通过 `unbound-app` 多窗口协调器启动，自动启用自定义应用图标、自由调整窗口尺寸与原生单窗口同宿启动画面。
+/// 通过 `unbound-app` 单窗口运行器启动，自动启用自定义应用图标；默认禁用启动画面以零延迟直出首帧，
+/// 仅在显式配置 `config.splash` 时启用。
 pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     // 启用进程内标准输出与日志捕获，使无控制台 GUI 安装器可通过 F12 DevTools Console 查看完整诊断日志。
     let _ = install_console_capture(ConsoleCaptureConfig::default());
@@ -2508,17 +2532,14 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     let lang = Language::detect_system();
     let title = lang.strings().window_title(&config.manifest.app.name);
     let use_mica = config.manifest.theme.use_mica;
-    let splash_cfg = config.splash.clone().unwrap_or_default();
-    let window_icon = config
-        .manifest
-        .theme
-        .icon_png_bytes()
-        .ok()
-        .flatten()
-        .and_then(|bytes| AppIcon::from_png_bytes(&bytes).ok());
+    let splash_cfg = config.splash.clone();
+    let icon_png = config.manifest.theme.icon_png_bytes().ok().flatten();
+    let window_icon = icon_png
+        .as_deref()
+        .and_then(|bytes| AppIcon::from_png_bytes(bytes).ok());
 
-    let (app, exit_code) = InstallerApp::new(config);
-    let app = app.with_language(lang);
+    let (app, exit_code) = InstallerApp::new_with_language(config, lang);
+    let app = app.with_predecoded_icon_png(icon_png);
 
     let initial_dark = system_prefers_dark_mode().unwrap_or(false);
     let window_config = WindowConfig {
@@ -2546,7 +2567,9 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     if let Some(icon) = window_icon {
         runner = runner.with_app_icon(icon);
     }
-    if splash_cfg.enabled {
+    if let Some(splash_cfg) = splash_cfg
+        && splash_cfg.enabled
+    {
         let policy = runner.runtime().motion_policy();
         runner = runner.with_splash_controller(SplashController::new(
             splash_cfg,

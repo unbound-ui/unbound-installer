@@ -254,19 +254,19 @@ impl InstallerRuntime {
 
         // GUI 模式从安装目录内直接启动卸载时，复制到 %TEMP% 拉起 UninstallRelay 接力进程并立即退出，
         // 彻底避免运行中自身锁定 <install_dir>\uninstall.exe 与 <install_dir>。
+        let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
         if !args.silent
             && args.uninstall_relay.is_none()
-            && let Some(install_dir) = detect_uninstall_launch(args, sys.as_ref())
+            && let Some(install_dir) = &uninstall_receipt_dir
             && let Ok(current_exe) = sys.current_executable()
-            && unbound_installer_core::traits::path_is_within(&current_exe, &install_dir)
+            && unbound_installer_core::traits::path_is_within(&current_exe, install_dir)
         {
-            spawn_gui_uninstall_relay(args, sys.as_ref(), &current_exe, &install_dir)?;
+            spawn_gui_uninstall_relay(args, sys.as_ref(), &current_exe, install_dir)?;
             return Ok(ExitCode::Success);
         }
 
-        let package_path = resolve_package_path(args, sys.as_ref())?;
         let (manifest, payload, fallback_dir) =
-            load_runtime_context(package_path.as_deref(), args, sys.as_ref())?;
+            load_runtime_context_from_args(args, sys.as_ref())?;
 
         let result = if args.silent {
             run_silent(
@@ -275,6 +275,7 @@ impl InstallerRuntime {
                 manifest,
                 payload.as_deref(),
                 fallback_dir,
+                uninstall_receipt_dir,
                 &self.custom_steps,
             )
         } else if let Some(custom_runner) = &self.gui_runner {
@@ -284,6 +285,7 @@ impl InstallerRuntime {
                 manifest,
                 payload,
                 fallback_dir,
+                uninstall_receipt_dir,
                 self.custom_steps.clone(),
             )?;
             custom_runner(launch_ctx)
@@ -296,6 +298,7 @@ impl InstallerRuntime {
                     manifest,
                     payload,
                     fallback_dir,
+                    uninstall_receipt_dir,
                     self.custom_steps.clone(),
                     self.wizard_extension.clone(),
                     self.splash.clone(),
@@ -438,6 +441,43 @@ fn load_runtime_context(
     };
     let manifest = manifest_from_receipt(&receipt);
     Ok((manifest, None, Some(receipt.install_dir)))
+}
+
+/// 合并包路径探测与内嵌载荷打开：优先 `--package`，其次仅单次打开当前可执行文件探测 `UPKG` 载荷。
+fn load_runtime_context_from_args(
+    args: &RuntimeCliArgs,
+    sys: &dyn SystemAdapter,
+) -> Result<(
+    InstallerManifest,
+    Option<Arc<UpkgPayloadSource>>,
+    Option<PathBuf>,
+)> {
+    if args.artifacts.is_some() {
+        return load_runtime_context(None, args, sys);
+    }
+
+    if let Some(package) = &args.package {
+        return load_runtime_context(Some(package.as_path()), args, sys);
+    }
+
+    let current_exe = sys.current_executable().ok();
+    if let Some(exe_path) = &current_exe
+        && let Ok(Some(source)) = UpkgPayloadSource::try_from_path(exe_path)
+    {
+        let manifest = source.manifest()?;
+        return Ok((manifest, Some(Arc::new(source)), None));
+    }
+
+    let is_uninst_exe = current_exe
+        .as_deref()
+        .is_some_and(is_uninstaller_executable);
+    if args.action == Some(InstallAction::Uninstall) || is_uninst_exe {
+        return load_runtime_context(None, args, sys);
+    }
+
+    Err(InstallerError::InvalidArguments(
+        "no embedded UPKG payload found in executable; pass --package <FILE>".to_owned(),
+    ))
 }
 
 /// 解析无载荷卸载场景下的收据查找目录（优先 `--dir`，其次当前可执行文件所在目录）。
@@ -1216,8 +1256,8 @@ fn build_silent_install_request(
     sys: &dyn SystemAdapter,
     manifest: InstallerManifest,
     fallback_dir: Option<PathBuf>,
+    uninstall_receipt_dir: Option<PathBuf>,
 ) -> Result<InstallRequest> {
-    let uninstall_receipt_dir = detect_uninstall_launch(args, sys);
     let action = args.action.unwrap_or_else(|| {
         if uninstall_receipt_dir.is_some() {
             InstallAction::Uninstall
@@ -1289,9 +1329,16 @@ fn run_silent(
     manifest: InstallerManifest,
     payload: Option<&UpkgPayloadSource>,
     fallback_dir: Option<PathBuf>,
+    uninstall_receipt_dir: Option<PathBuf>,
     custom_steps: &[Arc<dyn CustomStep>],
 ) -> Result<ExitCode> {
-    let request = build_silent_install_request(args, sys, manifest, fallback_dir)?;
+    let request = build_silent_install_request(
+        args,
+        sys,
+        manifest,
+        fallback_dir,
+        uninstall_receipt_dir,
+    )?;
 
     let logger = LogSink::new(args.log.as_deref())?;
     let engine = InstallEngine::new(sys).with_custom_steps(custom_steps.to_vec());
@@ -1324,10 +1371,10 @@ fn build_launch_context(
     manifest: InstallerManifest,
     payload: Option<Arc<UpkgPayloadSource>>,
     fallback_dir: Option<PathBuf>,
+    uninstall_receipt_dir: Option<PathBuf>,
     custom_steps: Vec<Arc<dyn CustomStep>>,
 ) -> Result<RuntimeLaunchContext> {
     let engine = InstallEngine::new(sys.as_ref());
-    let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
     let initial_scope = args.scope.unwrap_or(manifest.install.default_scope);
     let dir_override = args
         .dir
@@ -1376,12 +1423,14 @@ pub fn prepare_gui_launch_config(
     payload: Option<Arc<UpkgPayloadSource>>,
     fallback_dir: Option<PathBuf>,
 ) -> Result<GuiLaunchConfig> {
+    let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
     prepare_gui_launch_config_with_options(
         args,
         sys,
         manifest,
         payload,
         fallback_dir,
+        uninstall_receipt_dir,
         Vec::new(),
         None,
         None,
@@ -1400,11 +1449,20 @@ fn prepare_gui_launch_config_with_options(
     manifest: InstallerManifest,
     payload: Option<Arc<UpkgPayloadSource>>,
     fallback_dir: Option<PathBuf>,
+    uninstall_receipt_dir: Option<PathBuf>,
     custom_steps: Vec<Arc<dyn CustomStep>>,
     extension: Option<Arc<dyn WizardExtension>>,
     splash: Option<SplashConfig>,
 ) -> Result<GuiLaunchConfig> {
-    let ctx = build_launch_context(args, sys, manifest, payload, fallback_dir, custom_steps)?;
+    let ctx = build_launch_context(
+        args,
+        sys,
+        manifest,
+        payload,
+        fallback_dir,
+        uninstall_receipt_dir,
+        custom_steps,
+    )?;
 
     let log_path = ctx.args.log.clone();
     let sys_worker = Arc::clone(&ctx.sys);
