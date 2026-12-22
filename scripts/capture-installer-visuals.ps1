@@ -12,6 +12,7 @@ param(
     [string]$BoardId = $env:VISUAL_BOARD_ID,
     [string]$BoardName = $env:VISUAL_BOARD_NAME,
     [string]$Lang = "zh-cn",
+    [string]$ThemesCsv = $env:VISUAL_THEMES,
     [int]$WindowTimeoutMs = 35000,
     [int]$SettleMs = 2000
 )
@@ -35,6 +36,19 @@ $Scenes = if ($ScenesByBoard.ContainsKey($BoardId)) {
     $ScenesByBoard[$BoardId]
 } else {
     @("welcome", "maintenance", "license", "options", "uninstall-confirm", "installing", "complete", "error")
+}
+
+$Themes = @()
+if (-not [string]::IsNullOrWhiteSpace($ThemesCsv)) {
+    foreach ($part in ($ThemesCsv -split ",")) {
+        $norm = $part.Trim().ToLowerInvariant()
+        if ($norm -and ($Themes -notcontains $norm)) {
+            $Themes += $norm
+        }
+    }
+}
+if ($Themes.Count -eq 0) {
+    $Themes = @("light", "dark")
 }
 
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
@@ -181,10 +195,11 @@ $Media = [System.Collections.Generic.List[object]]::new()
 $Steps = [System.Collections.Generic.List[object]]::new()
 
 foreach ($scene in $Scenes) {
-    $stepName = "${scene}_default"
+  foreach ($theme in $Themes) {
+    $stepName = "${scene}_${theme}"
     $outPath = Join-Path $OutputDir "$stepName.png"
-    $stdoutLog = Join-Path $OutputDir "app-$scene.stdout.log"
-    $stderrLog = Join-Path $OutputDir "app-$scene.stderr.log"
+    $stdoutLog = Join-Path $OutputDir "app-${scene}-${theme}.stdout.log"
+    $stderrLog = Join-Path $OutputDir "app-${scene}-${theme}.stderr.log"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = $null
     $stepStatus = "ok"
@@ -194,12 +209,13 @@ foreach ($scene in $Scenes) {
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $AppBin
         $psi.WorkingDirectory = (Split-Path -Parent $AppBin)
-        $psi.Arguments = "--visual-scene $scene --visual-lang $Lang"
+        $psi.Arguments = "--visual-scene $scene --visual-lang $Lang --visual-theme $theme"
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.EnvironmentVariables["RUST_LOG"] = "info"
         $psi.EnvironmentVariables["RUST_BACKTRACE"] = "1"
+        $psi.EnvironmentVariables["UNBOUND_THEME"] = $theme
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
@@ -289,6 +305,7 @@ foreach ($scene in $Scenes) {
         duration_ms = [int64]$sw.ElapsedMilliseconds
         actions     = @()
     })
+  }
 }
 
 $Report = [ordered]@{

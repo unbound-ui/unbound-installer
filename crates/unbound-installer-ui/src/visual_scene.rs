@@ -58,8 +58,21 @@ pub fn parse_visual_language(raw: Option<&str>) -> Language {
     }
 }
 
+/// 解析命令行 `--visual-theme` 或环境变量 `UNBOUND_THEME` 为 [`ThemePreference`]（缺省回落至浅色）。
+#[must_use]
+pub fn parse_visual_theme(raw: Option<&str>) -> ThemePreference {
+    let env_val = std::env::var("UNBOUND_THEME").ok();
+    let effective = raw.or(env_val.as_deref());
+    match effective.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("dark") => ThemePreference::Dark,
+        Some("system") => ThemePreference::System,
+        Some("light") | None => ThemePreference::Light,
+        _ => ThemePreference::Light,
+    }
+}
+
 /// 构造用于视觉采图的丰富示例安装清单（含许可协议、快捷方式与多级组件树）。
-fn demo_visual_manifest() -> InstallerManifest {
+fn demo_visual_manifest(theme_mode: ThemePreference) -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
         app: AppMetadata {
@@ -102,7 +115,7 @@ fn demo_visual_manifest() -> InstallerManifest {
             ..InstallConfig::default()
         },
         theme: ThemeSpec {
-            mode: ThemePreference::Light,
+            mode: theme_mode,
             accent_color: Some("#4F46E5".to_owned()),
             use_mica: false,
             welcome_title: None,
@@ -192,6 +205,7 @@ fn demo_visual_manifest() -> InstallerManifest {
 pub fn build_visual_scene_app(
     scene: &str,
     lang_code: Option<&str>,
+    theme_mode: Option<&str>,
 ) -> Result<(InstallerApp, Arc<Mutex<ExitCode>>, Language, String)> {
     let page = parse_visual_scene(scene).ok_or_else(|| {
         InstallerError::InvalidArguments(format!(
@@ -199,7 +213,8 @@ pub fn build_visual_scene_app(
         ))
     })?;
     let lang = parse_visual_language(lang_code);
-    let manifest = demo_visual_manifest();
+    let theme = parse_visual_theme(theme_mode);
+    let manifest = demo_visual_manifest(theme);
     let default_dir = PathBuf::from("C:\\Users\\Demo\\AppData\\Local\\Programs\\Unbound Studio");
 
     let existing_state = match page {
@@ -323,9 +338,13 @@ pub fn build_visual_scene_app(
 }
 
 /// 启动无副作用的视觉回归预览窗口（禁用启动画面淡出与 Mica 透明材质以确保软光栅首帧清晰）。
-pub fn run_visual_scene_gui(scene: &str, lang_code: Option<&str>) -> Result<ExitCode> {
+pub fn run_visual_scene_gui(
+    scene: &str,
+    lang_code: Option<&str>,
+    theme_mode: Option<&str>,
+) -> Result<ExitCode> {
     let _ = install_console_capture(ConsoleCaptureConfig::default());
-    let (app, exit_code, _lang, title) = build_visual_scene_app(scene, lang_code)?;
+    let (app, exit_code, _lang, title) = build_visual_scene_app(scene, lang_code, theme_mode)?;
 
     let window_config = WindowConfig {
         title,
@@ -370,19 +389,22 @@ mod tests {
             ("error", WizardPage::Error),
         ];
 
-        for (name, expected_page) in scenes {
-            let (app, _exit, lang, _title) =
-                build_visual_scene_app(name, Some("zh-cn")).expect("scene should build");
-            assert_eq!(lang, Language::ZhCn);
-            let mut harness =
-                HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-            harness.runtime_mut().enable_debug_sanitizers(true);
-            let _ = harness.step_frame(1.0 / 60.0);
-            assert_eq!(
-                harness.runtime().state().view_model().page(),
-                expected_page,
-                "scene {name} should start on {expected_page:?}"
-            );
+        for theme_arg in ["light", "dark"] {
+            for (name, expected_page) in scenes {
+                let (app, _exit, lang, _title) =
+                    build_visual_scene_app(name, Some("zh-cn"), Some(theme_arg))
+                        .expect("scene should build");
+                assert_eq!(lang, Language::ZhCn);
+                let mut harness =
+                    HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+                harness.runtime_mut().enable_debug_sanitizers(true);
+                let _ = harness.step_frame(1.0 / 60.0);
+                assert_eq!(
+                    harness.runtime().state().view_model().page(),
+                    expected_page,
+                    "scene {name} ({theme_arg}) should start on {expected_page:?}"
+                );
+            }
         }
     }
 }

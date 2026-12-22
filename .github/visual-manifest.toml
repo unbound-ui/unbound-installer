@@ -31,6 +31,8 @@ schema_version = 2
 
 # 显式目标平台列表（安装器当前仅交付 Windows x64 预编译包）。
 platforms = ["windows"]
+# 双主题实况采图列表（画廊自动按浅色 / 深色并排对照渲染）。
+themes = ["light", "dark"]
 
 # 触发服务端 PR 视觉证据门禁的路径模式（POSIX glob，支持 `**` 跨目录匹配）。
 ui_paths = [
@@ -98,7 +100,8 @@ description = "展示应用名称、版本、发布者、简介及既有安装�
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "默认欢迎页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "欢迎页浅色（Ivory）终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "欢迎页深色（Noir）终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -110,7 +113,8 @@ description = "检测到已安装版本时提供升级、修复、修改与卸�
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "维护模式选项终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "维护模式页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "维护模式页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -122,7 +126,8 @@ description = "展示许可协议正文与同意确认复选框"
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "许可协议页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "许可协议页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "许可协议页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -134,7 +139,8 @@ description = "安装范围、目标目录、快捷方式、PATH 与可选组件
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "路径与组件选项页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "安装选项页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "安装选项页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = [
   { id = "wizard-navigation", description = "欢迎页经许可协议流转至安装选项页录屏", media = "mp4", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
@@ -148,7 +154,8 @@ description = "展示软件本体、缓存与用户数据分类体积及清理�
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "卸载确认页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "卸载确认页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "卸载确认页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -160,7 +167,8 @@ description = "实时展示阶段、进度条、日志输出与取消操作"
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "安装进度与日志视图", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "安装执行页浅色视图", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "安装执行页深色视图", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -172,7 +180,8 @@ description = "展示安装完成摘要、可选启动应用勾选项与结束�
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "完成页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "完成页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "完成页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
 
@@ -184,6 +193,7 @@ description = "展示错误明细、回滚状态与重试/关闭操作"
 viewport = "1280x800"
 overlay = false
 states = [
-  { id = "default", description = "错误与回滚提示页终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "light", description = "错误页浅色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
+  { id = "dark", description = "错误页深色终态", media = "webp", script = "node .agents/skills/unbound-ui-visual/scripts/capture-unbound-app.mjs" },
 ]
 flows = []
