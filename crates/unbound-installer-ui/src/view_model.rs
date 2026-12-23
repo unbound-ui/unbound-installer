@@ -1377,13 +1377,25 @@ impl WizardViewModel {
     }
 
     /// 计算当前动作与清单配置对应的有序步骤列表。
-    fn planned_steps(&self) -> Vec<WizardPage> {
-        let mut steps = vec![WizardPage::Welcome];
+    #[must_use]
+    pub fn planned_steps(&self) -> Vec<WizardPage> {
+        if self.action == InstallAction::Uninstall {
+            return vec![
+                WizardPage::UninstallConfirm,
+                WizardPage::Installing,
+                WizardPage::Complete,
+            ];
+        }
+        let mut steps = Vec::new();
         if self.requires_maintenance() {
             steps.push(WizardPage::Maintenance);
             match self.action {
                 InstallAction::Uninstall => {
-                    steps.push(WizardPage::UninstallConfirm);
+                    return vec![
+                        WizardPage::UninstallConfirm,
+                        WizardPage::Installing,
+                        WizardPage::Complete,
+                    ];
                 }
                 InstallAction::Repair => {}
                 InstallAction::Modify => {
@@ -1397,6 +1409,7 @@ impl WizardViewModel {
                 }
             }
         } else {
+            steps.push(WizardPage::Welcome);
             if self.has_license() {
                 steps.push(WizardPage::License);
             }

@@ -197,6 +197,19 @@ impl UiStrings {
         }
     }
 
+    /// 格式化已耗时指标（补齐本地化秒或分/秒单位）。
+    #[must_use]
+    pub fn progress_elapsed(&self, elapsed_seconds: u64) -> String {
+        let duration = if elapsed_seconds >= 60 {
+            let minutes = elapsed_seconds / 60;
+            let seconds = elapsed_seconds % 60;
+            self.fmt_progress_elapsed_minutes(minutes, seconds)
+        } else {
+            self.fmt_progress_elapsed_seconds(elapsed_seconds)
+        };
+        self.fmt_progress_elapsed_label(duration)
+    }
+
     /// 将核心引擎输出的动态非致命告警映射为当前语种的本地化文本。
     #[must_use]
     pub fn localize_engine_warning(&self, raw: &str) -> String {

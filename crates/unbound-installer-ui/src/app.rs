@@ -827,31 +827,32 @@ impl InstallerApp {
             .clone()
             .filter(|_| lang == Locale::EnUs)
             .unwrap_or_else(|| s.welcome_title(&app.name));
-        let welcome_subtitle = vm
+        let custom_welcome_subtitle = vm
             .manifest()
             .theme
             .welcome_subtitle
             .clone()
-            .filter(|_| lang == Locale::EnUs)
-            .unwrap_or_else(|| s.welcome_subtitle(&app.version, &app.publisher));
+            .filter(|_| lang == Locale::EnUs);
         let estimated_size = format_bytes(vm.estimated_size_bytes());
         let scope_label = match vm.scope() {
             InstallScope::PerUser => s.scope_current_user,
             InstallScope::PerMachine => s.scope_all_users,
         };
 
-        let mut root = RawNodeDesc::container().column().gap(16.0);
+        let mut root = RawNodeDesc::container().column().gap(14.0);
         root.width = Dim::percent(100.0);
         root.min_width = Dim::px(0.0);
 
         ui.container(keys::CONTENT_CARD, root, |v| {
-            // 标题与副标题块。
+            // 标题与可选自定义副标题块（避免与下方规格表的版本/发布者重复）。
             let mut intro = RawNodeDesc::container().column().gap(6.0);
             intro.width = Dim::percent(100.0);
             intro.min_width = Dim::px(0.0);
             v.container(1108, intro, |titles| {
                 editorial_text_wrapped(titles, 1101, &welcome_title, 20.0, 600, colors.ink_1);
-                editorial_text_wrapped(titles, 1102, &welcome_subtitle, 13.0, 400, colors.ink_2);
+                if let Some(subtitle) = custom_welcome_subtitle.as_deref() {
+                    editorial_text_wrapped(titles, 1102, subtitle, 13.0, 400, colors.ink_2);
+                }
                 if let Some(description) = app.description.as_deref() {
                     editorial_text_wrapped(titles, 1103, description, 12.5, 400, colors.ink_3);
                 }
@@ -866,7 +867,7 @@ impl InstallerApp {
                 editorial_spec_row(
                     tbl,
                     1111,
-                    "VERSION",
+                    s.welcome_version_label,
                     &format!("v{}", app.version),
                     colors.ink_3,
                     colors.ink_1,
@@ -876,7 +877,7 @@ impl InstallerApp {
                 editorial_spec_row(
                     tbl,
                     1115,
-                    "PUBLISHER",
+                    s.publisher_label,
                     &app.publisher,
                     colors.ink_3,
                     colors.ink_1,
@@ -965,7 +966,7 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染维护模式选择页（极细分割线行表 + 90px 等宽单色选中按钮）。
+    /// 渲染维护模式选择页（版本对比 + 极细分割线行表 + 90px 等宽单色选中按钮）。
     fn view_maintenance(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -973,91 +974,126 @@ impl InstallerApp {
         ui: &mut ViewBuilder<'_>,
     ) {
         let actions = vm.available_maintenance_actions();
-        let mut list = RawNodeDesc::container().column().gap(0.0);
-        list.width = Dim::percent(100.0);
-        list.min_width = Dim::px(0.0);
-
-        ui.container(keys::CONTENT_CARD, list, |col| {
-            editorial_hairline(col, 1200, colors.hairline);
-
-            let rows = [
-                (
-                    InstallAction::Upgrade,
-                    1201u64,
-                    keys::MAINT_UPGRADE,
-                    s.maint_upgrade_title,
-                    s.maint_upgrade_desc,
-                ),
-                (
-                    InstallAction::Repair,
-                    1202u64,
-                    keys::MAINT_REPAIR,
-                    s.maint_repair_title,
-                    s.maint_repair_desc,
-                ),
-                (
-                    InstallAction::Modify,
-                    1203u64,
-                    keys::MAINT_MODIFY,
-                    s.maint_modify_title,
-                    s.maint_modify_desc,
-                ),
-                (
-                    InstallAction::Uninstall,
-                    1204u64,
-                    keys::MAINT_UNINSTALL,
-                    s.maint_uninstall_title,
-                    s.maint_uninstall_desc,
-                ),
-            ];
-
-            for (action, row_key, btn_key, title, desc) in rows {
-                if !actions.contains(&action) {
-                    continue;
-                }
-                let selected = vm.action() == action;
-                let mut row_desc = RawNodeDesc::container()
-                    .row()
-                    .align(Align::Center)
-                    .justify(Justify::SpaceBetween)
-                    .gap(16.0)
-                    .padding(Edges::xy(0.0, 12.0));
-                row_desc.width = Dim::percent(100.0);
-                row_desc.min_width = Dim::px(0.0);
-
-                col.container(row_key, row_desc, |row| {
-                    let mut text_col = RawNodeDesc::container().column().gap(3.0);
-                    text_col.flex_grow = 1.0;
-                    text_col.flex_shrink = 1.0;
-                    text_col.min_width = Dim::px(0.0);
-                    row.container(row_key + 20, text_col, |tc| {
-                        editorial_text_wrapped(tc, row_key + 30, title, 13.5, 600, colors.ink_1);
-                        editorial_text_wrapped(tc, row_key + 40, desc, 12.0, 400, colors.ink_2);
-                    });
-
-                    let btn_label = if selected {
-                        s.btn_selected
-                    } else {
-                        s.btn_select
-                    };
-                    let mut btn_desc = ButtonDesc::new(Rect::ZERO, btn_label)
-                        .with_variant(if selected {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .with_size(ButtonSize::Sm);
-                    if selected {
-                        btn_desc = btn_desc.with_style_patch(primary_cta_patch());
-                    }
-                    let mut btn_layout = RawNodeDesc::container();
-                    btn_layout.width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
-                    btn_layout.min_width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
-                    btn_layout.flex_shrink = 0.0;
-                    row.add_with_layout(btn_key, btn_layout, btn_desc);
-                });
-                editorial_hairline(col, row_key + 60, colors.hairline);
+        let version_compare_text = match vm.existing_state() {
+            ExistingInstallState::UpgradeAvailable {
+                current, target, ..
             }
+            | ExistingInstallState::DowngradeDetected {
+                current, target, ..
+            } => Some(format!("v{current}  →  v{target}")),
+            ExistingInstallState::SameVersion { version, .. } => Some(format!("v{version}")),
+            ExistingInstallState::NotInstalled => None,
+        };
+
+        ui.scroll_view(1209, ScrollViewConfig::vertical(), |sv| {
+            let mut list = RawNodeDesc::container()
+                .column()
+                .gap(0.0)
+                .padding(Edges::ltrb(0.0, 0.0, 12.0, 8.0));
+            list.width = Dim::percent(100.0);
+            list.min_width = Dim::px(0.0);
+
+            sv.container(keys::CONTENT_CARD, list, |col| {
+                editorial_hairline(col, 1200, colors.hairline);
+                if let Some(compare_text) = version_compare_text.as_deref() {
+                    editorial_spec_row(
+                        col,
+                        1210,
+                        s.maintenance_version_compare_label,
+                        compare_text,
+                        colors.ink_3,
+                        colors.signal,
+                        true,
+                        colors.hairline,
+                    );
+                }
+
+                let rows = [
+                    (
+                        InstallAction::Upgrade,
+                        1201u64,
+                        keys::MAINT_UPGRADE,
+                        s.maint_upgrade_title,
+                        s.maint_upgrade_desc,
+                    ),
+                    (
+                        InstallAction::Repair,
+                        1202u64,
+                        keys::MAINT_REPAIR,
+                        s.maint_repair_title,
+                        s.maint_repair_desc,
+                    ),
+                    (
+                        InstallAction::Modify,
+                        1203u64,
+                        keys::MAINT_MODIFY,
+                        s.maint_modify_title,
+                        s.maint_modify_desc,
+                    ),
+                    (
+                        InstallAction::Uninstall,
+                        1204u64,
+                        keys::MAINT_UNINSTALL,
+                        s.maint_uninstall_title,
+                        s.maint_uninstall_desc,
+                    ),
+                ];
+
+                for (action, row_key, btn_key, title, desc) in rows {
+                    if !actions.contains(&action) {
+                        continue;
+                    }
+                    let selected = vm.action() == action;
+                    let mut row_desc = RawNodeDesc::container()
+                        .row()
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween)
+                        .gap(16.0)
+                        .padding(Edges::xy(0.0, 10.0));
+                    row_desc.width = Dim::percent(100.0);
+                    row_desc.min_width = Dim::px(0.0);
+
+                    col.container(row_key, row_desc, |row| {
+                        let mut text_col = RawNodeDesc::container().column().gap(2.0);
+                        text_col.flex_grow = 1.0;
+                        text_col.flex_shrink = 1.0;
+                        text_col.min_width = Dim::px(0.0);
+                        row.container(row_key + 20, text_col, |tc| {
+                            editorial_text_wrapped(
+                                tc,
+                                row_key + 30,
+                                title,
+                                13.5,
+                                600,
+                                colors.ink_1,
+                            );
+                            editorial_text_wrapped(tc, row_key + 40, desc, 12.0, 400, colors.ink_2);
+                        });
+
+                        let btn_label = if selected {
+                            s.btn_selected
+                        } else {
+                            s.btn_select
+                        };
+                        let mut btn_desc = ButtonDesc::new(Rect::ZERO, btn_label)
+                            .with_variant(if selected {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .with_size(ButtonSize::Sm);
+                        if selected {
+                            btn_desc = btn_desc.with_style_patch(primary_cta_patch());
+                        }
+                        let mut btn_layout = RawNodeDesc::container();
+                        btn_layout.width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
+                        btn_layout.min_width = Dim::px(MAINTENANCE_ACTION_BTN_MIN_WIDTH);
+                        btn_layout.flex_shrink = 0.0;
+                        row.add_with_layout(btn_key, btn_layout, btn_desc);
+                    });
+                    editorial_hairline(col, row_key + 60, colors.hairline);
+                }
+            });
         });
     }
 
@@ -1137,314 +1173,348 @@ impl InstallerApp {
         ui: &mut ViewBuilder<'_>,
     ) {
         let current_dir = vm.install_dir().display().to_string();
-        ui.scroll_view(keys::SCROLL_OPTIONS, ScrollViewConfig::vertical(), |sv| {
-            let mut opts_root = RawNodeDesc::container()
-                .column()
-                .gap(14.0)
-                .padding(Edges::ltrb(0.0, 0.0, 12.0, 4.0));
-            opts_root.width = Dim::percent(100.0);
-            opts_root.min_width = Dim::px(0.0);
-            sv.container(1400, opts_root, |v| {
-                // 1. 安装作用域与目录路径。
-                let mut dest_sec = RawNodeDesc::container().column().gap(10.0);
-                dest_sec.width = Dim::percent(100.0);
-                dest_sec.min_width = Dim::px(0.0);
-                v.container(1401, dest_sec, |sec| {
-                    if vm.can_change_scope() {
-                        sec.row_between(1402, |row| {
-                            editorial_text(
-                                row,
-                                1403,
-                                s.scope_heading,
-                                12.5,
-                                600,
-                                colors.ink_1,
-                                false,
-                            );
-                            row.row_center(1404, 6.0, |btns| {
-                                let is_user = vm.scope() == InstallScope::PerUser;
-                                let mut user_btn =
-                                    ButtonDesc::new(Rect::ZERO, s.scope_current_user)
-                                        .with_variant(if is_user {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        })
-                                        .with_size(ButtonSize::Sm);
-                                if is_user {
-                                    user_btn = user_btn.with_style_patch(primary_cta_patch());
-                                }
-                                btns.button(keys::SCOPE_USER, user_btn);
-
-                                let mut machine_btn =
-                                    ButtonDesc::new(Rect::ZERO, s.scope_all_users)
-                                        .with_variant(if !is_user {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        })
-                                        .with_size(ButtonSize::Sm);
-                                if !is_user {
-                                    machine_btn = machine_btn.with_style_patch(primary_cta_patch());
-                                }
-                                btns.button(keys::SCOPE_MACHINE, machine_btn);
-                            });
-                        });
-                    }
-
-                    editorial_text(
-                        sec,
-                        1405,
-                        s.destination_heading,
-                        12.5,
-                        600,
-                        colors.ink_1,
-                        false,
-                    );
-                    let picker_desc = PathPickerDesc::directory(current_dir)
-                        .with_placeholder(s.destination_placeholder)
-                        .with_read_only(!vm.can_change_dir())
-                        .with_auto_validate(true);
-                    sec.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
-
-                    // BG-15：切换作用域时保留了自定义目录，提供显式二选一确认。
-                    if vm.pending_scope_conflict().is_some() {
-                        let msg = s.fmt_scope_custom_dir_kept_message(
-                            vm.install_dir().display().to_string(),
-                        );
-                        sec.alert(
-                            1430,
-                            AlertDesc::new(
-                                Rect::ZERO,
-                                Severity::Info,
-                                s.scope_custom_dir_kept_title,
-                            )
-                            .with_message(msg),
-                        );
-                        sec.row_center(1431, 8.0, |btns| {
-                            btns.button(
-                                keys::BTN_SCOPE_KEEP_CUSTOM,
-                                ButtonDesc::new(Rect::ZERO, s.scope_keep_custom_dir)
-                                    .with_size(ButtonSize::Sm)
-                                    .with_variant(ButtonVariant::Secondary),
-                            );
-                            btns.button(
-                                keys::BTN_SCOPE_USE_DEFAULT,
-                                ButtonDesc::new(Rect::ZERO, s.scope_use_default_dir)
-                                    .with_size(ButtonSize::Sm)
-                                    .with_variant(ButtonVariant::Subtle),
-                            );
-                        });
-                    }
-
-                    // BG-03：前置路径/权限/空间/进程校验结果与去重一键修复按钮。
-                    if let Some(report) = vm.path_validation()
-                        && !report.issues.is_empty()
-                    {
-                        let mut lines: Vec<String> = Vec::new();
-                        let mut offer_switch_user = false;
-                        let mut offer_default_dir = false;
-                        let mut offer_close_procs = false;
-                        for issue in &report.issues {
-                            let label = match issue.code {
-                                PathValidationCode::InsufficientDiskSpace => {
-                                    offer_default_dir = true;
-                                    match (issue.required_bytes, issue.available_bytes) {
-                                        (Some(req), Some(avail)) => s.fmt_preflight_space_detail(
-                                            format_bytes(req),
-                                            format_bytes(avail),
-                                        ),
-                                        _ => s.disabled_reason_no_space.to_owned(),
+        let mut page_col = RawNodeDesc::container().column().gap(8.0);
+        page_col.width = Dim::percent(100.0);
+        page_col.flex_grow = 1.0;
+        page_col.flex_shrink = 1.0;
+        page_col.flex_basis = Dim::px(0.0);
+        page_col.min_width = Dim::px(0.0);
+        page_col.min_height = Dim::px(0.0);
+        ui.container(1399, page_col, |outer| {
+            // 首屏固定顶部操作行：左侧提示 + 右侧低强调「恢复默认设置」按钮（BG-10 / D-08）。
+            outer.row_between(1398, |top_bar| {
+                editorial_text(
+                    top_bar,
+                    1397,
+                    s.page_options,
+                    12.5,
+                    600,
+                    colors.ink_1,
+                    false,
+                );
+                top_bar.button(
+                    keys::BTN_RESET_DEFAULTS,
+                    ButtonDesc::new(Rect::ZERO, s.btn_reset_defaults)
+                        .with_size(ButtonSize::Sm)
+                        .with_variant(ButtonVariant::Subtle),
+                );
+            });
+            outer.scroll_view(keys::SCROLL_OPTIONS, ScrollViewConfig::vertical(), |sv| {
+                let mut opts_root = RawNodeDesc::container()
+                    .column()
+                    .gap(12.0)
+                    .padding(Edges::ltrb(0.0, 0.0, 12.0, 4.0));
+                opts_root.width = Dim::percent(100.0);
+                opts_root.min_width = Dim::px(0.0);
+                sv.container(1400, opts_root, |v| {
+                    // 1. 安装作用域与目录路径。
+                    let mut dest_sec = RawNodeDesc::container().column().gap(10.0);
+                    dest_sec.width = Dim::percent(100.0);
+                    dest_sec.min_width = Dim::px(0.0);
+                    v.container(1401, dest_sec, |sec| {
+                        if vm.can_change_scope() {
+                            sec.row_between(1402, |row| {
+                                editorial_text(
+                                    row,
+                                    1403,
+                                    s.scope_heading,
+                                    12.5,
+                                    600,
+                                    colors.ink_1,
+                                    false,
+                                );
+                                row.row_center(1404, 6.0, |btns| {
+                                    let is_user = vm.scope() == InstallScope::PerUser;
+                                    let mut user_btn =
+                                        ButtonDesc::new(Rect::ZERO, s.scope_current_user)
+                                            .with_variant(if is_user {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .with_size(ButtonSize::Sm);
+                                    if is_user {
+                                        user_btn = user_btn.with_style_patch(primary_cta_patch());
                                     }
-                                }
-                                PathValidationCode::ProcessRunning => {
-                                    offer_close_procs = true;
-                                    s.fmt_preflight_process_running(
-                                        issue.conflicting_processes.join(", "),
-                                    )
-                                }
-                                PathValidationCode::SystemProtected => {
-                                    offer_default_dir = true;
-                                    s.disabled_reason_system_protected.to_owned()
-                                }
-                                PathValidationCode::NotWritable => {
-                                    offer_default_dir = true;
-                                    s.disabled_reason_not_writable.to_owned()
-                                }
-                                PathValidationCode::ElevationRequired => {
-                                    offer_switch_user = true;
-                                    s.preflight_elevation_needed.to_owned()
-                                }
-                                _ => s.disabled_reason_invalid_dir.to_owned(),
-                            };
-                            lines.push(label);
-                        }
-                        let sev = if report.has_errors() {
-                            Severity::Error
-                        } else {
-                            Severity::Warning
-                        };
-                        sec.alert(
-                            1432,
-                            AlertDesc::new(Rect::ZERO, sev, s.preflight_heading)
-                                .with_message(lines.join("\n")),
-                        );
-                        sec.row_center(1433, 6.0, |fixes| {
-                            if offer_switch_user && vm.can_change_scope() {
-                                fixes.button(
-                                    keys::BTN_PREFLIGHT_SWITCH_USER,
-                                    ButtonDesc::new(Rect::ZERO, s.preflight_fix_switch_user_scope)
-                                        .with_size(ButtonSize::Sm)
-                                        .with_variant(ButtonVariant::Secondary),
-                                );
-                            }
-                            if offer_default_dir && vm.can_change_dir() {
-                                fixes.button(
-                                    keys::BTN_PREFLIGHT_USE_DEFAULT,
-                                    ButtonDesc::new(Rect::ZERO, s.preflight_fix_use_default_dir)
-                                        .with_size(ButtonSize::Sm)
-                                        .with_variant(ButtonVariant::Secondary),
-                                );
-                            }
-                            if offer_close_procs {
-                                fixes.button(
-                                    keys::BTN_PREFLIGHT_CLOSE_PROCS,
-                                    ButtonDesc::new(Rect::ZERO, s.preflight_fix_close_processes)
-                                        .with_size(ButtonSize::Sm)
-                                        .with_variant(ButtonVariant::Secondary),
-                                );
-                            }
-                            fixes.button(
-                                keys::BTN_PREFLIGHT_RECHECK,
-                                ButtonDesc::new(Rect::ZERO, s.preflight_fix_recheck)
-                                    .with_size(ButtonSize::Sm)
-                                    .with_variant(ButtonVariant::Subtle),
-                            );
-                        });
-                    }
+                                    btns.button(keys::SCOPE_USER, user_btn);
 
-                    let mut opts_col = RawNodeDesc::container()
-                        .column()
-                        .gap(8.0)
-                        .padding(Edges::ltrb(0.0, 4.0, 0.0, 0.0));
-                    opts_col.min_width = Dim::px(0.0);
-                    sec.container(1408, opts_col, |opts| {
-                        if vm.has_start_menu_shortcuts() {
-                            controlled_checkbox(
-                                opts,
-                                keys::CHECK_START_MENU_SHORTCUTS,
-                                CheckboxDesc::new(Rect::ZERO, s.opt_create_start_menu_shortcuts)
-                                    .with_checked(vm.create_start_menu_shortcuts())
-                                    .with_disabled(vm.is_start_menu_shortcut_locked()),
-                            );
+                                    let mut machine_btn =
+                                        ButtonDesc::new(Rect::ZERO, s.scope_all_users)
+                                            .with_variant(if !is_user {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .with_size(ButtonSize::Sm);
+                                    if !is_user {
+                                        machine_btn =
+                                            machine_btn.with_style_patch(primary_cta_patch());
+                                    }
+                                    btns.button(keys::SCOPE_MACHINE, machine_btn);
+                                });
+                            });
                         }
-                        if vm.has_desktop_shortcuts() {
-                            controlled_checkbox(
-                                opts,
-                                keys::CHECK_DESKTOP_SHORTCUTS,
-                                CheckboxDesc::new(Rect::ZERO, s.opt_create_desktop_shortcuts)
-                                    .with_checked(vm.create_desktop_shortcuts())
-                                    .with_disabled(vm.is_desktop_shortcut_locked()),
-                            );
-                        }
-                        // BG-14：仅当清单声明了 path_entries 时展示 PATH 选项。
-                        if vm.has_path_entries() {
-                            controlled_checkbox(
-                                opts,
-                                keys::CHECK_PATH,
-                                CheckboxDesc::new(Rect::ZERO, s.opt_add_to_path)
-                                    .with_checked(vm.add_to_path()),
-                            );
-                        }
-                        // BG-10：恢复默认值。
-                        opts.button(
-                            keys::BTN_RESET_DEFAULTS,
-                            ButtonDesc::new(Rect::ZERO, s.btn_reset_defaults)
-                                .with_size(ButtonSize::Sm)
-                                .with_variant(ButtonVariant::Subtle),
-                        );
-                    });
-                });
 
-                editorial_hairline(v, 1409, colors.hairline);
-
-                // 2. 树形组件勾选列表（根节点三态全选 + 展开/折叠 + 缩进子节点）。
-                let mut comp_sec = RawNodeDesc::container().column().gap(8.0);
-                comp_sec.width = Dim::percent(100.0);
-                comp_sec.min_width = Dim::px(0.0);
-                v.container(1410, comp_sec, |sec| {
-                    sec.row_between(1411, |hdr| {
                         editorial_text(
-                            hdr,
-                            1412,
-                            s.components_heading,
+                            sec,
+                            1405,
+                            s.destination_heading,
                             12.5,
                             600,
                             colors.ink_1,
                             false,
                         );
-                        editorial_text(
-                            hdr,
-                            1413,
-                            &format!(
-                                "{} {}",
-                                s.estimated_space_label,
-                                format_bytes(vm.estimated_size_bytes())
-                            ),
-                            11.5,
-                            500,
-                            colors.signal,
-                            true,
-                        );
-                    });
+                        let picker_desc = PathPickerDesc::directory(current_dir)
+                            .with_placeholder(s.destination_placeholder)
+                            .with_read_only(!vm.can_change_dir())
+                            .with_auto_validate(true);
+                        sec.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
-                    let expanded = vm.is_components_tree_expanded();
-                    let all_locked = vm.are_all_components_locked();
-                    let root_state = if vm.are_all_components_selected() {
-                        CheckState::Checked
-                    } else if vm.are_any_components_selected() {
-                        CheckState::Indeterminate
-                    } else {
-                        CheckState::Unchecked
-                    };
-                    let root_label = format!(
-                        "{} ({})",
-                        vm.manifest().app.name,
-                        format_bytes(vm.estimated_size_bytes())
-                    );
-                    sec.row_center(1414, 6.0, |root_row| {
-                        let expand_icon = if expanded {
-                            FluentIcon::ChevronDown
-                        } else {
-                            FluentIcon::ChevronRight
-                        };
-                        root_row.button(
-                            keys::TREE_TOGGLE_EXPAND,
-                            ButtonDesc::icon_btn("")
-                                .with_shell_icon(expand_icon)
-                                .with_variant(ButtonVariant::Subtle)
-                                .with_size(ButtonSize::Sm),
-                        );
-                        controlled_checkbox(
-                            root_row,
-                            keys::TREE_CHECK_ALL,
-                            CheckboxDesc::new(Rect::ZERO, root_label)
-                                .with_state(root_state)
-                                .with_disabled(all_locked),
-                        );
-                    });
+                        // BG-15：切换作用域时保留了自定义目录，提供显式二选一确认。
+                        if vm.pending_scope_conflict().is_some() {
+                            let msg = s.fmt_scope_custom_dir_kept_message(
+                                vm.install_dir().display().to_string(),
+                            );
+                            sec.alert(
+                                1430,
+                                AlertDesc::new(
+                                    Rect::ZERO,
+                                    Severity::Info,
+                                    s.scope_custom_dir_kept_title,
+                                )
+                                .with_message(msg),
+                            );
+                            sec.row_center(1431, 8.0, |btns| {
+                                btns.button(
+                                    keys::BTN_SCOPE_KEEP_CUSTOM,
+                                    ButtonDesc::new(Rect::ZERO, s.scope_keep_custom_dir)
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Secondary),
+                                );
+                                btns.button(
+                                    keys::BTN_SCOPE_USE_DEFAULT,
+                                    ButtonDesc::new(Rect::ZERO, s.scope_use_default_dir)
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Subtle),
+                                );
+                            });
+                        }
 
-                    if expanded {
-                        let mut tree_children_desc = RawNodeDesc::container()
+                        // BG-03：前置路径/权限/空间/进程校验结果与去重一键修复按钮。
+                        if let Some(report) = vm.path_validation()
+                            && !report.issues.is_empty()
+                        {
+                            let mut lines: Vec<String> = Vec::new();
+                            let mut offer_switch_user = false;
+                            let mut offer_default_dir = false;
+                            let mut offer_close_procs = false;
+                            for issue in &report.issues {
+                                let label = match issue.code {
+                                    PathValidationCode::InsufficientDiskSpace => {
+                                        offer_default_dir = true;
+                                        match (issue.required_bytes, issue.available_bytes) {
+                                            (Some(req), Some(avail)) => s
+                                                .fmt_preflight_space_detail(
+                                                    format_bytes(req),
+                                                    format_bytes(avail),
+                                                ),
+                                            _ => s.disabled_reason_no_space.to_owned(),
+                                        }
+                                    }
+                                    PathValidationCode::ProcessRunning => {
+                                        offer_close_procs = true;
+                                        s.fmt_preflight_process_running(
+                                            issue.conflicting_processes.join(", "),
+                                        )
+                                    }
+                                    PathValidationCode::SystemProtected => {
+                                        offer_default_dir = true;
+                                        s.disabled_reason_system_protected.to_owned()
+                                    }
+                                    PathValidationCode::NotWritable => {
+                                        offer_default_dir = true;
+                                        s.disabled_reason_not_writable.to_owned()
+                                    }
+                                    PathValidationCode::ElevationRequired => {
+                                        offer_switch_user = true;
+                                        s.preflight_elevation_needed.to_owned()
+                                    }
+                                    _ => s.disabled_reason_invalid_dir.to_owned(),
+                                };
+                                lines.push(label);
+                            }
+                            let sev = if report.has_errors() {
+                                Severity::Error
+                            } else {
+                                Severity::Warning
+                            };
+                            sec.alert(
+                                1432,
+                                AlertDesc::new(Rect::ZERO, sev, s.preflight_heading)
+                                    .with_message(lines.join("\n")),
+                            );
+                            sec.row_center(1433, 6.0, |fixes| {
+                                if offer_switch_user && vm.can_change_scope() {
+                                    fixes.button(
+                                        keys::BTN_PREFLIGHT_SWITCH_USER,
+                                        ButtonDesc::new(
+                                            Rect::ZERO,
+                                            s.preflight_fix_switch_user_scope,
+                                        )
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Secondary),
+                                    );
+                                }
+                                if offer_default_dir && vm.can_change_dir() {
+                                    fixes.button(
+                                        keys::BTN_PREFLIGHT_USE_DEFAULT,
+                                        ButtonDesc::new(
+                                            Rect::ZERO,
+                                            s.preflight_fix_use_default_dir,
+                                        )
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Secondary),
+                                    );
+                                }
+                                if offer_close_procs {
+                                    fixes.button(
+                                        keys::BTN_PREFLIGHT_CLOSE_PROCS,
+                                        ButtonDesc::new(
+                                            Rect::ZERO,
+                                            s.preflight_fix_close_processes,
+                                        )
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Secondary),
+                                    );
+                                }
+                                fixes.button(
+                                    keys::BTN_PREFLIGHT_RECHECK,
+                                    ButtonDesc::new(Rect::ZERO, s.preflight_fix_recheck)
+                                        .with_size(ButtonSize::Sm)
+                                        .with_variant(ButtonVariant::Subtle),
+                                );
+                            });
+                        }
+
+                        let mut opts_col = RawNodeDesc::container()
                             .column()
-                            .gap(6.0)
-                            .padding(Edges::ltrb(28.0, 2.0, 0.0, 0.0));
-                        tree_children_desc.min_width = Dim::px(0.0);
-
-                        sec.container(1415, tree_children_desc, |children| {
-                            Self::render_component_tree_level(children, vm, s, colors, None, 0);
+                            .gap(8.0)
+                            .padding(Edges::ltrb(0.0, 4.0, 0.0, 0.0));
+                        opts_col.min_width = Dim::px(0.0);
+                        sec.container(1408, opts_col, |opts| {
+                            if vm.has_start_menu_shortcuts() {
+                                controlled_checkbox(
+                                    opts,
+                                    keys::CHECK_START_MENU_SHORTCUTS,
+                                    CheckboxDesc::new(
+                                        Rect::ZERO,
+                                        s.opt_create_start_menu_shortcuts,
+                                    )
+                                    .with_checked(vm.create_start_menu_shortcuts())
+                                    .with_disabled(vm.is_start_menu_shortcut_locked()),
+                                );
+                            }
+                            if vm.has_desktop_shortcuts() {
+                                controlled_checkbox(
+                                    opts,
+                                    keys::CHECK_DESKTOP_SHORTCUTS,
+                                    CheckboxDesc::new(Rect::ZERO, s.opt_create_desktop_shortcuts)
+                                        .with_checked(vm.create_desktop_shortcuts())
+                                        .with_disabled(vm.is_desktop_shortcut_locked()),
+                                );
+                            }
+                            // BG-14：仅当清单声明了 path_entries 时展示 PATH 选项。
+                            if vm.has_path_entries() {
+                                controlled_checkbox(
+                                    opts,
+                                    keys::CHECK_PATH,
+                                    CheckboxDesc::new(Rect::ZERO, s.opt_add_to_path)
+                                        .with_checked(vm.add_to_path()),
+                                );
+                            }
                         });
-                    }
+                    });
+
+                    editorial_hairline(v, 1409, colors.hairline);
+
+                    // 2. 树形组件勾选列表（根节点三态全选 + 展开/折叠 + 缩进子节点）。
+                    let mut comp_sec = RawNodeDesc::container().column().gap(8.0);
+                    comp_sec.width = Dim::percent(100.0);
+                    comp_sec.min_width = Dim::px(0.0);
+                    v.container(1410, comp_sec, |sec| {
+                        sec.row_between(1411, |hdr| {
+                            editorial_text(
+                                hdr,
+                                1412,
+                                s.components_heading,
+                                12.5,
+                                600,
+                                colors.ink_1,
+                                false,
+                            );
+                            editorial_text(
+                                hdr,
+                                1413,
+                                &format!(
+                                    "{} {}",
+                                    s.estimated_space_label,
+                                    format_bytes(vm.estimated_size_bytes())
+                                ),
+                                11.5,
+                                500,
+                                colors.signal,
+                                true,
+                            );
+                        });
+
+                        let expanded = vm.is_components_tree_expanded();
+                        let all_locked = vm.are_all_components_locked();
+                        let root_state = if vm.are_all_components_selected() {
+                            CheckState::Checked
+                        } else if vm.are_any_components_selected() {
+                            CheckState::Indeterminate
+                        } else {
+                            CheckState::Unchecked
+                        };
+                        let root_label = format!(
+                            "{} ({})",
+                            vm.manifest().app.name,
+                            format_bytes(vm.estimated_size_bytes())
+                        );
+                        sec.row_center(1414, 6.0, |root_row| {
+                            let expand_icon = if expanded {
+                                FluentIcon::ChevronDown
+                            } else {
+                                FluentIcon::ChevronRight
+                            };
+                            root_row.button(
+                                keys::TREE_TOGGLE_EXPAND,
+                                ButtonDesc::icon_btn("")
+                                    .with_shell_icon(expand_icon)
+                                    .with_variant(ButtonVariant::Subtle)
+                                    .with_size(ButtonSize::Sm),
+                            );
+                            controlled_checkbox(
+                                root_row,
+                                keys::TREE_CHECK_ALL,
+                                CheckboxDesc::new(Rect::ZERO, root_label)
+                                    .with_state(root_state)
+                                    .with_disabled(all_locked),
+                            );
+                        });
+
+                        if expanded {
+                            let mut tree_children_desc = RawNodeDesc::container()
+                                .column()
+                                .gap(6.0)
+                                .padding(Edges::ltrb(28.0, 2.0, 0.0, 0.0));
+                            tree_children_desc.min_width = Dim::px(0.0);
+
+                            sec.container(1415, tree_children_desc, |children| {
+                                Self::render_component_tree_level(children, vm, s, colors, None, 0);
+                            });
+                        }
+                    });
                 });
             });
         });
@@ -1601,7 +1671,7 @@ impl InstallerApp {
         ui.scroll_view(1450, ScrollViewConfig::vertical(), |sv| {
             let mut root = RawNodeDesc::container()
                 .column()
-                .gap(4.0)
+                .gap(2.0)
                 .padding(Edges::ltrb(0.0, 0.0, 12.0, 4.0));
             root.width = Dim::percent(100.0);
             root.min_width = Dim::px(0.0);
@@ -1611,7 +1681,7 @@ impl InstallerApp {
                     col,
                     1451,
                     s.uninstall_confirm_heading,
-                    14.0,
+                    13.5,
                     600,
                     colors.ink_1,
                 );
@@ -1619,7 +1689,7 @@ impl InstallerApp {
                     col,
                     1452,
                     s.uninstall_confirm_warning,
-                    12.0,
+                    11.5,
                     400,
                     colors.ink_2,
                 );
@@ -1905,7 +1975,7 @@ impl InstallerApp {
                     metrics.push(s.progress_eta_calculating.to_owned());
                 }
                 if vm.elapsed_ms() > 0 {
-                    metrics.push(s.fmt_progress_elapsed_label(vm.elapsed_ms() / 1000));
+                    metrics.push(s.progress_elapsed(vm.elapsed_ms() / 1000));
                 }
                 if !metrics.is_empty() {
                     editorial_text(
@@ -2047,82 +2117,98 @@ impl InstallerApp {
             None => format!("{app_name} - {}", s.complete_alert_title),
         };
 
-        let mut root = RawNodeDesc::container().column().gap(16.0);
-        root.width = Dim::percent(100.0);
-        root.min_width = Dim::px(0.0);
+        ui.scroll_view(1600, ScrollViewConfig::vertical(), |sv| {
+            let mut root = RawNodeDesc::container()
+                .column()
+                .gap(10.0)
+                .padding(Edges::ltrb(0.0, 0.0, 12.0, 8.0));
+            root.width = Dim::percent(100.0);
+            root.min_width = Dim::px(0.0);
 
-        ui.container(keys::CONTENT_CARD, root, |col| {
-            editorial_notice(
-                col,
-                1601,
-                colors.ok,
-                colors.ok_soft,
-                s.complete_alert_title,
-                &summary,
-                colors,
-            );
-
-            // BG-11 & R2 #2：保留并全量本地化引擎非致命警告。
-            if let Some(outcome) = vm.outcome()
-                && !outcome.warnings.is_empty()
-            {
-                let localized: Vec<String> = outcome
-                    .warnings
-                    .iter()
-                    .map(|w| s.localize_engine_warning(w))
-                    .collect();
-                let body = localized.join("\n");
-                col.alert(
-                    1620,
-                    AlertDesc::new(
-                        Rect::ZERO,
-                        Severity::Warning,
-                        s.fmt_warnings_heading(localized.len()),
-                    )
-                    .with_message(body),
-                );
-            }
-
-            if let Some(outcome) = vm.outcome() {
-                let mut rows = RawNodeDesc::container().column().gap(0.0);
-                rows.width = Dim::percent(100.0);
-                rows.min_width = Dim::px(0.0);
-                col.container(1605, rows, |tbl| {
-                    editorial_hairline(tbl, 1606, colors.hairline);
-                    editorial_spec_row(
-                        tbl,
-                        1607,
-                        s.destination_heading,
-                        &outcome.install_dir.display().to_string(),
-                        colors.ink_3,
-                        colors.ink_1,
-                        true,
-                        colors.hairline,
-                    );
-                    editorial_spec_row(
-                        tbl,
-                        1611,
-                        "VERSION",
-                        &format!("v{}", vm.manifest().app.version),
-                        colors.ink_3,
-                        colors.ink_1,
-                        true,
-                        colors.hairline,
-                    );
-                });
-            }
-
-            let can_launch = vm
-                .outcome()
-                .is_none_or(|outcome| outcome.action != InstallAction::Uninstall);
-            if can_launch {
-                controlled_checkbox(
+            sv.container(keys::CONTENT_CARD, root, |col| {
+                editorial_notice(
                     col,
-                    keys::CHECK_LAUNCH,
-                    CheckboxDesc::new(Rect::ZERO, format!("{} {app_name}", s.launch_app_prefix))
-                        .with_checked(vm.launch_after_finish()),
+                    1601,
+                    colors.ok,
+                    colors.ok_soft,
+                    s.complete_alert_title,
+                    &summary,
+                    colors,
                 );
-            }
+
+                // BG-11 & R2 #2 & D-06：保留并本地化引擎非致命警告；未匹配通用文案时内联附加原始正文。
+                if let Some(outcome) = vm.outcome()
+                    && !outcome.warnings.is_empty()
+                {
+                    let localized: Vec<String> = outcome
+                        .warnings
+                        .iter()
+                        .map(|w| {
+                            let mapped = s.localize_engine_warning(w);
+                            let raw = w.trim();
+                            if mapped == s.warn_generic && !raw.is_empty() {
+                                format!("{mapped}\n{raw}")
+                            } else {
+                                mapped
+                            }
+                        })
+                        .collect();
+                    let body = localized.join("\n");
+                    col.alert(
+                        1620,
+                        AlertDesc::new(
+                            Rect::ZERO,
+                            Severity::Warning,
+                            s.fmt_warnings_heading(localized.len()),
+                        )
+                        .with_message(body),
+                    );
+                }
+
+                if let Some(outcome) = vm.outcome() {
+                    let mut rows = RawNodeDesc::container().column().gap(0.0);
+                    rows.width = Dim::percent(100.0);
+                    rows.min_width = Dim::px(0.0);
+                    col.container(1605, rows, |tbl| {
+                        editorial_hairline(tbl, 1606, colors.hairline);
+                        editorial_spec_row(
+                            tbl,
+                            1607,
+                            s.destination_heading,
+                            &outcome.install_dir.display().to_string(),
+                            colors.ink_3,
+                            colors.ink_1,
+                            true,
+                            colors.hairline,
+                        );
+                        editorial_spec_row(
+                            tbl,
+                            1611,
+                            s.welcome_version_label,
+                            &format!("v{}", vm.manifest().app.version),
+                            colors.ink_3,
+                            colors.ink_1,
+                            true,
+                            colors.hairline,
+                        );
+                    });
+                }
+
+                let can_launch = vm
+                    .outcome()
+                    .is_none_or(|outcome| outcome.action != InstallAction::Uninstall);
+                if can_launch {
+                    controlled_checkbox(
+                        col,
+                        keys::CHECK_LAUNCH,
+                        CheckboxDesc::new(
+                            Rect::ZERO,
+                            format!("{} {app_name}", s.launch_app_prefix),
+                        )
+                        .with_checked(vm.launch_after_finish()),
+                    );
+                }
+            });
         });
     }
 
@@ -2574,8 +2660,8 @@ impl Application for InstallerApp {
 
         let mut content_desc = RawNodeDesc::container()
             .column()
-            .gap(16.0)
-            .padding(Edges::ltrb(48.0, 44.0, 48.0, 18.0))
+            .gap(10.0)
+            .padding(Edges::ltrb(48.0, 32.0, 48.0, 14.0))
             .fill_rgba(colors.window_bg);
         content_desc.min_width = Dim::px(0.0);
         content_desc.min_height = Dim::px(0.0);
@@ -2591,11 +2677,15 @@ impl Application for InstallerApp {
             InstallAction::Uninstall => s.flow_badge_uninstall,
         };
 
-        // 构造顶部水平 WizardStepsDesc 步骤列表（Installing 期锁定）。
-        let total = vm.total_steps().max(1);
+        // 构造顶部水平 WizardStepsDesc 步骤列表（使用各流程真实语义步骤名，Installing 期锁定）。
+        let planned = vm.planned_steps();
+        let total = planned.len().max(1);
         let current_idx = vm.step_index().clamp(1, total);
-        let step_items: Vec<WizardStep> = (1..=total)
-            .map(|idx| {
+        let step_items: Vec<WizardStep> = planned
+            .iter()
+            .enumerate()
+            .map(|(i, page)| {
+                let idx = i + 1;
                 let status = if vm.page() == WizardPage::Error && idx == current_idx {
                     WizardStepStatus::Error
                 } else if idx < current_idx {
@@ -2607,7 +2697,7 @@ impl Application for InstallerApp {
                 } else {
                     WizardStepStatus::Upcoming
                 };
-                WizardStep::new(s.step_counter(idx, total), status)
+                WizardStep::new(Self::localized_page_title(*page, s), status)
             })
             .collect();
         let steps_desc = WizardStepsDesc::new(Rect::ZERO, step_items)
@@ -2659,8 +2749,18 @@ impl Application for InstallerApp {
                 content.wizard_steps(keys::WIZARD_STEPS, steps_desc);
                 editorial_hairline(content, 109, colors.hairline);
 
-                // 主内容区域（优先委托给 L2 扩展自定义页或内置页覆写）。
-                content.col_grow(keys::BODY, 14.0, |body| {
+                // 主内容区域（优先委托给 L2 扩展自定义页或内置页覆写）；强制 CLIP 杜绝与底栏抽屉重叠（D-01）。
+                let mut body_desc = RawNodeDesc::container()
+                    .column()
+                    .gap(12.0)
+                    .flags(NodeFlags::CLIP);
+                body_desc.width = Dim::percent(100.0);
+                body_desc.min_width = Dim::px(0.0);
+                body_desc.min_height = Dim::px(0.0);
+                body_desc.flex_grow = 1.0;
+                body_desc.flex_shrink = 1.0;
+                body_desc.flex_basis = Dim::px(0.0);
+                content.container(keys::BODY, body_desc, |body| {
                     if let Some(custom_id) = vm.active_custom_page() {
                         if let Some(ext) = ext_ref {
                             ext.render_custom_page(custom_id, vm, lang, body);
@@ -2697,7 +2797,8 @@ impl Application for InstallerApp {
                     let mut toggle_row = RawNodeDesc::container()
                         .row()
                         .align(Align::Center)
-                        .justify(Justify::FlexStart);
+                        .justify(Justify::FlexStart)
+                        .padding(Edges::ltrb(0.0, 6.0, 0.0, 0.0));
                     toggle_row.width = Dim::percent(100.0);
                     toggle_row.flex_shrink = 0.0;
                     content.container(145, toggle_row, |tr| {
@@ -2752,12 +2853,28 @@ impl Application for InstallerApp {
             });
         });
 
-        // BG-08：高危卸载（清理用户数据）二次确认对话框（StrongModal + CancelSafe + Danger）。
+        // BG-08 & D-07：高危卸载（清理用户数据）二次确认对话框（StrongModal + CancelSafe + Danger），列出受影响目录路径。
         if vm.wipe_data_dialog_open() {
             let data_size = vm.uninstall_breakdown().map_or_else(
                 || s.uninstall_size_unknown.to_owned(),
                 |b| format_bytes(b.data_bytes),
             );
+            let mut dialog_msg =
+                s.fmt_dialog_wipe_data_message(&vm.manifest().app.name, &data_size);
+            if let Some(b) = vm.uninstall_breakdown()
+                && !b.data_dirs.is_empty()
+            {
+                let paths: Vec<String> = b
+                    .data_dirs
+                    .iter()
+                    .map(|p| format!("• {}", p.display()))
+                    .collect();
+                dialog_msg = format!(
+                    "{dialog_msg}\n\n{}\n{}",
+                    s.dialog_wipe_data_paths_label,
+                    paths.join("\n")
+                );
+            }
             let cancel = AlertDialogAction::new(keys::DIALOG_WIPE_DATA_CANCEL, s.btn_cancel);
             let confirm =
                 AlertDialogAction::new(keys::DIALOG_WIPE_DATA_CONFIRM, s.dialog_wipe_data_confirm)
@@ -2766,7 +2883,7 @@ impl Application for InstallerApp {
             let dialog = StandardAlertDialog::new(
                 keys::DIALOG_WIPE_DATA,
                 s.dialog_wipe_data_title,
-                s.fmt_dialog_wipe_data_message(&vm.manifest().app.name, &data_size),
+                dialog_msg,
             )
             .severity(AlertDialogSeverity::Destructive)
             .tone(ConfirmTone::Destructive)
