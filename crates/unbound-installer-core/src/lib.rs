@@ -37,8 +37,9 @@ pub use crate::budget::{
 pub use crate::cli::{ArtifactsSubcommand, ExitCode, RuntimeCliArgs};
 pub use crate::engine::{
     ExistingInstallState, InstallAction, InstallEngine, InstallOutcome, InstallRequest,
-    ResolvedShortcutDefaults, ShortcutResolveMode, UninstallSizeBreakdown, parse_loose_semver,
-    resolve_shortcut_defaults,
+    PathValidationCode, PathValidationIssue, PathValidationOptions, PathValidationReport,
+    PathValidationSeverity, ResolvedShortcutDefaults, ShortcutResolveMode, UninstallSizeBreakdown,
+    is_protected_system_path, parse_loose_semver, resolve_shortcut_defaults,
 };
 pub use crate::error::{InstallerError, Result};
 pub use crate::journal::{JournalEntry, TransactionJournal};
@@ -63,7 +64,7 @@ pub use crate::storage::{
 pub use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
     FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProbeStatus,
-    ProgressSink, ShortcutRequest, SystemAdapter,
+    ProgressSink, ProgressTelemetry, ShortcutRequest, SystemAdapter,
 };
 pub use crate::vars::{
     VarContext, expand_path, expand_path_checked, expand_template, find_unexpanded_env_vars,
