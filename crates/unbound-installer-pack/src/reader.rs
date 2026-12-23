@@ -1,9 +1,9 @@
 //! `UPKG` 零解压读取器、完整性校验、安全组件解压与 `PayloadSource` 实现。
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +20,12 @@ use crate::security::{
 
 /// 流式校验与解压使用的默认缓冲区大小（64 KiB）。
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Tar 归档头与对齐填充的额外流式解压余量（64 KiB），用于兼容低配额单元测试同时阻断解压炸弹。
+const STREAM_OVERHEAD_ALLOWANCE: u64 = 64 * 1024;
+
+/// 创建临时分片文件遇到命名冲突时的最大重试次数。
+const MAX_TEMP_PART_ATTEMPTS: u64 = 10_000;
 
 /// `UPKG` 安装包的零解压检视结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,14 +274,17 @@ impl UpkgReader {
                 "failed to initialize zstd decoder for component '{component_id}': {err}"
             ))
         })?;
+        let limited_decoder =
+            LimitedDecompressReader::new(decoder, stream_limit_for_quota(self.max_extract_bytes));
 
-        let mut archive = tar::Archive::new(decoder);
+        let mut archive = tar::Archive::new(limited_decoder);
         let entries = archive.entries().map_err(|err| {
             InstallerError::PayloadError(format!(
                 "failed to read tar entries for component '{component_id}': {err}"
             ))
         })?;
 
+        let mut preview_quota = ExtractionQuota::new(self.max_extract_bytes);
         let mut files = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut dirs = Vec::new();
@@ -300,6 +309,14 @@ impl UpkgReader {
 
             ensure_entry_type_allowed(entry_type, &raw_path)?;
             let clean_path = sanitize_archive_path(&raw_path)?;
+            if entry_type.is_file() {
+                let declared_size = entry.header().size().map_err(|err| {
+                    InstallerError::PayloadError(format!(
+                        "failed to read tar entry size for component '{component_id}': {err}"
+                    ))
+                })?;
+                preview_quota.consume(declared_size)?;
+            }
 
             let Some(rel_dest) = strip_component_prefix(&clean_path, &normalized_prefix) else {
                 continue;
@@ -374,8 +391,10 @@ impl UpkgReader {
                 "failed to initialize zstd decoder for component '{component_id}': {err}"
             ))
         })?;
+        let limited_decoder =
+            LimitedDecompressReader::new(decoder, stream_limit_for_quota(self.max_extract_bytes));
 
-        let mut archive = tar::Archive::new(decoder);
+        let mut archive = tar::Archive::new(limited_decoder);
         let mut quota = ExtractionQuota::new(self.max_extract_bytes);
         let mut extracted_files = Vec::new();
         let mut copy_buf = vec![0u8; STREAM_BUFFER_SIZE];
@@ -415,6 +434,9 @@ impl UpkgReader {
                 continue;
             };
 
+            // 校验目标路径在磁盘上的所有已存在段均非符号链接或 Windows Reparse Point，防止借既有软链逃逸出 dest_dir。
+            ensure_no_symlink_components(dest_dir, &rel_dest, entry_type.is_dir())?;
+
             let target_path = dest_dir.join(&rel_dest);
             if entry_type.is_dir() {
                 create_dir_all_tracked(&target_path, created_dirs)?;
@@ -424,14 +446,13 @@ impl UpkgReader {
             let parent_dir = target_path.parent().unwrap_or(dest_dir);
             create_dir_all_tracked(parent_dir, created_dirs)?;
 
-            // 先写入同目录临时分片文件，写完刷盘并释放句柄后再原子重命名到目标路径。
-            let part_path = parent_dir.join(format!(".unbound-part-{part_idx}"));
-            part_idx += 1;
+            // 以 O_CREAT|O_EXCL 独占创建同目录临时分片文件，防止预置同名软链覆盖或并发冲突；写完刷盘后再原子重命名。
+            let (part_path, mut out_file) =
+                create_unique_temp_part_file(parent_dir, &mut part_idx)?;
             let mut part_guard = TempPartGuard::new(part_path.clone());
 
             let mut file_bytes = 0u64;
             {
-                let mut out_file = File::create(&part_path)?;
                 loop {
                     cancel.check()?;
                     let read_len = entry.read(&mut copy_buf)?;
@@ -443,6 +464,7 @@ impl UpkgReader {
                     file_bytes += read_len as u64;
                 }
                 out_file.flush()?;
+                drop(out_file);
             }
 
             #[cfg(unix)]
@@ -492,6 +514,134 @@ impl Drop for TempPartGuard {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// 根据文件解压配额计算底层 Zstd 解压流硬上限，兼顾 Tar 头部填充并阻断跳过条目或预览阶段的解压炸弹。
+fn stream_limit_for_quota(max_extract_bytes: u64) -> u64 {
+    max_extract_bytes
+        .saturating_mul(2)
+        .saturating_add(STREAM_OVERHEAD_ALLOWANCE)
+}
+
+/// 带字节上限守卫的流式解压读取器，防止 Tar 头部、未命中组件或预览扫描阶段被 Zstd 解压炸弹耗尽资源。
+struct LimitedDecompressReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+}
+
+impl<R> LimitedDecompressReader<R> {
+    /// 使用指定总字节上限包装底层解压读取器。
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedDecompressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let next = self
+            .bytes_read
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("decompressed archive stream size overflowed u64"))?;
+        if next > self.max_bytes {
+            return Err(io::Error::other(format!(
+                "decompressed archive stream exceeded safety limit of {} bytes",
+                self.max_bytes
+            )));
+        }
+        self.bytes_read = next;
+        Ok(n)
+    }
+}
+
+/// 判断文件元数据是否代表符号链接或 Windows Reparse Point / Junction。
+fn metadata_is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// 逐段检查 `dest_dir` 下通往 `rel_path` 的所有已存在路径段，严禁穿越或覆盖符号链接与 Windows Reparse Point。
+fn ensure_no_symlink_components(dest_dir: &Path, rel_path: &Path, expect_dir: bool) -> Result<()> {
+    let segments: Vec<_> = rel_path
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    let mut current = dest_dir.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        current.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if metadata_is_symlink_or_reparse_point(&meta) {
+                    return Err(InstallerError::PayloadError(format!(
+                        "extraction target '{}' traverses or targets forbidden symlink '{}'",
+                        rel_path.display(),
+                        current.display()
+                    )));
+                }
+                if (!is_last || expect_dir) && !meta.is_dir() {
+                    return Err(InstallerError::PayloadError(format!(
+                        "extraction target '{}' conflicts with existing non-directory '{}'",
+                        rel_path.display(),
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// 以 `create_new(true)` 独占创建同目录临时分片文件，避免预置软链攻击与并发命名冲突。
+fn create_unique_temp_part_file(
+    parent_dir: &Path,
+    part_idx: &mut u64,
+) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_TEMP_PART_ATTEMPTS {
+        let idx = *part_idx;
+        *part_idx = part_idx.wrapping_add(1);
+        let part_path = parent_dir.join(format!(".unbound-part-{pid}-{idx}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+        {
+            Ok(file) => return Ok((part_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary part file in '{}' after {} attempts",
+            parent_dir.display(),
+            MAX_TEMP_PART_ATTEMPTS
+        ),
+    ))
 }
 
 /// 递归创建目录并按从外到内顺序记录本次实际新建的目录路径。

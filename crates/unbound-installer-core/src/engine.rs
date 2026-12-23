@@ -2299,9 +2299,16 @@ impl<'a> InstallEngine<'a> {
             request.remove_categories.as_deref(),
         );
 
-        // 7. 删除已安装业务文件与收据文件（遇外部锁降级 MoveFileExW 重启删除并上报 warnings）。
+        // 7. 删除已安装业务文件与收据文件（严格限制在安装目录边界内；遇外部锁降级重启删除并上报 warnings）。
         for file_path in &receipt.installed_files {
             cancel.check()?;
+            if !path_is_strict_descendant_ci(file_path, &install_dir) {
+                warnings.push(format!(
+                    "blocked unsafe removal of receipt file outside install directory '{}'",
+                    file_path.display()
+                ));
+                continue;
+            }
             if self.sys.path_exists(file_path)
                 && remove_file_with_reboot_fallback(self.sys, file_path, &mut warnings)?
             {
@@ -2382,20 +2389,25 @@ impl<'a> InstallEngine<'a> {
             &mut warnings,
         )?;
 
-        // 10. 尝试删除自包含卸载器副本；若当前进程即该卸载器则延迟至收尾执行同卷重命名自删。
+        // 10. 尝试删除自包含卸载器副本（严格限制在安装目录内）；若当前进程即该卸载器则延迟至收尾执行同卷重命名自删。
         let mut deferred_self_uninstaller: Option<PathBuf> = None;
-        if let Some(uninstaller) = &receipt.uninstaller_path
-            && self.sys.path_exists(uninstaller)
-        {
-            let is_self_exe = self
-                .sys
-                .current_executable()
-                .ok()
-                .is_some_and(|cur| paths_equivalent_case_insensitive(uninstaller, &cur));
-            if is_self_exe {
-                deferred_self_uninstaller = Some(uninstaller.clone());
-            } else if remove_file_with_reboot_fallback(self.sys, uninstaller, &mut warnings)? {
-                removed_files.push(uninstaller.clone());
+        if let Some(uninstaller) = &receipt.uninstaller_path {
+            if !path_is_strict_descendant_ci(uninstaller, &install_dir) {
+                warnings.push(format!(
+                    "blocked unsafe removal of uninstaller outside install directory '{}'",
+                    uninstaller.display()
+                ));
+            } else if self.sys.path_exists(uninstaller) {
+                let is_self_exe = self
+                    .sys
+                    .current_executable()
+                    .ok()
+                    .is_some_and(|cur| paths_equivalent_case_insensitive(uninstaller, &cur));
+                if is_self_exe {
+                    deferred_self_uninstaller = Some(uninstaller.clone());
+                } else if remove_file_with_reboot_fallback(self.sys, uninstaller, &mut warnings)? {
+                    removed_files.push(uninstaller.clone());
+                }
             }
         }
 
@@ -2889,12 +2901,11 @@ fn is_absolute_install_path(raw: &str) -> bool {
 /// 判断候选路径是否为受保护的系统根目录或敏感系统目录（精确拦截根目录与容器目录，但允许其合法子目录）。
 #[must_use]
 pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
-    let raw = path.to_string_lossy();
-    let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
-    let trimmed = norm.trim_end_matches('/');
+    let norm = crate::traits::normalize_lexical_path(path, true);
+    let trimmed = norm.as_str();
 
     // POSIX 根目录与敏感系统路径。
-    if norm == "/" || trimmed.is_empty() {
+    if trimmed == "/" || trimmed.is_empty() {
         return true;
     }
     const POSIX_EXACT_PROTECTED: &[&str] = &[
@@ -2931,11 +2942,7 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     // 动态读取 SystemRoot / WINDIR 环境变量保护对应子树。
     for env_key in ["SYSTEMROOT", "WINDIR"] {
         if let Some(val) = sys.env_var(env_key) {
-            let env_norm = val
-                .trim()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
+            let env_norm = crate::traits::normalize_lexical_path_str(&val, true);
             if !env_norm.is_empty()
                 && (trimmed == env_norm || trimmed.starts_with(&format!("{env_norm}/")))
             {
@@ -2979,15 +2986,10 @@ fn component_is_active(component: &Option<String>, selected: &HashSet<&str>) -> 
     }
 }
 
-/// 跨平台比较两条路径是否等价（统一分隔符、去除尾部斜杠并忽略 ASCII 大小写）。
+/// 跨平台比较两条路径是否等价（词法消解 `.` / `..`、统一分隔符并忽略 ASCII 大小写）。
 pub(crate) fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
-    let normalize = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    normalize(lhs) == normalize(rhs)
+    crate::traits::normalize_lexical_path(lhs, true)
+        == crate::traits::normalize_lexical_path(rhs, true)
 }
 
 /// 判断单条存储路径在当前卸载勾选状态或显式分类过滤下是否应当被清理。
@@ -3115,12 +3117,9 @@ pub(crate) fn is_cross_platform_absolute(path: &Path) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-/// 规范化路径用于跨平台大小写不敏感前缀比对（统一 `/` 分隔符、去除尾斜杠并转小写）。
+/// 规范化路径用于跨平台大小写不敏感前缀比对（词法消解 `.` / `..`、统一 `/` 分隔符并转小写）。
 fn normalize_path_ci(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+    crate::traits::normalize_lexical_path(path, true)
 }
 
 /// 判断 `candidate` 是否为 `root` 的严格后代路径（不含 `root` 自身，大小写不敏感）。
@@ -3129,6 +3128,9 @@ fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
     let r = normalize_path_ci(root);
     if r.is_empty() || c == r {
         return false;
+    }
+    if r == "/" {
+        return c.starts_with('/') && !c.starts_with("//");
     }
     c.starts_with(&format!("{r}/"))
 }

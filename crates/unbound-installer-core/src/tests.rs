@@ -3494,3 +3494,172 @@ fn engine_extract_stage_emits_byte_telemetry_and_sub_progress() {
     assert!(extract_events.iter().all(|e| e.stage_percent.is_some()));
     assert!(extract_events.iter().all(|e| e.percent <= 70));
 }
+
+#[test]
+fn lexical_path_guards_block_traversal_and_duplicate_separators() {
+    let sys = StubSystem::new();
+
+    // 受保护系统路径：拦截 .. 穿越与冗余斜杠绕过。
+    for protected in [
+        "/etc/foo/..",
+        "///etc/.",
+        "/usr/local/..",
+        "/opt/app/..",
+        "C:\\Windows\\..\\Windows\\System32",
+        "C:\\\\Windows",
+        "C:\\Program Files\\MyApp\\..",
+        "C:\\Windows\\System32\\..\\..",
+    ] {
+        assert!(
+            crate::is_protected_system_path(Path::new(protected), &sys),
+            "expected protected system path to be blocked: {protected}"
+        );
+    }
+
+    // 清理安全根与共享命名空间守卫：拦截 .. 穿越、冗余斜杠与空字节。
+    for unsafe_cleanup in [
+        "/virtual/users/alice/AppData/Local/MyApp/..",
+        "/virtual/users/alice/.config/MyApp/..",
+        "///etc",
+        "/opt/app\0bad",
+    ] {
+        assert!(
+            !crate::is_safe_cleanup_path(Path::new(unsafe_cleanup), &sys),
+            "expected unsafe cleanup path to be blocked: {unsafe_cleanup}"
+        );
+    }
+
+    assert!(crate::is_shared_namespace_path(Path::new(
+        "C:\\Users\\Tester\\AppData\\Local\\unbound-ui\\sub\\.."
+    )));
+    assert!(crate::is_shared_namespace_path(Path::new(
+        "/home/tester/.local/share/unbound-ui/instances/sub/.."
+    )));
+
+    // 子树包含判定：防止 .. 逃逸根目录，同时兼容冗余斜杠与 POSIX 根。
+    assert!(!crate::traits::path_is_within(
+        Path::new("/opt/app/sub/../../etc/passwd"),
+        Path::new("/opt/app")
+    ));
+    assert!(crate::traits::path_is_within(
+        Path::new("/opt/app//sub/./bin"),
+        Path::new("/opt/app/")
+    ));
+    assert!(crate::traits::path_is_within(
+        Path::new("/opt/app"),
+        Path::new("/")
+    ));
+
+    // 清单存储路径校验：拒绝 .. 与空字节，同时收紧宽泛通配符。
+    let traversal_spec = StoragePathSpec {
+        path: "%LOCALAPPDATA%/MyApp/..".to_owned(),
+        category: StorageCategory::Cache,
+        cleanup_policy: CleanupPolicy::RemoveByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    };
+    assert!(crate::validate_storage_path_spec(&traversal_spec).is_err());
+
+    let nul_spec = StoragePathSpec {
+        path: "%LOCALAPPDATA%/MyApp\0bad".to_owned(),
+        category: StorageCategory::Cache,
+        cleanup_policy: CleanupPolicy::RemoveByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    };
+    assert!(crate::validate_storage_path_spec(&nul_spec).is_err());
+
+    for broad in [
+        "*", "**", "***", "*.*", "*.*.*", "?*", "??", ".*", "../a.log",
+    ] {
+        assert!(
+            !crate::is_scoped_match_glob(broad),
+            "expected broad or unsafe glob to be rejected: {broad}"
+        );
+    }
+    for scoped in ["*.log", "dunting-*.json", "app_?"] {
+        assert!(
+            crate::is_scoped_match_glob(scoped),
+            "expected scoped glob to be accepted: {scoped}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_blocks_receipt_files_and_uninstaller_outside_install_dir() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+
+    let install_outcome = engine
+        .execute(
+            InstallRequest::for_manifest(manifest.clone(), InstallAction::Install),
+            Some(&payload),
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("initial install succeeds");
+
+    // 在安装目录之外预置哨兵文件，并篡改收据企图借卸载删除越界路径。
+    let outside_file = PathBuf::from("C:\\Outside\\sentinel.txt");
+    let outside_uninstaller = PathBuf::from("C:\\Outside\\keep-uninstall.exe");
+    sys.write_file(&outside_file, b"do-not-delete")
+        .expect("write outside sentinel");
+    sys.write_file(&outside_uninstaller, b"do-not-delete-uninstaller")
+        .expect("write outside uninstaller");
+
+    let mut receipt = InstallReceipt::load_from_adapter(&sys, &install_outcome.install_dir)
+        .expect("load receipt")
+        .expect("receipt present");
+    receipt.installed_files.push(outside_file.clone());
+    receipt.installed_files.push(
+        install_outcome
+            .install_dir
+            .join("sub/../../Outside/sentinel.txt"),
+    );
+    receipt.uninstaller_path = Some(outside_uninstaller.clone());
+    receipt
+        .save_to_adapter(&sys)
+        .expect("save tampered receipt");
+
+    let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
+    uninstall_req.install_dir = Some(install_outcome.install_dir.clone());
+    let uninstall_outcome = engine
+        .execute(
+            uninstall_req,
+            None,
+            &NoopProgressSink,
+            &CancellationToken::new(),
+        )
+        .expect("uninstall succeeds while blocking out-of-bounds files");
+
+    assert!(
+        sys.path_exists(&outside_file),
+        "outside file must not be deleted during uninstall"
+    );
+    assert!(
+        sys.path_exists(&outside_uninstaller),
+        "outside uninstaller path must not be deleted during uninstall"
+    );
+    assert!(
+        !uninstall_outcome.removed_files.contains(&outside_file),
+        "outside file must not appear in removed_files"
+    );
+    assert!(
+        uninstall_outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked unsafe removal of receipt file outside install directory")),
+        "expected warning for out-of-bounds receipt file, got: {:?}",
+        uninstall_outcome.warnings
+    );
+    assert!(
+        uninstall_outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked unsafe removal of uninstaller outside install directory")),
+        "expected warning for out-of-bounds uninstaller, got: {:?}",
+        uninstall_outcome.warnings
+    );
+}
