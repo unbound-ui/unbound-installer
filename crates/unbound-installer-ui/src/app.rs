@@ -33,12 +33,13 @@ use unbound_platform::{
 };
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
-    AlertDesc, BadgeDesc, ButtonDesc, ButtonSize, ButtonVariant, CheckState, CheckboxDesc,
-    ContextClose, ContextMenuState, ControlState, DedupPolicy, MenuDesc, MenuItem, NoticeEntry,
-    NoticeManager, NoticeSeverity, PathPickerDesc, ProgressDesc, RichTextLineDesc, Severity,
-    TerminalViewDesc, TextCtx, TitleBarBackdropMode, TitleBarDesc, UiWidget, WidgetInputEvent,
-    WidgetOutput, WidgetReduceCtx, WidgetReduceOutcome, WindowCaptionLabels, WizardStep,
-    WizardStepStatus, WizardStepsDesc, WizardStepsOverflow, append_subdir_if_missing,
+    AlertDesc, BadgeDesc, ButtonDesc, ButtonSize, ButtonVariant, CheckBoxWithDescriptionDesc,
+    CheckBoxWithDescriptionTone, CheckState, CheckboxDesc, ContextClose, ContextMenuState,
+    ControlState, DedupPolicy, MenuDesc, MenuItem, NoticeEntry, NoticeManager, NoticeSeverity,
+    PathPickerDesc, ProgressDesc, RichTextLineDesc, Severity, TerminalViewDesc, TextCtx,
+    TitleBarBackdropMode, TitleBarDesc, UiWidget, WidgetInputEvent, WidgetOutput, WidgetReduceCtx,
+    WidgetReduceOutcome, WindowCaptionLabels, WizardStep, WizardStepStatus, WizardStepsDesc,
+    WizardStepsOverflow, append_subdir_if_missing,
 };
 
 use unbound_installer_core::{
@@ -1723,31 +1724,24 @@ impl InstallerApp {
                     editorial_hairline(col, 1477, colors.hairline);
                 }
 
-                // 1. 软件本体（BG-02 🔴 降级：标准 CheckboxDesc 锁定禁用 + 文本行说明）。
+                // 1. 软件本体（BG-02：上游 CheckBoxWithDescriptionDesc 恒勾选禁用卡片行）。
                 col.row_between(1453, |row| {
-                    controlled_checkbox(
+                    checkbox_with_description_card(
                         row,
                         keys::CHECK_UNINSTALL_APP_LOCKED,
-                        CheckboxDesc::new(
+                        CheckBoxWithDescriptionDesc::new(
                             Rect::ZERO,
                             format!(
                                 "{} ({})",
                                 s.uninstall_app_files_title, s.component_required_badge
                             ),
+                            s.uninstall_app_files_locked_note,
                         )
                         .with_checked(true)
                         .with_disabled(true),
                     );
                     editorial_text(row, 1455, &app_size_text, 12.5, 500, colors.ink_1, true);
                 });
-                editorial_text_wrapped(
-                    col,
-                    1456,
-                    s.uninstall_app_files_locked_note,
-                    11.5,
-                    400,
-                    colors.ink_3,
-                );
 
                 // 2. 缓存文件（默认勾选，可取消）。
                 col.row_between(1457, |row| {
@@ -1761,13 +1755,22 @@ impl InstallerApp {
                 });
                 editorial_text_wrapped(col, 1459, s.uninstall_cache_desc, 11.5, 400, colors.ink_3);
 
-                // 3. 用户数据（BG-08 🔴 降级：标准 CheckboxDesc + AlertDesc 警告 + 危险色文本）。
+                // 3. 用户数据（BG-08：上游 CheckBoxWithDescriptionDesc 勾选后切至 Danger 语义高亮）。
                 col.row_between(1460, |row| {
-                    controlled_checkbox(
+                    checkbox_with_description_card(
                         row,
                         keys::CHECK_REMOVE_DATA,
-                        CheckboxDesc::new(Rect::ZERO, s.uninstall_user_data_title)
-                            .with_checked(vm.remove_data()),
+                        CheckBoxWithDescriptionDesc::new(
+                            Rect::ZERO,
+                            s.uninstall_user_data_title,
+                            s.uninstall_user_data_desc,
+                        )
+                        .with_checked(vm.remove_data())
+                        .with_tone(if vm.remove_data() {
+                            CheckBoxWithDescriptionTone::Danger
+                        } else {
+                            CheckBoxWithDescriptionTone::Default
+                        }),
                     );
                     editorial_text(
                         row,
@@ -1783,18 +1786,6 @@ impl InstallerApp {
                         true,
                     );
                 });
-                editorial_text_wrapped(
-                    col,
-                    1462,
-                    s.uninstall_user_data_desc,
-                    11.5,
-                    400,
-                    if vm.remove_data() {
-                        colors.danger
-                    } else {
-                        colors.ink_3
-                    },
-                );
 
                 if vm.remove_data() {
                     col.alert(
@@ -3549,6 +3540,19 @@ fn controlled_checkbox(ui: &mut ViewBuilder<'_>, key: u64, desc: CheckboxDesc) {
     ui.add_with_layout(key, layout, ControlledCheckboxWidget(desc));
 }
 
+/// 发射带说明文本的复合复选框卡片（占满同行剩余宽度并与右侧体积列对齐）。
+fn checkbox_with_description_card(
+    ui: &mut ViewBuilder<'_>,
+    key: u64,
+    desc: CheckBoxWithDescriptionDesc,
+) {
+    let mut layout = RawNodeDesc::container();
+    layout.flex_grow = 1.0;
+    layout.flex_shrink = 1.0;
+    layout.min_width = Dim::px(0.0);
+    ui.add_with_layout(key, layout, desc);
+}
+
 /// 包装标准 [`ButtonDesc`] 以在无 `ButtonDesc::disabled` 字段时真实禁用点击与渲染禁用态（BG-01 / BG-09）。
 #[derive(Clone, Debug)]
 struct DisabledAwareButton {
@@ -4013,10 +4017,29 @@ mod tests {
         assert!(harness.runtime().state().view_model().remove_cache());
         assert!(!harness.runtime().state().view_model().remove_data());
 
-        // 切换缓存与数据复选框。
+        // BG-02：软件本体为恒勾选禁用态 CheckBoxWithDescriptionDesc，正常参与布局但点击不产生副作用。
+        assert!(
+            harness
+                .runtime()
+                .widget_rect(keys::CHECK_UNINSTALL_APP_LOCKED)
+                .is_some(),
+            "BG-02 locked app files card should be laid out"
+        );
+        click_widget(&mut harness, keys::CHECK_UNINSTALL_APP_LOCKED);
+        assert_eq!(
+            harness.runtime().state().view_model().page(),
+            WizardPage::UninstallConfirm
+        );
+
+        // 切换缓存与数据复选框（BG-08 使用 CheckBoxWithDescriptionDesc，勾选后切至 Danger 语义）。
         click_widget(&mut harness, keys::CHECK_REMOVE_CACHE);
         click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
         assert!(!harness.runtime().state().view_model().remove_cache());
+        assert!(harness.runtime().state().view_model().remove_data());
+        // BG-08 勾选后仍保持可点击切换回未勾选安全态。
+        click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
+        assert!(!harness.runtime().state().view_model().remove_data());
+        click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
         assert!(harness.runtime().state().view_model().remove_data());
     }
 
