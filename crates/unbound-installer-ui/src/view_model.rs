@@ -11,15 +11,18 @@ use unbound_widgets::{ConsoleBuffer, LogLevel, LogStream};
 
 use crate::extension::CustomPageSpec;
 
+use crate::i18n::UiStrings;
+
 use unbound_installer_core::{
-    ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallOutcome, InstallProgress,
-    InstallRequest, InstallScope, InstallStage, InstallerManifest, ResolvedShortcutDefaults,
+    ComponentSpec, ExistingInstallState, ExitCode, InstallAction, InstallEngine, InstallOutcome,
+    InstallProgress, InstallRequest, InstallScope, InstallStage, InstallerManifest,
+    PathValidationOptions, PathValidationReport, PathValidationSeverity, ResolvedShortcutDefaults,
     ScopePolicy, ShortcutRequirement, ShortcutResolveMode, SystemAdapter, UninstallSizeBreakdown,
     resolve_shortcut_defaults,
 };
 
-/// 进度日志缓冲最大保留条数，防止长时间解压导致内存无限增长。
-const MAX_RECENT_LOGS: usize = 200;
+/// 大文件长时间无字节推进时触发停滞提示的阈值（毫秒）。
+const STALL_HINT_THRESHOLD_MS: u64 = 15_000;
 
 /// 安装向导页面枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +141,40 @@ pub struct WizardViewModel {
     blocking_processes: Vec<String>,
     /// 下次执行安装/卸载时是否自动关闭阻塞进程。
     close_running_processes: bool,
+    /// BG-04：降级检测时用户是否已显式勾选知情确认。
+    downgrade_confirmed: bool,
+    /// BG-15：初始默认安装目录（用于恢复默认与作用域对比）。
+    default_install_dir: PathBuf,
+    /// BG-15：用户是否手动修改过安装目录。
+    install_dir_customized: bool,
+    /// BG-15：切换作用域时保留了自定义目录后的待确认冲突 `(新作用域, 该作用域默认目录)`。
+    pending_scope_conflict: Option<(InstallScope, PathBuf)>,
+    /// BG-03：安装目录前置环境校验报告。
+    path_validation: Option<PathValidationReport>,
+    /// BG-05：累计已处理字节数。
+    bytes_processed: u64,
+    /// BG-05：总字节数。
+    total_bytes: u64,
+    /// BG-05：平滑速率（B/s）。
+    bytes_per_second: Option<u64>,
+    /// BG-05：预估剩余秒数。
+    eta_seconds: Option<u64>,
+    /// BG-05：已耗时（毫秒）。
+    elapsed_ms: u64,
+    /// BG-05：当前阶段子进度（0..=100）。
+    stage_percent: Option<u8>,
+    /// BG-05：上次字节数推进时的已耗时时间戳（毫秒），用于停滞提示判定。
+    last_byte_progress_ms: u64,
+    /// BG-06：日志区是否仅显示警告与错误。
+    log_filter_warn_error: bool,
+    /// BG-08：清理用户数据高危卸载二次确认对话框是否打开。
+    wipe_data_dialog_open: bool,
+    /// BG-08：高危卸载对话框内确认复选框状态。
+    wipe_data_confirmed: bool,
+    /// BG-09：取消与回滚确认对话框是否打开。
+    cancel_dialog_open: bool,
+    /// Variant B：底部详情/日志折叠抽屉是否展开。
+    drawer_open: bool,
 }
 
 impl WizardViewModel {
@@ -163,8 +200,9 @@ impl WizardViewModel {
         default_dir: impl Into<PathBuf>,
         sys: &dyn SystemAdapter,
     ) -> Self {
+        let initial_default_dir: PathBuf = default_dir.into();
         let mut scope = manifest.install.default_scope;
-        let mut install_dir = default_dir.into();
+        let mut install_dir = initial_default_dir.clone();
         let mut selected_components = HashSet::new();
 
         // 根据既有安装状态推导默认生命周期动作，并尽量继承已有收据的组件与作用域。
@@ -202,6 +240,7 @@ impl WizardViewModel {
             }
         }
 
+        let has_path_entries = !manifest.path_entries.is_empty();
         let shortcut_defaults = resolve_shortcut_defaults(
             &manifest,
             action,
@@ -220,7 +259,7 @@ impl WizardViewModel {
             selected_components,
             create_start_menu_shortcuts: shortcut_defaults.start_menu,
             create_desktop_shortcuts: shortcut_defaults.desktop,
-            add_to_path: true,
+            add_to_path: has_path_entries,
             launch_after_finish: true,
             progress_percent: 0,
             current_stage: None,
@@ -241,6 +280,23 @@ impl WizardViewModel {
             active_custom_page: None,
             blocking_processes: Vec::new(),
             close_running_processes: false,
+            downgrade_confirmed: false,
+            default_install_dir: initial_default_dir,
+            install_dir_customized: false,
+            pending_scope_conflict: None,
+            path_validation: None,
+            bytes_processed: 0,
+            total_bytes: 0,
+            bytes_per_second: None,
+            eta_seconds: None,
+            elapsed_ms: 0,
+            stage_percent: None,
+            last_byte_progress_ms: 0,
+            log_filter_warn_error: false,
+            wipe_data_dialog_open: false,
+            wipe_data_confirmed: false,
+            cancel_dialog_open: false,
+            drawer_open: false,
         };
         vm.enforce_component_invariants();
         vm
@@ -292,6 +348,12 @@ impl WizardViewModel {
         if self.uninstall_breakdown.is_none() {
             self.uninstall_scan_state = UninstallScanState::Failed;
         }
+    }
+
+    /// 重置卸载体积扫描状态，允许在扫描失败后重新触发后台扫描。
+    pub fn retry_uninstall_scan(&mut self) {
+        self.uninstall_breakdown = None;
+        self.uninstall_scan_state = UninstallScanState::Idle;
     }
 
     /// 返回卸载时是否清理缓存目录。
@@ -684,14 +746,64 @@ impl WizardViewModel {
             return true;
         }
         match self.page {
-            WizardPage::Welcome => true,
+            WizardPage::Welcome => !self.is_downgrade() || self.downgrade_confirmed,
             WizardPage::Maintenance => self.available_maintenance_actions().contains(&self.action),
             WizardPage::License => self.license_accepted,
             WizardPage::Options => {
-                self.is_install_dir_valid() && !self.selected_components.is_empty()
+                self.is_install_dir_valid()
+                    && !self.selected_components.is_empty()
+                    && !self.preflight_has_blocking_errors()
+                    && (!self.is_downgrade() || self.downgrade_confirmed)
             }
             WizardPage::UninstallConfirm => true,
             WizardPage::Installing | WizardPage::Complete | WizardPage::Error => false,
+        }
+    }
+
+    /// 返回当前主按钮处于禁用态时的本地化内联原因（BG-01）；可用时返回 `None`。
+    #[must_use]
+    pub fn disabled_reason(&self, s: &UiStrings) -> Option<String> {
+        if self.active_custom_page.is_some() {
+            return None;
+        }
+        match self.page {
+            WizardPage::Welcome if self.is_downgrade() && !self.downgrade_confirmed => {
+                Some(s.disabled_reason_downgrade_unconfirmed.to_owned())
+            }
+            WizardPage::License if !self.license_accepted => {
+                Some(s.disabled_reason_license.to_owned())
+            }
+            WizardPage::Options => {
+                if !self.is_install_dir_valid() {
+                    return Some(s.disabled_reason_invalid_dir.to_owned());
+                }
+                if let Some(report) = &self.path_validation
+                    && let Some(err) = report.first_error()
+                {
+                    let reason = match err.code {
+                        unbound_installer_core::PathValidationCode::SystemProtected => {
+                            s.disabled_reason_system_protected
+                        }
+                        unbound_installer_core::PathValidationCode::NotWritable
+                        | unbound_installer_core::PathValidationCode::ElevationRequired => {
+                            s.disabled_reason_not_writable
+                        }
+                        unbound_installer_core::PathValidationCode::InsufficientDiskSpace => {
+                            s.disabled_reason_no_space
+                        }
+                        unbound_installer_core::PathValidationCode::ProcessRunning => {
+                            s.disabled_reason_process_running
+                        }
+                        _ => s.disabled_reason_invalid_dir,
+                    };
+                    return Some(reason.to_owned());
+                }
+                if self.is_downgrade() && !self.downgrade_confirmed {
+                    return Some(s.disabled_reason_downgrade_unconfirmed.to_owned());
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -849,19 +961,60 @@ impl WizardViewModel {
     }
 
     /// 切换安装作用域并更新对应的默认安装目录（受 `ScopePolicy` 与 `allow_scope_change` 约束）。
+    ///
+    /// 若用户此前手动修改过安装目录且与新作用域默认目录不同，则保留自定义目录并记录待确认冲突（BG-15）。
     pub fn set_scope(&mut self, scope: InstallScope, new_default_dir: impl Into<PathBuf>) {
         if !self.can_change_scope() {
             return;
         }
+        let target = new_default_dir.into();
         self.scope = scope;
-        self.install_dir = new_default_dir.into();
+        if self.install_dir_customized && self.install_dir != target {
+            self.pending_scope_conflict = Some((scope, target));
+        } else {
+            self.install_dir = target;
+            self.pending_scope_conflict = None;
+        }
+        self.path_validation = None;
     }
 
     /// 设置目标安装目录（当允许修改目录或目录为空时生效）。
     pub fn set_install_dir(&mut self, path: impl Into<PathBuf>) {
         if self.can_change_dir() || self.install_dir.as_os_str().is_empty() {
-            self.install_dir = path.into();
+            let next = path.into();
+            if next != self.install_dir {
+                self.install_dir_customized = next != self.default_install_dir;
+                self.pending_scope_conflict = None;
+                self.path_validation = None;
+                self.install_dir = next;
+            }
         }
+    }
+
+    /// 用户确认在切换作用域后继续保留自定义安装目录（BG-15）。
+    pub fn keep_custom_dir(&mut self) {
+        self.pending_scope_conflict = None;
+    }
+
+    /// 用户选择改为使用新作用域对应的默认安装目录（BG-15）。
+    pub fn use_scope_default_dir(&mut self) {
+        if let Some((_scope, default_dir)) = self.pending_scope_conflict.take() {
+            self.install_dir = default_dir;
+            self.install_dir_customized = false;
+            self.path_validation = None;
+        }
+    }
+
+    /// 返回切换作用域时保留自定义目录后产生的待确认冲突（BG-15）。
+    #[must_use]
+    pub const fn pending_scope_conflict(&self) -> Option<&(InstallScope, PathBuf)> {
+        self.pending_scope_conflict.as_ref()
+    }
+
+    /// 返回用户是否手动修改过安装目录（BG-15）。
+    #[must_use]
+    pub const fn is_install_dir_customized(&self) -> bool {
+        self.install_dir_customized
     }
 
     /// 切换指定可选组件的勾选状态，并自动联动必选组件与依赖图。
@@ -1066,7 +1219,7 @@ impl WizardViewModel {
             create_desktop_shortcuts,
             add_to_path: self.add_to_path,
             allow_elevation: matches!(self.scope, InstallScope::PerMachine),
-            allow_downgrade: false,
+            allow_downgrade: self.is_downgrade() && self.downgrade_confirmed,
             dry_run: false,
             force: false,
             elevation_args: self.build_elevation_args(),
@@ -1077,11 +1230,29 @@ impl WizardViewModel {
         }
     }
 
-    /// 消费一条来自安装引擎的进度事件并更新进度条与最近日志。
+    /// 消费一条来自安装引擎的进度事件并更新进度条、遥测指标与最近日志（BG-05）。
     pub fn apply_progress(&mut self, event: InstallProgress) {
         self.current_stage = Some(event.stage);
         self.progress_percent = event.percent.min(100);
         self.stage_label = event.message.clone();
+
+        if event.bytes_processed > self.bytes_processed {
+            self.last_byte_progress_ms = event.elapsed_ms;
+        }
+        if event.bytes_processed > 0 || event.total_bytes > 0 {
+            self.bytes_processed = event.bytes_processed;
+            self.total_bytes = event.total_bytes;
+        }
+        if event.bytes_per_second.is_some() {
+            self.bytes_per_second = event.bytes_per_second;
+        }
+        if event.eta_seconds.is_some() {
+            self.eta_seconds = event.eta_seconds;
+        }
+        if event.elapsed_ms > 0 {
+            self.elapsed_ms = event.elapsed_ms;
+        }
+        self.stage_percent = event.stage_percent.map(|p| p.min(100));
 
         let log_line = match event.detail {
             Some(detail) if !detail.is_empty() => format!("{} - {}", event.message, detail),
@@ -1150,7 +1321,9 @@ impl WizardViewModel {
         true
     }
 
-    /// 从错误页点击 Retry 返回配置页以便重新尝试。
+    /// 从错误页点击 Retry（BG-11）：
+    /// - `Repair` / `Uninstall` 失败时直接重新进入 `Installing` 重试；
+    /// - 其余场景返回 `Options` 配置页以便调整参数后重试。
     pub fn restart_from_error(&mut self) -> bool {
         if self.page != WizardPage::Error {
             return false;
@@ -1158,15 +1331,17 @@ impl WizardViewModel {
         self.error_message = None;
         self.rolled_back = false;
         self.cancelling = false;
-        self.page = if self.requires_maintenance()
+        if self.requires_maintenance()
             && matches!(
                 self.action,
                 InstallAction::Repair | InstallAction::Uninstall
-            ) {
-            WizardPage::Maintenance
+            )
+        {
+            self.reset_execution_state();
+            self.page = WizardPage::Installing;
         } else {
-            WizardPage::Options
-        };
+            self.page = WizardPage::Options;
+        }
         true
     }
 
@@ -1240,6 +1415,14 @@ impl WizardViewModel {
         self.outcome = None;
         self.error_message = None;
         self.rolled_back = false;
+        self.bytes_processed = 0;
+        self.total_bytes = 0;
+        self.bytes_per_second = None;
+        self.eta_seconds = None;
+        self.elapsed_ms = 0;
+        self.stage_percent = None;
+        self.last_byte_progress_ms = 0;
+        self.cancel_dialog_open = false;
         self.recent_logs.clear();
         Arc::make_mut(&mut self.console_buffer).clear();
         self.stage_label = match self.action {
@@ -1251,18 +1434,251 @@ impl WizardViewModel {
         };
     }
 
-    /// 追加一条常规标准输出日志并在超出上限时淘汰最旧记录。
+    /// 追加一条常规标准输出日志（BG-06：不再静默截断）。
     fn push_log(&mut self, line: String) {
         self.push_log_with(LogStream::Stdout, LogLevel::Info, line);
     }
 
-    /// 按指定流与日志级别追加一条日志，同步写入共享 `ConsoleBuffer` 与最近日志列表。
+    /// 按指定流与日志级别追加一条日志，同步写入共享 `ConsoleBuffer` 与完整日志列表（BG-06）。
     fn push_log_with(&mut self, stream: LogStream, level: LogLevel, line: String) {
         Arc::make_mut(&mut self.console_buffer).push_line(stream, level, &line);
-        if self.recent_logs.len() >= MAX_RECENT_LOGS {
-            self.recent_logs.remove(0);
-        }
         self.recent_logs.push(line);
+    }
+
+    /// 判断当前是否处于降级安装场景（BG-04）。
+    #[must_use]
+    pub const fn is_downgrade(&self) -> bool {
+        self.existing_state.is_downgrade()
+    }
+
+    /// 返回降级确认复选框当前状态（BG-04）。
+    #[must_use]
+    pub const fn downgrade_confirmed(&self) -> bool {
+        self.downgrade_confirmed
+    }
+
+    /// 设置降级确认复选框状态（BG-04）。
+    pub fn set_downgrade_confirmed(&mut self, confirmed: bool) {
+        self.downgrade_confirmed = confirmed;
+    }
+
+    /// 判断当前清单是否声明了需要写入 PATH 的目录（BG-14）。
+    #[must_use]
+    pub fn has_path_entries(&self) -> bool {
+        !self.manifest.path_entries.is_empty()
+    }
+
+    /// 返回当前是否包含前置环境校验阻塞错误（BG-03）。
+    #[must_use]
+    pub fn preflight_has_blocking_errors(&self) -> bool {
+        self.path_validation
+            .as_ref()
+            .is_some_and(PathValidationReport::has_errors)
+    }
+
+    /// 返回最近一次前置环境校验报告（BG-03）。
+    #[must_use]
+    pub const fn path_validation(&self) -> Option<&PathValidationReport> {
+        self.path_validation.as_ref()
+    }
+
+    /// 显式写入前置环境校验报告（BG-03）。
+    pub fn set_path_validation(&mut self, report: PathValidationReport) {
+        self.path_validation = Some(report);
+    }
+
+    /// 调用 `InstallEngine::validate_install_dir` 执行前置路径/权限/空间/进程校验（BG-03）。
+    pub fn revalidate_install_dir(&mut self, sys: &dyn SystemAdapter) -> &PathValidationReport {
+        let mut opts = PathValidationOptions::new(self.scope, self.estimated_size_bytes());
+        opts.running_process_names = self.manifest.install.running_process_names.clone();
+        opts.check_elevation = matches!(self.scope, InstallScope::PerMachine);
+        let engine = InstallEngine::new(sys);
+        let report = engine.validate_install_dir(&self.install_dir, &opts);
+        self.path_validation = Some(report);
+        self.path_validation.as_ref().expect("just inserted")
+    }
+
+    /// 使用默认系统适配器执行前置环境校验（BG-03）。
+    pub fn revalidate_install_dir_with_default(&mut self) -> &PathValidationReport {
+        let sys = unbound_installer_win::default_system_adapter();
+        self.revalidate_install_dir(sys.as_ref())
+    }
+
+    /// 切换是否开启“自动关闭运行中进程”选项（BG-03 一键修复）。
+    pub fn set_close_running_processes(&mut self, enabled: bool) {
+        self.close_running_processes = enabled;
+    }
+
+    /// 返回当前是否已开启自动关闭运行中进程。
+    #[must_use]
+    pub const fn close_running_processes(&self) -> bool {
+        self.close_running_processes
+    }
+
+    /// 恢复安装选项页全部配置为清单默认值（BG-10）。
+    pub fn reset_options_to_default(&mut self, sys: &dyn SystemAdapter) {
+        self.scope = self.manifest.install.default_scope;
+        self.install_dir = self.default_install_dir.clone();
+        self.install_dir_customized = false;
+        self.pending_scope_conflict = None;
+        self.path_validation = None;
+        self.selected_components.clear();
+        for comp in &self.manifest.components {
+            if comp.required || comp.default_selected {
+                self.selected_components.insert(comp.id.clone());
+            }
+        }
+        let defaults = resolve_shortcut_defaults(
+            &self.manifest,
+            self.action,
+            None,
+            sys,
+            ShortcutResolveMode::Interactive,
+        );
+        self.create_start_menu_shortcuts = defaults.start_menu;
+        self.create_desktop_shortcuts = defaults.desktop;
+        self.add_to_path = self.has_path_entries();
+        self.close_running_processes = false;
+        self.enforce_component_invariants();
+    }
+
+    /// BG-05：返回累计已处理字节数。
+    #[must_use]
+    pub const fn bytes_processed(&self) -> u64 {
+        self.bytes_processed
+    }
+
+    /// BG-05：返回总字节数。
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// BG-05：返回平滑速率（B/s）。
+    #[must_use]
+    pub const fn bytes_per_second(&self) -> Option<u64> {
+        self.bytes_per_second
+    }
+
+    /// BG-05：返回预估剩余秒数。
+    #[must_use]
+    pub const fn eta_seconds(&self) -> Option<u64> {
+        self.eta_seconds
+    }
+
+    /// BG-05：返回已耗时（毫秒）。
+    #[must_use]
+    pub const fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms
+    }
+
+    /// BG-05：返回当前阶段子进度（0..=100）。
+    #[must_use]
+    pub const fn stage_percent(&self) -> Option<u8> {
+        self.stage_percent
+    }
+
+    /// BG-05：大文件/阶段长时间无字节推进时返回 `true`，提示用户仍在解压。
+    #[must_use]
+    pub const fn is_stalled(&self) -> bool {
+        self.total_bytes > 0
+            && self.bytes_processed < self.total_bytes
+            && self.elapsed_ms.saturating_sub(self.last_byte_progress_ms) >= STALL_HINT_THRESHOLD_MS
+    }
+
+    /// BG-06：返回日志总条数（直接来自 `ConsoleBuffer` 单一源）。
+    #[must_use]
+    pub fn log_count(&self) -> usize {
+        self.console_buffer.len()
+    }
+
+    /// BG-06：返回日志筛选是否仅显示警告与错误。
+    #[must_use]
+    pub const fn log_filter_warn_error(&self) -> bool {
+        self.log_filter_warn_error
+    }
+
+    /// BG-06：设置日志筛选模式。
+    pub fn set_log_filter_warn_error(&mut self, only_warn_error: bool) {
+        self.log_filter_warn_error = only_warn_error;
+    }
+
+    /// BG-06：按当前筛选条件导出纯文本日志（用于复制与保存 `.log`）。
+    #[must_use]
+    pub fn export_logs_text(&self) -> String {
+        let filter = if self.log_filter_warn_error {
+            unbound_widgets::ConsoleFilter {
+                show_stdout: true,
+                show_stderr: true,
+                show_system: true,
+                min_level: LogLevel::Warn,
+            }
+        } else {
+            unbound_widgets::ConsoleFilter::default()
+        };
+        self.console_buffer.export_plain_text(filter, "")
+    }
+
+    /// BG-08：高危卸载二次确认对话框是否打开。
+    #[must_use]
+    pub const fn wipe_data_dialog_open(&self) -> bool {
+        self.wipe_data_dialog_open
+    }
+
+    /// BG-08：设置高危卸载二次确认对话框开关。
+    pub fn set_wipe_data_dialog_open(&mut self, open: bool) {
+        self.wipe_data_dialog_open = open;
+        if !open {
+            self.wipe_data_confirmed = false;
+        }
+    }
+
+    /// BG-08：高危卸载确认框勾选状态。
+    #[must_use]
+    pub const fn wipe_data_confirmed(&self) -> bool {
+        self.wipe_data_confirmed
+    }
+
+    /// BG-08：设置高危卸载确认框勾选状态。
+    pub fn set_wipe_data_confirmed(&mut self, confirmed: bool) {
+        self.wipe_data_confirmed = confirmed;
+    }
+
+    /// BG-09：取消与回滚确认对话框是否打开。
+    #[must_use]
+    pub const fn cancel_dialog_open(&self) -> bool {
+        self.cancel_dialog_open
+    }
+
+    /// BG-09：设置取消与回滚确认对话框开关。
+    pub fn set_cancel_dialog_open(&mut self, open: bool) {
+        self.cancel_dialog_open = open;
+    }
+
+    /// Variant B：底部详情/日志折叠抽屉是否展开。
+    #[must_use]
+    pub const fn drawer_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    /// Variant B：切换底部详情/日志折叠抽屉展开状态。
+    pub fn toggle_drawer(&mut self) {
+        self.drawer_open = !self.drawer_open;
+    }
+
+    /// Variant B：设置底部详情/日志折叠抽屉展开状态。
+    pub fn set_drawer_open(&mut self, open: bool) {
+        self.drawer_open = open;
+    }
+
+    /// 返回当前是否存在严重度为 `Warning` 的前置环境校验项（BG-03）。
+    #[must_use]
+    pub fn has_preflight_warnings(&self) -> bool {
+        self.path_validation.as_ref().is_some_and(|r| {
+            r.issues
+                .iter()
+                .any(|i| i.severity == PathValidationSeverity::Warning)
+        })
     }
 
     /// 补齐全部锁定组件（含必选组件、必选祖先子孙及必选依赖）以及已选组件的传递依赖。
@@ -2435,5 +2851,226 @@ mod tests {
         assert_eq!(parsed_uninstall.action, Some(InstallAction::Uninstall));
         assert!(parsed_uninstall.keep_cache);
         assert!(parsed_uninstall.remove_data);
+    }
+
+    #[test]
+    fn bg01_disabled_reason_tracks_license_and_preflight_blockers() {
+        use crate::i18n::Locale;
+        let s = UiStrings::for_locale(Locale::EnUs);
+        let mut vm = WizardViewModel::new(
+            sample_manifest(true),
+            ExistingInstallState::NotInstalled,
+            "C:/Demo",
+        );
+        assert!(vm.go_next()); // License
+        assert!(!vm.can_go_next());
+        assert_eq!(
+            vm.disabled_reason(s).as_deref(),
+            Some(s.disabled_reason_license)
+        );
+
+        vm.set_license_accepted(true);
+        assert!(vm.can_go_next());
+        assert!(vm.disabled_reason(s).is_none());
+
+        assert!(vm.go_next()); // Options
+        vm.set_install_dir("");
+        assert!(!vm.can_go_next());
+        assert_eq!(
+            vm.disabled_reason(s).as_deref(),
+            Some(s.disabled_reason_invalid_dir)
+        );
+    }
+
+    #[test]
+    fn bg03_preflight_validation_blocks_error_and_allows_warning() {
+        use unbound_installer_core::{PathValidationCode, PathValidationIssue};
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "C:/Demo",
+        );
+        assert!(vm.go_next()); // Options
+
+        let err_report = PathValidationReport {
+            issues: vec![PathValidationIssue {
+                code: PathValidationCode::InsufficientDiskSpace,
+                severity: PathValidationSeverity::Error,
+                required_bytes: Some(100),
+                available_bytes: Some(10),
+                conflicting_processes: Vec::new(),
+            }],
+            available_disk_bytes: Some(10),
+            required_disk_bytes: 100,
+            running_processes: Vec::new(),
+        };
+        vm.set_path_validation(err_report);
+        assert!(vm.preflight_has_blocking_errors());
+        assert!(!vm.can_go_next());
+
+        let warn_report = PathValidationReport {
+            issues: vec![PathValidationIssue {
+                code: PathValidationCode::DiskSpaceCheckUnavailable,
+                severity: PathValidationSeverity::Warning,
+                required_bytes: Some(100),
+                available_bytes: None,
+                conflicting_processes: Vec::new(),
+            }],
+            available_disk_bytes: None,
+            required_disk_bytes: 100,
+            running_processes: Vec::new(),
+        };
+        vm.set_path_validation(warn_report);
+        assert!(!vm.preflight_has_blocking_errors());
+        assert!(vm.has_preflight_warnings());
+        assert!(vm.can_go_next());
+    }
+
+    #[test]
+    fn bg04_downgrade_requires_explicit_confirmation_and_sets_request_flag() {
+        use semver::Version;
+        let state = ExistingInstallState::DowngradeDetected {
+            current: Version::new(2, 0, 0),
+            target: Version::new(1, 0, 0),
+            receipt: Box::new(sample_receipt("2.0.0")),
+        };
+        let mut vm = WizardViewModel::new(sample_manifest(false), state, "C:/Demo");
+        assert!(vm.is_downgrade());
+        assert!(!vm.can_go_next());
+        assert!(!vm.build_install_request().allow_downgrade);
+
+        vm.set_downgrade_confirmed(true);
+        assert!(vm.can_go_next());
+        assert!(vm.build_install_request().allow_downgrade);
+    }
+
+    #[test]
+    fn bg05_progress_telemetry_and_stall_detection() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "C:/Demo",
+        );
+        assert!(vm.go_next()); // Options
+        assert!(vm.go_next()); // Installing
+
+        let p1 = InstallProgress::new(InstallStage::Extracting, 20, "Extracting", None)
+            .with_bytes(1024, 4096)
+            .with_rate_and_eta(Some(512), Some(6))
+            .with_elapsed_ms(2_000)
+            .with_stage_percent(25);
+        vm.apply_progress(p1);
+        assert_eq!(vm.bytes_processed(), 1024);
+        assert_eq!(vm.total_bytes(), 4096);
+        assert_eq!(vm.bytes_per_second(), Some(512));
+        assert_eq!(vm.eta_seconds(), Some(6));
+        assert_eq!(vm.stage_percent(), Some(25));
+        assert!(!vm.is_stalled());
+
+        let stalled = InstallProgress::new(InstallStage::Extracting, 20, "Extracting", None)
+            .with_bytes(1024, 4096)
+            .with_elapsed_ms(20_000);
+        vm.apply_progress(stalled);
+        assert!(vm.is_stalled());
+    }
+
+    #[test]
+    fn bg06_logs_do_not_truncate_at_200_and_filter_exports() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "C:/Demo",
+        );
+        assert!(vm.go_next()); // Options
+        assert!(vm.go_next()); // Installing
+
+        for idx in 0..250 {
+            vm.apply_progress(InstallProgress::new(
+                InstallStage::Extracting,
+                50,
+                format!("line-{idx}"),
+                None,
+            ));
+        }
+        assert_eq!(vm.log_count(), 250);
+        assert_eq!(vm.recent_logs().len(), 250);
+
+        vm.finish_error("boom", true);
+        assert_eq!(vm.log_count(), 251);
+        vm.set_log_filter_warn_error(true);
+        let filtered = vm.export_logs_text();
+        assert!(filtered.contains("boom"));
+        assert!(!filtered.contains("line-0"));
+    }
+
+    #[test]
+    fn bg08_bg09_bg10_bg11_bg13_bg14_bg15_state_transitions() {
+        use semver::Version;
+
+        // BG-08 & BG-09 dialog state
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            "C:/Default",
+        );
+        vm.set_wipe_data_dialog_open(true);
+        vm.set_wipe_data_confirmed(true);
+        vm.set_wipe_data_dialog_open(false);
+        assert!(!vm.wipe_data_confirmed());
+
+        vm.set_cancel_dialog_open(true);
+        assert!(vm.cancel_dialog_open());
+        vm.set_cancel_dialog_open(false);
+        assert!(!vm.cancel_dialog_open());
+
+        // BG-14: empty path_entries defaults add_to_path to false
+        assert!(!vm.has_path_entries());
+        assert!(!vm.add_to_path());
+
+        // BG-15: scope switch preserves customized dir and offers explicit choice
+        vm.set_install_dir("D:/Custom/Demo");
+        assert!(vm.is_install_dir_customized());
+        vm.set_scope(InstallScope::PerMachine, "C:/Program Files/Demo");
+        assert_eq!(vm.install_dir(), Path::new("D:/Custom/Demo"));
+        assert!(vm.pending_scope_conflict().is_some());
+        vm.keep_custom_dir();
+        assert_eq!(vm.install_dir(), Path::new("D:/Custom/Demo"));
+        assert!(vm.pending_scope_conflict().is_none());
+
+        vm.set_scope(InstallScope::PerUser, "C:/Users/Alice/Demo");
+        assert!(vm.pending_scope_conflict().is_some());
+        vm.use_scope_default_dir();
+        assert_eq!(vm.install_dir(), Path::new("C:/Users/Alice/Demo"));
+        assert!(!vm.is_install_dir_customized());
+
+        // BG-10: reset_options_to_default restores default dir & selection
+        let probe = MemoryShortcutProbe::new([], Vec::new(), Vec::new());
+        vm.set_install_dir("E:/Temp/Demo");
+        vm.reset_options_to_default(&probe);
+        assert_eq!(vm.install_dir(), Path::new("C:/Default"));
+        assert!(!vm.is_install_dir_customized());
+
+        // BG-13: retry_uninstall_scan transitions Failed -> Idle
+        vm.mark_uninstall_scan_failed();
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Failed);
+        vm.retry_uninstall_scan();
+        assert_eq!(vm.uninstall_scan_state(), UninstallScanState::Idle);
+
+        // BG-11: Repair failure Retry directly re-enters Installing
+        let mut repair_vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::SameVersion {
+                version: Version::new(1, 0, 0),
+                receipt: Box::new(sample_receipt("1.0.0")),
+            },
+            "C:/Demo",
+        );
+        assert!(repair_vm.go_next()); // Maintenance
+        repair_vm.select_maintenance_action(InstallAction::Repair);
+        assert!(repair_vm.go_next()); // Installing
+        repair_vm.finish_error("transient", false);
+        assert_eq!(repair_vm.page(), WizardPage::Error);
+        assert!(repair_vm.restart_from_error());
+        assert_eq!(repair_vm.page(), WizardPage::Installing);
     }
 }

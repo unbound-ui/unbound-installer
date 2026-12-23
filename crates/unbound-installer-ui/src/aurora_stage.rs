@@ -138,8 +138,7 @@ pub(crate) fn view_aurora_stage(
                 caption_col.min_width = Dim::px(0.0);
                 hero.container(13034, caption_col, |cap| {
                     stage_text_wrapped(cap, 13035, page_title, 18.0, 500, colors.ink_1);
-                    let step_kicker =
-                        format!("STEP {:02} / {:02}", vm.step_index(), vm.total_steps());
+                    let step_kicker = s.step_counter(vm.step_index(), vm.total_steps());
                     stage_text(cap, 13031, &step_kicker, 10.5, 500, colors.ink_3, true);
                     if is_builtin && vm.page() == WizardPage::Complete {
                         stage_text_wrapped(
@@ -225,7 +224,7 @@ fn render_brand_emblem(
                 13024,
                 &app_monogram(app_name),
                 12.5,
-                700,
+                600,
                 colors.monogram_fg,
                 false,
             );
