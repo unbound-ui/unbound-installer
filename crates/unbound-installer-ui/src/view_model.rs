@@ -1489,13 +1489,16 @@ impl WizardViewModel {
 
     /// 调用 `InstallEngine::validate_install_dir` 执行前置路径/权限/空间/进程校验（BG-03）。
     pub fn revalidate_install_dir(&mut self, sys: &dyn SystemAdapter) -> &PathValidationReport {
-        let mut opts = PathValidationOptions::new(self.scope, self.estimated_size_bytes());
-        opts.running_process_names = self.manifest.install.running_process_names.clone();
-        opts.check_elevation = matches!(self.scope, InstallScope::PerMachine);
+        let opts = PathValidationOptions {
+            scope: self.scope,
+            required_disk_bytes: self.estimated_size_bytes(),
+            check_elevation: matches!(self.scope, InstallScope::PerMachine),
+            running_process_names: InstallEngine::effective_running_process_names(&self.manifest),
+            ..PathValidationOptions::default()
+        };
         let engine = InstallEngine::new(sys);
         let report = engine.validate_install_dir(&self.install_dir, &opts);
-        self.path_validation = Some(report);
-        self.path_validation.as_ref().expect("just inserted")
+        self.path_validation.insert(report)
     }
 
     /// 使用默认系统适配器执行前置环境校验（BG-03）。
@@ -1603,10 +1606,10 @@ impl WizardViewModel {
         self.log_filter_warn_error = only_warn_error;
     }
 
-    /// BG-06：按当前筛选条件导出纯文本日志（用于复制与保存 `.log`）。
+    /// BG-06：返回与当前筛选开关一致的 `ConsoleFilter`（UI 渲染与导出单一真源）。
     #[must_use]
-    pub fn export_logs_text(&self) -> String {
-        let filter = if self.log_filter_warn_error {
+    pub const fn console_filter(&self) -> unbound_widgets::ConsoleFilter {
+        if self.log_filter_warn_error {
             unbound_widgets::ConsoleFilter {
                 show_stdout: true,
                 show_stderr: true,
@@ -1614,9 +1617,20 @@ impl WizardViewModel {
                 min_level: LogLevel::Warn,
             }
         } else {
-            unbound_widgets::ConsoleFilter::default()
-        };
-        self.console_buffer.export_plain_text(filter, "")
+            unbound_widgets::ConsoleFilter {
+                show_stdout: true,
+                show_stderr: true,
+                show_system: true,
+                min_level: LogLevel::Trace,
+            }
+        }
+    }
+
+    /// BG-06：按当前筛选条件导出纯文本日志（用于复制与保存 `.log`）。
+    #[must_use]
+    pub fn export_logs_text(&self) -> String {
+        self.console_buffer
+            .export_plain_text(self.console_filter(), "")
     }
 
     /// BG-08：高危卸载二次确认对话框是否打开。
@@ -2865,19 +2879,19 @@ mod tests {
         assert!(vm.go_next()); // License
         assert!(!vm.can_go_next());
         assert_eq!(
-            vm.disabled_reason(s).as_deref(),
+            vm.disabled_reason(&s).as_deref(),
             Some(s.disabled_reason_license)
         );
 
         vm.set_license_accepted(true);
         assert!(vm.can_go_next());
-        assert!(vm.disabled_reason(s).is_none());
+        assert!(vm.disabled_reason(&s).is_none());
 
         assert!(vm.go_next()); // Options
         vm.set_install_dir("");
         assert!(!vm.can_go_next());
         assert_eq!(
-            vm.disabled_reason(s).as_deref(),
+            vm.disabled_reason(&s).as_deref(),
             Some(s.disabled_reason_invalid_dir)
         );
     }

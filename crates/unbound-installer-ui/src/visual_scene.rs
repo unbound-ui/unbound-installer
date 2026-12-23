@@ -442,15 +442,25 @@ mod tests {
                     harness.runtime().widget_rect(keys::WIZARD_STEPS).is_some(),
                     "scene {name} ({theme_arg}) should render WIZARD_STEPS"
                 );
-                assert!(
-                    harness.runtime().widget_rect(keys::DRAWER_TOGGLE).is_some(),
-                    "scene {name} ({theme_arg}) should render DRAWER_TOGGLE"
-                );
+                if matches!(expected_page, WizardPage::Installing | WizardPage::Error) {
+                    assert!(
+                        harness.runtime().widget_rect(keys::DRAWER_TOGGLE).is_none(),
+                        "scene {name} ({theme_arg}) should hide DRAWER_TOGGLE to avoid duplicate log panels"
+                    );
+                } else {
+                    assert!(
+                        harness.runtime().widget_rect(keys::DRAWER_TOGGLE).is_some(),
+                        "scene {name} ({theme_arg}) should render DRAWER_TOGGLE"
+                    );
+                }
 
                 // 核验各场景对应的 Slice 1+2+3 新契约夹具数据完整。
                 match expected_page {
                     WizardPage::Options => {
-                        assert!(vm.has_path_entries(), "options scene should expose PATH entry");
+                        assert!(
+                            vm.has_path_entries(),
+                            "options scene should expose PATH entry"
+                        );
                     }
                     WizardPage::UninstallConfirm => {
                         let breakdown = vm

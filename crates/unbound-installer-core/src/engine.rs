@@ -1386,8 +1386,9 @@ impl<'a> InstallEngine<'a> {
                     u64::try_from(extract_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 telemetry.record_bytes(bytes, elapsed_ms);
                 let sub_percent = telemetry.stage_percent().unwrap_or(component_stage_percent);
-                let overall_percent =
-                    35u8.saturating_add(u8::try_from((u16::from(sub_percent) * 35) / 100).unwrap_or(35));
+                let overall_percent = 35u8.saturating_add(
+                    u8::try_from((u16::from(sub_percent) * 35) / 100).unwrap_or(35),
+                );
                 progress.on_progress(
                     telemetry.enrich(
                         InstallProgress::new(
@@ -2869,9 +2870,8 @@ fn has_invalid_install_path_chars(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let rest = if has_drive_prefix { &raw[2..] } else { raw };
-    rest.chars().any(|ch| {
-        ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*' | ':')
-    })
+    rest.chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*' | ':'))
 }
 
 /// 跨平台判断路径是否为绝对路径（支持 POSIX `/`、Windows 盘符 `C:\` / `C:/` 与 UNC `\\server\share`）。
@@ -2947,7 +2947,8 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     // Windows 常见系统根目录与容器目录（禁止直接安装到容器根，允许其应用子目录）。
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
         let after_drive = &trimmed[2..];
-        const WIN_SUBTREE_PROTECTED: &[&str] = &["/windows", "/$recycle.bin", "/system volume information"];
+        const WIN_SUBTREE_PROTECTED: &[&str] =
+            &["/windows", "/$recycle.bin", "/system volume information"];
         if WIN_SUBTREE_PROTECTED
             .iter()
             .any(|prefix| after_drive == *prefix || after_drive.starts_with(&format!("{prefix}/")))

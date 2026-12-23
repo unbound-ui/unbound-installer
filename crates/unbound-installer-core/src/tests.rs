@@ -3180,7 +3180,8 @@ fn cli_rejects_invalid_and_conflicting_artifacts_subcommand_args() {
 fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
     let sys = StubSystem::new();
     sys.with_state(|s| {
-        s.dirs.insert(PathBuf::from("/virtual/users/alice/AppData/Local"));
+        s.dirs
+            .insert(PathBuf::from("/virtual/users/alice/AppData/Local"));
         s.files.insert(
             PathBuf::from("/virtual/users/alice/AppData/Local/existing-file"),
             b"content".to_vec(),
@@ -3321,7 +3322,11 @@ fn validate_install_dir_checks_elevation_writability_disk_space_and_processes() 
             && i.conflicting_processes == vec!["demo.exe".to_owned()]
     }));
 
-    // 不可写路径（无任何已存在祖先目录）
+    // 不可写路径（父路径为普通文件，无法写入子目录）
+    sys.with_state(|s| {
+        s.files
+            .insert(PathBuf::from("/unmounted/readonly"), Vec::new());
+    });
     let unwritable = engine.validate_install_dir(
         Path::new("/unmounted/readonly/DemoApp"),
         &PathValidationOptions {
@@ -3375,7 +3380,10 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
         .detect_existing_install(&v1, v1.install.default_scope, None)
         .expect("detect downgrade");
     assert!(detected.is_downgrade());
-    assert!(matches!(detected, ExistingInstallState::DowngradeDetected { .. }));
+    assert!(matches!(
+        detected,
+        ExistingInstallState::DowngradeDetected { .. }
+    ));
 
     // 默认 allow_downgrade = false 时，Install 与 Upgrade 均返回 DowngradeBlocked
     let payload_v1 = StubPayload::new(&sys, v1.clone(), "v1");

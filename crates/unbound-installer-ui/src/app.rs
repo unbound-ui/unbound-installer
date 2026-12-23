@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
 use unbound_app::icon::AppIcon;
+use unbound_app::notice_host::NoticeHostConfig;
 use unbound_app::splash::{SplashConfig, SplashController, StartupHandle};
 use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
@@ -21,10 +22,8 @@ use unbound_app::{
     Application, ConfirmTone, DevToolsPolicy, DirtyFlags, EventOutcome, ScrollViewConfig,
     StandardAlertDialog, TitleBarSlots, ViewBuilder, WindowCommand,
 };
-use unbound_app::notice_host::NoticeHostConfig;
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
-use unbound_input::{DefaultActionPolicy, EscapePolicy};
 use unbound_math::{Color, Rect, Vec2};
 use unbound_platform::backend::PlatformWindow;
 use unbound_platform::dialogs::{FileDialogConfig, pick_folder_async, save_file_async};
@@ -35,19 +34,18 @@ use unbound_platform::{
 use unbound_theme::ThemeKind;
 use unbound_widgets::{
     AlertDesc, BadgeDesc, ButtonDesc, ButtonSize, ButtonVariant, CheckState, CheckboxDesc,
-    CollapsibleDesc, ContextClose, ContextMenuState, ControlState, DedupPolicy,
-    MenuDesc, MenuItem, NoticeEntry, NoticeManager, NoticeSeverity, PathPickerDesc, ProgressDesc,
-    RichTextLineDesc, Severity, TerminalViewDesc, TextCtx, TitleBarBackdropMode, TitleBarDesc,
-    UiWidget, WidgetInputEvent, WidgetOutput, WidgetReduceCtx, WidgetReduceOutcome,
-    WindowCaptionLabels, WizardStep, WizardStepStatus, WizardStepsDesc, WizardStepsOverflow,
-    append_subdir_if_missing,
+    ContextClose, ContextMenuState, ControlState, DedupPolicy, MenuDesc, MenuItem, NoticeEntry,
+    NoticeManager, NoticeSeverity, PathPickerDesc, ProgressDesc, RichTextLineDesc, Severity,
+    TerminalViewDesc, TextCtx, TitleBarBackdropMode, TitleBarDesc, UiWidget, WidgetInputEvent,
+    WidgetOutput, WidgetReduceCtx, WidgetReduceOutcome, WindowCaptionLabels, WizardStep,
+    WizardStepStatus, WizardStepsDesc, WizardStepsOverflow, append_subdir_if_missing,
 };
 
 use unbound_installer_core::{
     CancellationToken, ExistingInstallState, ExitCode, FnProgressSink, InstallAction,
     InstallOutcome, InstallProgress, InstallRequest, InstallScope, InstallerError,
-    InstallerManifest, PathValidationCode, ProgressSink, Result, SystemAdapter, ThemePreference,
-    UninstallSizeBreakdown,
+    InstallerManifest, PathValidationCode, ProgressSink, Result, StorageCategory, SystemAdapter,
+    ThemePreference, UninstallSizeBreakdown,
 };
 
 use crate::editorial_theme::{
@@ -329,6 +327,13 @@ enum WorkerMessage {
     FolderPicked(PathBuf),
     /// 后台异步磁盘体积扫描结果（`None` 表示扫描失败）。
     UninstallBreakdownReady(Option<UninstallSizeBreakdown>),
+    /// 后台异步导出文件写入结果回执。
+    ExportFinished {
+        /// 写入是否成功。
+        success: bool,
+        /// `true` 表示日志导出，`false` 表示许可协议导出。
+        is_logs: bool,
+    },
 }
 
 /// `InstallerApp` 内部运行时状态（由 `unbound-app` 状态机托管）。
@@ -715,7 +720,7 @@ impl InstallerApp {
     }
 
     /// 排空跨线程事件队列并同步更新向导状态机。
-    fn drain_queue(&self, state: &mut InstallerState, ctx: &mut AppContext) -> bool {
+    fn drain_queue(&mut self, state: &mut InstallerState, ctx: &mut AppContext) -> bool {
         let messages: Vec<WorkerMessage> = self
             .queue
             .lock()
@@ -763,6 +768,19 @@ impl InstallerApp {
                 }
                 WorkerMessage::UninstallBreakdownReady(None) => {
                     state.vm.mark_uninstall_scan_failed();
+                }
+                WorkerMessage::ExportFinished { success, is_logs } => {
+                    let s = UiStrings::for_locale(state.language);
+                    if success {
+                        let msg = if is_logs {
+                            s.toast_logs_exported
+                        } else {
+                            s.toast_license_exported
+                        };
+                        self.push_compact_pill(msg, NoticeSeverity::Success);
+                    } else {
+                        self.push_compact_pill(s.toast_export_failed, NoticeSeverity::Error);
+                    }
                 }
             }
         }
@@ -1192,12 +1210,16 @@ impl InstallerApp {
                     // BG-15：切换作用域时保留了自定义目录，提供显式二选一确认。
                     if vm.pending_scope_conflict().is_some() {
                         let msg = s.fmt_scope_custom_dir_kept_message(
-                            &vm.install_dir().display().to_string(),
+                            vm.install_dir().display().to_string(),
                         );
                         sec.alert(
                             1430,
-                            AlertDesc::new(Rect::ZERO, Severity::Info, s.scope_custom_dir_kept_title)
-                                .with_message(msg),
+                            AlertDesc::new(
+                                Rect::ZERO,
+                                Severity::Info,
+                                s.scope_custom_dir_kept_title,
+                            )
+                            .with_message(msg),
                         );
                         sec.row_center(1431, 8.0, |btns| {
                             btns.button(
@@ -1229,8 +1251,8 @@ impl InstallerApp {
                                     offer_default_dir = true;
                                     match (issue.required_bytes, issue.available_bytes) {
                                         (Some(req), Some(avail)) => s.fmt_preflight_space_detail(
-                                            &format_bytes(req),
-                                            &format_bytes(avail),
+                                            format_bytes(req),
+                                            format_bytes(avail),
                                         ),
                                         _ => s.disabled_reason_no_space.to_owned(),
                                     }
@@ -1238,7 +1260,7 @@ impl InstallerApp {
                                 PathValidationCode::ProcessRunning => {
                                     offer_close_procs = true;
                                     s.fmt_preflight_process_running(
-                                        &issue.conflicting_processes.join(", "),
+                                        issue.conflicting_processes.join(", "),
                                     )
                                 }
                                 PathValidationCode::SystemProtected => {
@@ -1488,7 +1510,10 @@ impl InstallerApp {
             });
 
             // BG-12：展示组件说明与依赖提示。
-            if comp.description.as_deref().is_some_and(|d| !d.trim().is_empty())
+            if comp
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty())
                 || !comp.depends_on.is_empty()
             {
                 let mut note_parts: Vec<String> = Vec::new();
@@ -1498,11 +1523,14 @@ impl InstallerApp {
                     note_parts.push(desc.trim().to_owned());
                 }
                 if !comp.depends_on.is_empty() {
-                    note_parts.push(s.fmt_component_depends_on(&comp.depends_on.join(", ")));
+                    note_parts.push(s.fmt_component_depends_on(comp.depends_on.join(", ")));
                 }
-                let mut note_row = RawNodeDesc::container()
-                    .column()
-                    .padding(Edges::ltrb(TREE_EXPAND_BTN_WIDTH + 28.0, 0.0, 0.0, 2.0));
+                let mut note_row = RawNodeDesc::container().column().padding(Edges::ltrb(
+                    TREE_EXPAND_BTN_WIDTH + 28.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                ));
                 note_row.min_width = Dim::px(0.0);
                 container.container(14_000 + idx as u64, note_row, |nr| {
                     editorial_text_wrapped(
@@ -1570,12 +1598,15 @@ impl InstallerApp {
             |b| format_bytes(b.total_selected_bytes(vm.remove_cache(), vm.remove_data())),
         );
 
-        ui.col_grow(1450, 12.0, |v| {
-            let mut root = RawNodeDesc::container().column().gap(10.0);
+        ui.scroll_view(1450, ScrollViewConfig::vertical(), |sv| {
+            let mut root = RawNodeDesc::container()
+                .column()
+                .gap(4.0)
+                .padding(Edges::ltrb(0.0, 0.0, 12.0, 4.0));
             root.width = Dim::percent(100.0);
             root.min_width = Dim::px(0.0);
 
-            v.container(keys::CONTENT_CARD, root, |col| {
+            sv.container(keys::CONTENT_CARD, root, |col| {
                 editorial_text_wrapped(
                     col,
                     1451,
@@ -1588,7 +1619,7 @@ impl InstallerApp {
                     col,
                     1452,
                     s.uninstall_confirm_warning,
-                    12.5,
+                    12.0,
                     400,
                     colors.ink_2,
                 );
@@ -1643,11 +1674,10 @@ impl InstallerApp {
                     col,
                     1456,
                     s.uninstall_app_files_locked_note,
-                    12.0,
+                    11.5,
                     400,
                     colors.ink_3,
                 );
-                editorial_hairline(col, 1471, colors.hairline);
 
                 // 2. 缓存文件（默认勾选，可取消）。
                 col.row_between(1457, |row| {
@@ -1659,8 +1689,7 @@ impl InstallerApp {
                     );
                     editorial_text(row, 1458, &cache_size_text, 12.5, 500, colors.ink_1, true);
                 });
-                editorial_text_wrapped(col, 1459, s.uninstall_cache_desc, 12.0, 400, colors.ink_3);
-                editorial_hairline(col, 1472, colors.hairline);
+                editorial_text_wrapped(col, 1459, s.uninstall_cache_desc, 11.5, 400, colors.ink_3);
 
                 // 3. 用户数据（BG-08 🔴 降级：标准 CheckboxDesc + AlertDesc 警告 + 危险色文本）。
                 col.row_between(1460, |row| {
@@ -1688,7 +1717,7 @@ impl InstallerApp {
                     col,
                     1462,
                     s.uninstall_user_data_desc,
-                    12.0,
+                    11.5,
                     400,
                     if vm.remove_data() {
                         colors.danger
@@ -1700,12 +1729,8 @@ impl InstallerApp {
                 if vm.remove_data() {
                     col.alert(
                         1463,
-                        AlertDesc::new(
-                            Rect::ZERO,
-                            Severity::Error,
-                            s.uninstall_user_data_title,
-                        )
-                        .with_message(s.uninstall_user_data_warning),
+                        AlertDesc::new(Rect::ZERO, Severity::Error, s.uninstall_user_data_title)
+                            .with_message(s.uninstall_user_data_warning),
                     );
                 }
 
@@ -1714,6 +1739,85 @@ impl InstallerApp {
                 {
                     let partial_msg = s.fmt_uninstall_size_partial_note(b.skipped_entries);
                     editorial_text_wrapped(col, 1467, &partial_msg, 11.5, 400, colors.ink_3);
+                }
+
+                if let Some(b) = breakdown {
+                    editorial_hairline(col, 1478, colors.hairline);
+                    editorial_text_wrapped(
+                        col,
+                        1479,
+                        s.uninstall_storage_breakdown_title,
+                        12.0,
+                        600,
+                        colors.ink_2,
+                    );
+                    for (row_idx, pair) in StorageCategory::ALL.chunks(2).enumerate() {
+                        let row_key = 1480_u64 + (row_idx as u64) * 10;
+                        let mut grid_row = RawNodeDesc::container()
+                            .row()
+                            .align(Align::Center)
+                            .gap(16.0);
+                        grid_row.width = Dim::percent(100.0);
+                        grid_row.min_width = Dim::px(0.0);
+                        col.container(row_key, grid_row, |gr| {
+                            for (col_idx, cat) in pair.iter().enumerate() {
+                                let bytes = b.category_bytes.get(cat).copied().unwrap_or(0);
+                                let cell_base = row_key + 1 + (col_idx as u64) * 3;
+                                let mut cell = RawNodeDesc::container()
+                                    .row()
+                                    .align(Align::Center)
+                                    .justify(Justify::SpaceBetween)
+                                    .gap(8.0);
+                                cell.flex_grow = 1.0;
+                                cell.flex_basis = Dim::px(0.0);
+                                cell.min_width = Dim::px(0.0);
+                                gr.container(cell_base, cell, |cat_row| {
+                                    editorial_text(
+                                        cat_row,
+                                        cell_base + 1,
+                                        s.storage_category_label(*cat),
+                                        11.0,
+                                        400,
+                                        colors.ink_2,
+                                        false,
+                                    );
+                                    editorial_text(
+                                        cat_row,
+                                        cell_base + 2,
+                                        &format_bytes(bytes),
+                                        11.0,
+                                        500,
+                                        colors.ink_1,
+                                        true,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    let mut affected_paths: Vec<String> = Vec::new();
+                    if !b.app_dir.as_os_str().is_empty() {
+                        affected_paths.push(b.app_dir.display().to_string());
+                    }
+                    for p in &b.cache_dirs {
+                        affected_paths.push(p.display().to_string());
+                    }
+                    for p in &b.data_dirs {
+                        affected_paths.push(p.display().to_string());
+                    }
+                    if !affected_paths.is_empty() {
+                        editorial_text_wrapped(
+                            col,
+                            1474,
+                            &format!(
+                                "{}: {}",
+                                s.uninstall_storage_paths_label,
+                                affected_paths.join(" · ")
+                            ),
+                            11.0,
+                            400,
+                            colors.ink_3,
+                        );
+                    }
                 }
 
                 editorial_hairline(col, 1473, colors.hairline);
@@ -1757,10 +1861,8 @@ impl InstallerApp {
                 hdr_box.row_between(1502, |hdr| {
                     let stage_text = vm
                         .current_stage()
-                        .map_or_else(|| s.localize_engine_warning(vm.stage_label()), |st| {
-                            format!("{:?}", st)
-                        });
-                    editorial_text(hdr, 1503, &stage_text, 13.0, 500, colors.ink_1, false);
+                        .map_or_else(|| vm.stage_label(), |st| s.stage_label(st));
+                    editorial_text(hdr, 1503, stage_text, 13.0, 500, colors.ink_1, false);
                     editorial_text(
                         hdr,
                         1504,
@@ -1782,8 +1884,7 @@ impl InstallerApp {
                 if let Some(sub_pct) = vm.stage_percent() {
                     hdr_box.progress(
                         1508,
-                        ProgressDesc::new(Rect::ZERO)
-                            .value(f32::from(sub_pct) / 100.0),
+                        ProgressDesc::new(Rect::ZERO).value(f32::from(sub_pct) / 100.0),
                     );
                 }
 
@@ -1791,12 +1892,12 @@ impl InstallerApp {
                 let mut metrics: Vec<String> = Vec::new();
                 if vm.total_bytes() > 0 {
                     metrics.push(s.fmt_progress_bytes_ratio(
-                        &format_bytes(vm.bytes_processed()),
-                        &format_bytes(vm.total_bytes()),
+                        format_bytes(vm.bytes_processed()),
+                        format_bytes(vm.total_bytes()),
                     ));
                 }
                 if let Some(bps) = vm.bytes_per_second() {
-                    metrics.push(s.fmt_progress_rate_label(&format_bytes(bps)));
+                    metrics.push(s.fmt_progress_rate_label(format_bytes(bps)));
                 }
                 if let Some(eta) = vm.eta_seconds() {
                     metrics.push(s.progress_eta(eta));
@@ -1905,6 +2006,7 @@ impl InstallerApp {
         ui.container(1505, log_frame, |log_host| {
             let terminal_desc = TerminalViewDesc::new(Rect::ZERO)
                 .with_buffer(Arc::clone(vm.console_buffer()))
+                .with_filter(vm.console_filter())
                 .with_follow_tail(true)
                 .with_placeholder(s.logs_empty);
             let mut terminal_layout = RawNodeDesc::container();
@@ -2129,7 +2231,12 @@ impl InstallerApp {
                                 let mut cancel_btn = ButtonDesc::new(Rect::ZERO, cancel_label)
                                     .with_variant(ButtonVariant::Secondary);
                                 cancel_btn.loading = vm.is_cancelling();
-                                left.button(keys::BTN_CANCEL, cancel_btn);
+                                wizard_button(
+                                    left,
+                                    keys::BTN_CANCEL,
+                                    cancel_btn,
+                                    vm.is_cancelling(),
+                                );
                                 editorial_text(
                                     left,
                                     1811,
@@ -2182,7 +2289,7 @@ impl InstallerApp {
                         if allowed {
                             btn = btn.with_style_patch(primary_cta_patch());
                         }
-                        right.button(keys::BTN_NEXT, btn);
+                        wizard_button(right, keys::BTN_NEXT, btn, !allowed);
                     } else {
                         match vm.page() {
                             WizardPage::Welcome | WizardPage::Maintenance | WizardPage::License => {
@@ -2193,12 +2300,17 @@ impl InstallerApp {
                                 } else {
                                     s.btn_next
                                 };
-                                right.button(
-                                    keys::BTN_NEXT,
-                                    ButtonDesc::new(Rect::ZERO, label)
-                                        .with_variant(ButtonVariant::Primary)
-                                        .with_style_patch(primary_cta_patch()),
-                                );
+                                let enabled = vm.can_go_next();
+                                let mut btn =
+                                    ButtonDesc::new(Rect::ZERO, label).with_variant(if enabled {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    });
+                                if enabled {
+                                    btn = btn.with_style_patch(primary_cta_patch());
+                                }
+                                wizard_button(right, keys::BTN_NEXT, btn, !enabled);
                             }
                             WizardPage::Options => {
                                 let label = match vm.action() {
@@ -2216,15 +2328,20 @@ impl InstallerApp {
                                 if enabled {
                                     btn = btn.with_style_patch(primary_cta_patch());
                                 }
-                                right.button(keys::BTN_NEXT, btn);
+                                wizard_button(right, keys::BTN_NEXT, btn, !enabled);
                             }
                             WizardPage::UninstallConfirm => {
-                                right.button(
-                                    keys::BTN_NEXT,
-                                    ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
-                                        .with_variant(ButtonVariant::Primary)
-                                        .with_style_patch(danger_cta_patch()),
-                                );
+                                let enabled = vm.can_go_next();
+                                let mut btn = ButtonDesc::new(Rect::ZERO, s.btn_uninstall)
+                                    .with_variant(if enabled {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    });
+                                if enabled {
+                                    btn = btn.with_style_patch(danger_cta_patch());
+                                }
+                                wizard_button(right, keys::BTN_NEXT, btn, !enabled);
                             }
                             WizardPage::Installing => {
                                 editorial_text(
@@ -2530,10 +2647,7 @@ impl Application for InstallerApp {
                                 colors.ink_3,
                                 true,
                             );
-                            meta.badge(
-                                keys::FLOW_BADGE,
-                                BadgeDesc::tag(flow_badge_text),
-                            );
+                            meta.badge(keys::FLOW_BADGE, BadgeDesc::tag(flow_badge_text));
                         });
                         if vm.active_custom_page().is_some() || vm.page() != WizardPage::Welcome {
                             editorial_text(left, 102, page_title, 19.0, 600, colors.ink_1, false);
@@ -2575,11 +2689,26 @@ impl Application for InstallerApp {
                 // R2 #1 强制红线：Installing / Error 页已内联单一日志区，杜绝与底栏抽屉重复渲染！
                 if !matches!(vm.page(), WizardPage::Installing | WizardPage::Error) {
                     let drawer_title = s.fmt_drawer_toggle_label(vm.log_count());
-                    let drawer_desc = CollapsibleDesc::new(Rect::ZERO, drawer_title, vm.drawer_open());
-                    let mut drawer_layout = RawNodeDesc::container();
-                    drawer_layout.width = Dim::percent(100.0);
-                    drawer_layout.flex_shrink = 0.0;
-                    content.add_with_layout(keys::DRAWER_TOGGLE, drawer_layout, drawer_desc);
+                    let chevron = if vm.drawer_open() {
+                        FluentIcon::ChevronDown
+                    } else {
+                        FluentIcon::ChevronRight
+                    };
+                    let mut toggle_row = RawNodeDesc::container()
+                        .row()
+                        .align(Align::Center)
+                        .justify(Justify::FlexStart);
+                    toggle_row.width = Dim::percent(100.0);
+                    toggle_row.flex_shrink = 0.0;
+                    content.container(145, toggle_row, |tr| {
+                        tr.button(
+                            keys::DRAWER_TOGGLE,
+                            ButtonDesc::new(Rect::ZERO, drawer_title)
+                                .with_variant(ButtonVariant::Subtle)
+                                .with_size(ButtonSize::Sm)
+                                .with_shell_icon(chevron),
+                        );
+                    });
                     if vm.drawer_open() {
                         let mut drawer_body = RawNodeDesc::container()
                             .column()
@@ -2587,7 +2716,8 @@ impl Application for InstallerApp {
                             .fill_rgba(colors.subtle_plane)
                             .border_rgba(colors.hairline, 1.0)
                             .radius(4.0)
-                            .padding(Edges::all(10.0));
+                            .padding(Edges::all(10.0))
+                            .flags(NodeFlags::CLIP);
                         drawer_body.width = Dim::percent(100.0);
                         drawer_body.flex_shrink = 0.0;
                         content.container(keys::DRAWER_BODY, drawer_body, |db| {
@@ -2604,6 +2734,15 @@ impl Application for InstallerApp {
                                 colors.ink_2,
                                 true,
                             );
+                            let drawer_terminal = TerminalViewDesc::new(Rect::ZERO)
+                                .with_buffer(Arc::clone(vm.console_buffer()))
+                                .with_filter(vm.console_filter())
+                                .with_follow_tail(true)
+                                .with_placeholder(s.logs_empty);
+                            let mut term_layout = RawNodeDesc::container();
+                            term_layout.width = Dim::percent(100.0);
+                            term_layout.height = Dim::px(110.0);
+                            db.add_with_layout(keys::SCROLL_LOGS, term_layout, drawer_terminal);
                         });
                     }
                 }
@@ -2615,13 +2754,15 @@ impl Application for InstallerApp {
 
         // BG-08：高危卸载（清理用户数据）二次确认对话框（StrongModal + CancelSafe + Danger）。
         if vm.wipe_data_dialog_open() {
-            let data_size = vm
-                .uninstall_breakdown()
-                .map_or_else(|| s.uninstall_size_unknown.to_owned(), |b| format_bytes(b.data_bytes));
+            let data_size = vm.uninstall_breakdown().map_or_else(
+                || s.uninstall_size_unknown.to_owned(),
+                |b| format_bytes(b.data_bytes),
+            );
             let cancel = AlertDialogAction::new(keys::DIALOG_WIPE_DATA_CANCEL, s.btn_cancel);
-            let confirm = AlertDialogAction::new(keys::DIALOG_WIPE_DATA_CONFIRM, s.dialog_wipe_data_confirm)
-                .variant(ButtonVariant::Danger)
-                .disabled(!vm.wipe_data_confirmed());
+            let confirm =
+                AlertDialogAction::new(keys::DIALOG_WIPE_DATA_CONFIRM, s.dialog_wipe_data_confirm)
+                    .variant(ButtonVariant::Danger)
+                    .disabled(!vm.wipe_data_confirmed());
             let dialog = StandardAlertDialog::new(
                 keys::DIALOG_WIPE_DATA,
                 s.dialog_wipe_data_title,
@@ -2629,8 +2770,7 @@ impl Application for InstallerApp {
             )
             .severity(AlertDialogSeverity::Destructive)
             .tone(ConfirmTone::Destructive)
-            .escape_policy(EscapePolicy::StrongModal)
-            .default_action(DefaultActionPolicy::CancelSafe)
+            .escape_dismissible(false)
             .with_checkbox(AlertDialogCheckbox::new(
                 keys::DIALOG_WIPE_DATA_CHECK,
                 s.dialog_wipe_data_checkbox,
@@ -2643,16 +2783,16 @@ impl Application for InstallerApp {
         // BG-09：安装过程中取消与回滚确认对话框。
         if vm.cancel_dialog_open() {
             let cancel = AlertDialogAction::new(keys::DIALOG_CANCEL_KEEP, s.dialog_cancel_continue);
-            let confirm = AlertDialogAction::new(keys::DIALOG_CANCEL_ABORT, s.dialog_cancel_confirm)
-                .variant(ButtonVariant::Danger);
+            let confirm =
+                AlertDialogAction::new(keys::DIALOG_CANCEL_ABORT, s.dialog_cancel_confirm)
+                    .variant(ButtonVariant::Danger);
             let dialog = StandardAlertDialog::new(
                 keys::DIALOG_CANCEL,
                 s.dialog_cancel_title,
                 s.dialog_cancel_message,
             )
             .severity(AlertDialogSeverity::Warning)
-            .escape_policy(EscapePolicy::Dismiss)
-            .default_action(DefaultActionPolicy::CancelSafe)
+            .escape_dismissible(true)
             .with_actions(cancel, confirm);
             view.alert_dialog(dialog);
         }
@@ -2718,7 +2858,7 @@ impl Application for InstallerApp {
 impl InstallerApp {
     /// 处理向导内所有按钮与复选框点击事件。
     fn handle_click(
-        &self,
+        &mut self,
         node: u64,
         pos: Vec2,
         state: &mut InstallerState,
@@ -2976,16 +3116,27 @@ impl InstallerApp {
                     .as_deref()
                     .unwrap_or(s.license_empty_fallback)
                     .to_owned();
+                let queue = Arc::clone(&self.queue);
+                let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
                     .title(s.btn_export_license)
                     .default_name("LICENSE.txt");
                 save_file_async(cfg, move |picked| {
                     if let Some(path) = picked {
-                        let _ = std::fs::write(path, text.as_bytes());
+                        let success = std::fs::write(path, text.as_bytes()).is_ok();
+                        let mut guard = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.push_back(WorkerMessage::ExportFinished {
+                            success,
+                            is_logs: false,
+                        });
+                        if let Some(tx) = sender {
+                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                        }
                     }
                 });
-                self.push_compact_pill(s.toast_license_exported, NoticeSeverity::Info);
-                return EventOutcome::new(DirtyFlags::PAINT);
+                return EventOutcome::new(DirtyFlags::NONE);
             }
             keys::BTN_LOGS_FILTER_ALL => {
                 state.vm.set_log_filter_warn_error(false);
@@ -3005,16 +3156,27 @@ impl InstallerApp {
             keys::BTN_LOGS_EXPORT => {
                 let s = UiStrings::for_locale(state.language);
                 let text = state.vm.export_logs_text();
+                let queue = Arc::clone(&self.queue);
+                let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
                     .title(s.logs_export)
                     .default_name("install.log");
                 save_file_async(cfg, move |picked| {
                     if let Some(path) = picked {
-                        let _ = std::fs::write(path, text.as_bytes());
+                        let success = std::fs::write(path, text.as_bytes()).is_ok();
+                        let mut guard = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.push_back(WorkerMessage::ExportFinished {
+                            success,
+                            is_logs: true,
+                        });
+                        if let Some(tx) = sender {
+                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+                        }
                     }
                 });
-                self.push_compact_pill(s.toast_logs_exported, NoticeSeverity::Info);
-                return EventOutcome::new(DirtyFlags::PAINT);
+                return EventOutcome::new(DirtyFlags::NONE);
             }
             keys::BTN_UNINSTALL_RESCAN => {
                 state.vm.retry_uninstall_scan();
@@ -3268,6 +3430,73 @@ fn controlled_checkbox(ui: &mut ViewBuilder<'_>, key: u64, desc: CheckboxDesc) {
     let mut layout = RawNodeDesc::container();
     layout.flex_shrink = 0.0;
     ui.add_with_layout(key, layout, ControlledCheckboxWidget(desc));
+}
+
+/// 包装标准 [`ButtonDesc`] 以在无 `ButtonDesc::disabled` 字段时真实禁用点击与渲染禁用态（BG-01 / BG-09）。
+#[derive(Clone, Debug)]
+struct DisabledAwareButton {
+    inner: ButtonDesc,
+    disabled: bool,
+}
+
+impl UiWidget for DisabledAwareButton {
+    type State = <ButtonDesc as UiWidget>::State;
+    const FOCUS_CONTRACT: unbound_widgets::FocusContract = ButtonDesc::FOCUS_CONTRACT;
+
+    fn initial_state(&self) -> Self::State {
+        self.inner.initial_state()
+    }
+
+    fn sync_state(&self, state: &mut Self::State) {
+        self.inner.sync_state(state);
+    }
+
+    fn intrinsic_size(&self, text_ctx: &mut TextCtx<'_>) -> Vec2 {
+        self.inner.intrinsic_size(text_ctx)
+    }
+
+    fn reduce(
+        &self,
+        state: &mut Self::State,
+        rect: Rect,
+        event: &WidgetInputEvent,
+        ctx: &WidgetReduceCtx,
+    ) -> WidgetReduceOutcome {
+        if self.disabled {
+            return WidgetReduceOutcome::ignored();
+        }
+        self.inner.reduce(state, rect, event, ctx)
+    }
+
+    fn emit_laid_out(
+        &self,
+        node: u64,
+        rect: Rect,
+        control: ControlState,
+        state: &Self::State,
+        text_ctx: &mut TextCtx<'_>,
+    ) -> WidgetOutput {
+        let effective = ControlState {
+            disabled: control.disabled || self.disabled,
+            ..control
+        };
+        self.inner
+            .emit_laid_out(node, rect, effective, state, text_ctx)
+    }
+}
+
+/// 渲染支持真实禁用态的标准按钮（与 `unbound-app::dialogs::DisabledAwareWidget` 同构）。
+fn wizard_button(ui: &mut ViewBuilder<'_>, key: u64, desc: ButtonDesc, disabled: bool) {
+    let mut layout = RawNodeDesc::container();
+    layout.flex_shrink = 0.0;
+    ui.add_with_layout(
+        key,
+        layout,
+        DisabledAwareButton {
+            inner: desc,
+            disabled,
+        },
+    );
 }
 
 /// 将应用展示名清洗为安全的单级目录名片段（用于自动补全安装路径）。
@@ -4019,8 +4248,10 @@ mod tests {
             Some("activation")
         );
 
-        // 放行后点击 Next 进入 Options。
+        // 放行后请求重建并刷新一帧使真实禁用态解除，再点击 Next 进入 Options。
         allow_next.store(true, Ordering::SeqCst);
+        harness.runtime_mut().request_full_rebuild();
+        let _ = harness.step_frame(1.0 / 60.0);
         click_widget(&mut harness, keys::BTN_NEXT);
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(
@@ -4309,6 +4540,10 @@ mod tests {
                 optional: true,
             },
         ];
+        manifest.path_entries = vec![unbound_installer_core::PathEntrySpec {
+            relative_dir: "bin".to_owned(),
+            component: None,
+        }];
 
         for &lang in Locale::ALL.as_slice() {
             let cfg = test_config(manifest.clone(), noop_worker());
@@ -4630,7 +4865,7 @@ mod tests {
     }
 
     #[test]
-    fn obsidian_split_layout_renders_aurora_stage_and_workspace_without_overlap() {
+    fn variant_b_layout_renders_steps_badge_drawer_and_body_without_overlap() {
         for mode in [ThemePreference::Light, ThemePreference::Dark] {
             let theme = ThemeSpec {
                 mode,
@@ -4647,32 +4882,34 @@ mod tests {
             harness.runtime_mut().enable_debug_sanitizers(true);
             let _ = harness.step_frame(1.0 / 60.0);
 
-            let stage_rect = harness
+            let steps_rect = harness
                 .runtime()
-                .widget_rect(keys::AURORA_STAGE)
-                .expect("obsidian aurora stage rect");
-            let rail_rect = harness
+                .widget_rect(keys::WIZARD_STEPS)
+                .expect("variant B wizard steps rect");
+            let badge_rect = harness
                 .runtime()
-                .widget_rect(keys::AURORA_RAIL)
-                .expect("obsidian chapter rail rect");
+                .widget_rect(keys::FLOW_BADGE)
+                .expect("variant B flow badge rect");
             let body_rect = harness
                 .runtime()
                 .widget_rect(keys::BODY)
                 .expect("workspace body rect");
+            let drawer_rect = harness
+                .runtime()
+                .widget_rect(keys::DRAWER_TOGGLE)
+                .expect("variant B drawer toggle rect");
 
             assert!(
-                (stage_rect.width() - crate::aurora_stage::STAGE_WIDTH).abs() <= 0.5,
-                "stage width should match STAGE_WIDTH: got={}",
-                stage_rect.width()
+                steps_rect.width() > 0.0 && badge_rect.width() > 0.0,
+                "steps and flow badge should have non-zero width"
             );
             assert!(
-                rail_rect.min().x >= stage_rect.min().x
-                    && rail_rect.max().x <= stage_rect.max().x + 0.5,
-                "chapter rail should sit inside aurora stage: stage={stage_rect:?}, rail={rail_rect:?}"
+                body_rect.min().y >= steps_rect.max().y - 0.5,
+                "workspace body must sit below top wizard steps: steps={steps_rect:?}, body={body_rect:?}"
             );
             assert!(
-                body_rect.min().x >= stage_rect.max().x - 0.5,
-                "right workspace body must not overlap left aurora stage: stage={stage_rect:?}, body={body_rect:?}"
+                drawer_rect.min().y >= body_rect.max().y - 0.5,
+                "drawer toggle must sit below workspace body: body={body_rect:?}, drawer={drawer_rect:?}"
             );
 
             // 沿 Welcome -> License -> Options 步进并验证调试洁净检查全程零告警。
@@ -4705,26 +4942,33 @@ mod tests {
             harness.runtime_mut().resize(Vec2::new(w as f32, h as f32));
             let _ = harness.step_frame(1.0 / 60.0);
 
-            let stage_rect = harness
+            let steps_rect = harness
                 .runtime()
-                .widget_rect(keys::AURORA_STAGE)
-                .expect("stage rect after resize");
+                .widget_rect(keys::WIZARD_STEPS)
+                .expect("wizard steps rect after resize");
             let body_rect = harness
                 .runtime()
                 .widget_rect(keys::BODY)
                 .expect("body rect after resize");
+            let drawer_rect = harness
+                .runtime()
+                .widget_rect(keys::DRAWER_TOGGLE)
+                .expect("drawer toggle rect after resize");
             assert!(
-                (stage_rect.height() - h as f32).abs() <= 1.0,
-                "left rail should span full height {h}, got {}",
-                stage_rect.height()
+                body_rect.min().y >= steps_rect.max().y - 0.5,
+                "workspace body should never overlap top wizard steps at {w}x{h}"
             );
             assert!(
-                body_rect.min().x >= stage_rect.max().x - 0.5,
-                "workspace body should never overlap left rail at {w}x{h}"
+                drawer_rect.min().y >= body_rect.max().y - 0.5,
+                "drawer toggle should sit below body at {w}x{h}"
             );
             assert!(
                 body_rect.max().x <= w as f32 + 0.5,
                 "workspace body should stay within window width {w}"
+            );
+            assert!(
+                drawer_rect.max().y <= h as f32 + 0.5,
+                "drawer toggle should stay within window height {h}"
             );
         }
     }

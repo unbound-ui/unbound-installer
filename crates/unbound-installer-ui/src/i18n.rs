@@ -261,6 +261,48 @@ impl UiStrings {
         self.warn_generic.to_owned()
     }
 
+    /// 将核心引擎 [`unbound_installer_core::InstallStage`] 映射为当前语种的用户可读文案。
+    #[must_use]
+    pub const fn stage_label(&self, stage: unbound_installer_core::InstallStage) -> &'static str {
+        use unbound_installer_core::InstallStage;
+        match stage {
+            InstallStage::Preflight => self.stage_preflight,
+            InstallStage::VerifyingPayload => self.stage_verifying_payload,
+            InstallStage::RunningPreHooks => self.stage_running_pre_hooks,
+            InstallStage::BackingUp => self.stage_backing_up,
+            InstallStage::Extracting => self.stage_extracting,
+            InstallStage::CreatingShortcuts => self.stage_creating_shortcuts,
+            InstallStage::UpdatingPath => self.stage_updating_path,
+            InstallStage::RegisteringFileAssociations => self.stage_registering_file_associations,
+            InstallStage::WritingRegistry => self.stage_writing_registry,
+            InstallStage::RegisteringUninstaller => self.stage_registering_uninstaller,
+            InstallStage::WritingReceipt => self.stage_writing_receipt,
+            InstallStage::RunningPostHooks => self.stage_running_post_hooks,
+            InstallStage::Uninstalling => self.stage_uninstalling,
+            InstallStage::RollingBack => self.stage_rolling_back,
+            InstallStage::Completed => self.stage_completed,
+        }
+    }
+
+    /// 将 8 类 [`unbound_installer_core::StorageCategory`] 映射为当前语种标签（BG-13）。
+    #[must_use]
+    pub const fn storage_category_label(
+        &self,
+        category: unbound_installer_core::StorageCategory,
+    ) -> &'static str {
+        use unbound_installer_core::StorageCategory;
+        match category {
+            StorageCategory::UserData => self.uninstall_cat_user_data,
+            StorageCategory::Config => self.uninstall_cat_config,
+            StorageCategory::Cache => self.uninstall_cat_cache,
+            StorageCategory::Logs => self.uninstall_cat_logs,
+            StorageCategory::CrashDumps => self.uninstall_cat_other,
+            StorageCategory::Updates => self.uninstall_cat_plugins,
+            StorageCategory::Runtime => self.uninstall_cat_app_files,
+            StorageCategory::Temp => self.uninstall_cat_temp,
+        }
+    }
+
     /// 将核心引擎错误消息映射为当前语种的本地化摘要文本。
     #[must_use]
     pub fn localize_error_message(&self, raw: &str) -> String {
