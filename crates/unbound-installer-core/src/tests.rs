@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::budget::{OwnershipBucket, PathOwnershipBudget, SizeScanReport};
 use crate::cli::{ArtifactsSubcommand, ExitCode, RuntimeCliArgs};
 use crate::engine::{
-    ExistingInstallState, InstallAction, InstallEngine, InstallRequest, ShortcutResolveMode,
+    ExistingInstallState, InstallAction, InstallEngine, InstallRequest, PathValidationCode,
+    PathValidationOptions, PathValidationSeverity, ShortcutResolveMode, is_protected_system_path,
     resolve_shortcut_defaults,
 };
 use crate::error::{InstallerError, Result};
@@ -26,7 +27,7 @@ use crate::storage::{
 use crate::traits::{
     ArpEntry, CancellationToken, CommandOutput, FileAssociationRequest, FileExtractCallback,
     FnProgressSink, InstallProgress, InstallStage, NoopProgressSink, PayloadSource, ProbeStatus,
-    ShortcutRequest, SystemAdapter,
+    ProgressTelemetry, ShortcutRequest, SystemAdapter,
 };
 use crate::vars::{VarContext, expand_path, expand_template};
 
@@ -3173,4 +3174,323 @@ fn cli_rejects_invalid_and_conflicting_artifacts_subcommand_args() {
         RuntimeCliArgs::parse_args(["artifacts", "query", "--json", "--silent"]),
         Err(InstallerError::InvalidArguments(_))
     ));
+}
+
+#[test]
+fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
+    let sys = StubSystem::new();
+    sys.with_state(|s| {
+        s.dirs
+            .insert(PathBuf::from("/virtual/users/alice/AppData/Local"));
+        s.files.insert(
+            PathBuf::from("/virtual/users/alice/AppData/Local/existing-file"),
+            b"content".to_vec(),
+        );
+        s.env
+            .insert("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned());
+    });
+    let engine = InstallEngine::new(&sys);
+    let base_opts = PathValidationOptions {
+        check_writable: false,
+        check_disk_space: false,
+        check_elevation: false,
+        ..PathValidationOptions::default()
+    };
+
+    // 空路径与空白路径
+    let empty = engine.validate_install_dir(Path::new("   "), &base_opts);
+    assert!(!empty.is_valid());
+    assert!(empty.has_errors());
+    assert_eq!(
+        empty.first_error().map(|i| i.code),
+        Some(PathValidationCode::Empty)
+    );
+
+    // 相对路径
+    let rel = engine.validate_install_dir(Path::new("apps/demo"), &base_opts);
+    assert_eq!(
+        rel.first_error().map(|i| i.code),
+        Some(PathValidationCode::Relative)
+    );
+
+    // 非法字符（含路径内部冒号与通配符）
+    let bad_chars = engine.validate_install_dir(Path::new(r"C:\Apps\Demo*?"), &base_opts);
+    assert!(
+        bad_chars
+            .errors()
+            .any(|i| i.code == PathValidationCode::InvalidChars)
+    );
+
+    // 超长路径
+    let long_path = format!("/virtual/{}", "a".repeat(250));
+    let too_long = engine.validate_install_dir(Path::new(&long_path), &base_opts);
+    assert!(
+        too_long
+            .errors()
+            .any(|i| i.code == PathValidationCode::TooLong)
+    );
+
+    // 指向已有普通文件
+    let is_file = engine.validate_install_dir(
+        Path::new("/virtual/users/alice/AppData/Local/existing-file"),
+        &base_opts,
+    );
+    assert!(
+        is_file
+            .errors()
+            .any(|i| i.code == PathValidationCode::IsFile)
+    );
+
+    // 受保护系统目录（根目录、Windows 系统目录及容器根）
+    for protected in [
+        "/",
+        "/etc/demo",
+        "/usr/bin",
+        r"C:\",
+        r"C:\Windows\System32",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+    ] {
+        assert!(
+            is_protected_system_path(Path::new(protected), &sys),
+            "expected protected path: {protected}"
+        );
+        let report = engine.validate_install_dir(Path::new(protected), &base_opts);
+        assert!(
+            report
+                .errors()
+                .any(|i| i.code == PathValidationCode::SystemProtected),
+            "expected SystemProtected for: {protected}"
+        );
+    }
+
+    // 合法应用子目录不被误判为受保护目录
+    for allowed in [
+        r"C:\Program Files\DemoApp",
+        r"C:\Program Files (x86)\DemoApp",
+        "/opt/demo-app",
+        "/virtual/users/alice/AppData/Local/DemoApp",
+    ] {
+        assert!(
+            !is_protected_system_path(Path::new(allowed), &sys),
+            "expected allowed path: {allowed}"
+        );
+    }
+}
+
+#[test]
+fn validate_install_dir_checks_elevation_writability_disk_space_and_processes() {
+    let sys = StubSystem::new();
+    sys.with_state(|s| {
+        s.dirs
+            .insert(PathBuf::from("/virtual/users/alice/AppData/Local"));
+        s.available_space = 1024;
+        s.elevated = false;
+        s.running_processes.insert("demo.exe".to_owned());
+    });
+    let engine = InstallEngine::new(&sys);
+
+    // 触发提权、空间不足、进程占用组合错误
+    let opts = PathValidationOptions {
+        scope: InstallScope::PerMachine,
+        required_disk_bytes: 4096,
+        running_process_names: vec!["demo.exe".to_owned()],
+        ..PathValidationOptions::default()
+    };
+    let report = engine.validate_install_dir(
+        Path::new("/virtual/users/alice/AppData/Local/DemoApp"),
+        &opts,
+    );
+    assert!(!report.is_valid());
+    assert_eq!(report.available_disk_bytes, Some(1024));
+    assert_eq!(report.required_disk_bytes, 4096);
+    assert_eq!(report.running_processes, vec!["demo.exe".to_owned()]);
+    assert!(
+        report
+            .errors()
+            .any(|i| i.code == PathValidationCode::ElevationRequired)
+    );
+    assert!(report.errors().any(|i| {
+        i.code == PathValidationCode::InsufficientDiskSpace
+            && i.required_bytes == Some(4096)
+            && i.available_bytes == Some(1024)
+            && i.severity == PathValidationSeverity::Error
+    }));
+    assert!(report.errors().any(|i| {
+        i.code == PathValidationCode::ProcessRunning
+            && i.conflicting_processes == vec!["demo.exe".to_owned()]
+    }));
+
+    // 不可写路径（父路径为普通文件，无法写入子目录）
+    sys.with_state(|s| {
+        s.files
+            .insert(PathBuf::from("/unmounted/readonly"), Vec::new());
+    });
+    let unwritable = engine.validate_install_dir(
+        Path::new("/unmounted/readonly/DemoApp"),
+        &PathValidationOptions {
+            check_disk_space: false,
+            check_elevation: false,
+            ..PathValidationOptions::default()
+        },
+    );
+    assert!(
+        unwritable
+            .errors()
+            .any(|i| i.code == PathValidationCode::NotWritable)
+    );
+
+    // 全部条件满足时通过
+    sys.with_state(|s| {
+        s.elevated = true;
+        s.available_space = 10 * 1024 * 1024;
+        s.running_processes.clear();
+    });
+    let ok = engine.validate_install_dir(
+        Path::new("/virtual/users/alice/AppData/Local/DemoApp"),
+        &opts,
+    );
+    assert!(ok.is_valid());
+    assert!(!ok.has_errors());
+    assert!(!ok.has_warnings());
+}
+
+#[test]
+fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    // 先安装 2.0.0
+    let v2 = sample_manifest("2.0.0");
+    let payload_v2 = StubPayload::new(&sys, v2.clone(), "v2");
+    engine
+        .execute(
+            InstallRequest::for_manifest(v2, InstallAction::Install),
+            Some(&payload_v2),
+            &NoopProgressSink,
+            &cancel,
+        )
+        .expect("install 2.0.0");
+
+    // 探测 1.0.0 应返回 DowngradeDetected
+    let v1 = sample_manifest("1.0.0");
+    let detected = engine
+        .detect_existing_install(&v1, v1.install.default_scope, None)
+        .expect("detect downgrade");
+    assert!(detected.is_downgrade());
+    assert!(matches!(
+        detected,
+        ExistingInstallState::DowngradeDetected { .. }
+    ));
+
+    // 默认 allow_downgrade = false 时，Install 与 Upgrade 均返回 DowngradeBlocked
+    let payload_v1 = StubPayload::new(&sys, v1.clone(), "v1");
+    for action in [InstallAction::Install, InstallAction::Upgrade] {
+        let req = InstallRequest::for_manifest(v1.clone(), action);
+        assert!(!req.allow_downgrade);
+        let err = engine
+            .execute(req, Some(&payload_v1), &NoopProgressSink, &cancel)
+            .expect_err("downgrade should be blocked by default");
+        assert!(matches!(
+            err,
+            InstallerError::DowngradeBlocked { ref current, ref requested }
+                if current == "2.0.0" && requested == "1.0.0"
+        ));
+    }
+
+    // 显式授权 allow_downgrade = true 后放行降级并更新收据
+    let allowed_req =
+        InstallRequest::for_manifest(v1.clone(), InstallAction::Upgrade).with_allow_downgrade(true);
+    let outcome = engine
+        .execute(allowed_req, Some(&payload_v1), &NoopProgressSink, &cancel)
+        .expect("downgrade should succeed when explicitly allowed");
+    let receipt = outcome.receipt.expect("receipt after downgrade");
+    assert_eq!(receipt.version, "1.0.0");
+}
+
+#[test]
+fn progress_telemetry_computes_smoothed_rate_eta_and_stage_percent() {
+    // 验证 InstallProgress::new 默认向后兼容
+    let plain = InstallProgress::new(InstallStage::Preflight, 150, "Checking", None);
+    assert_eq!(plain.percent, 100);
+    assert_eq!(plain.bytes_processed, 0);
+    assert_eq!(plain.total_bytes, 0);
+    assert_eq!(plain.bytes_per_second, None);
+    assert_eq!(plain.eta_seconds, None);
+    assert_eq!(plain.elapsed_ms, 0);
+    assert_eq!(plain.stage_percent, None);
+
+    // 验证 ProgressTelemetry 同毫秒累积、EMA 平滑与 ETA 向上取整
+    let mut telemetry = ProgressTelemetry::new(10_000).with_alpha_per_mille(300);
+    telemetry.record_bytes(1_000, 0);
+    assert_eq!(telemetry.bytes_processed(), 1_000);
+    assert_eq!(telemetry.bytes_per_second(), None);
+    assert_eq!(telemetry.eta_seconds(), None);
+    assert_eq!(telemetry.stage_percent(), Some(10));
+
+    // 首次跨毫秒采样：1000 bytes / 1s = 1000 B/s，剩余 9000 bytes -> ETA = 9s
+    telemetry.record_bytes(0, 1_000);
+    assert_eq!(telemetry.bytes_per_second(), Some(1_000));
+    assert_eq!(telemetry.eta_seconds(), Some(9));
+
+    // 第二次采样：1s 内新增 2000 bytes（瞬时 2000 B/s），EMA = (2000*300 + 1000*700)/1000 = 1300 B/s
+    // 剩余 7000 bytes / 1300 B/s -> ceil = 6s
+    telemetry.record_bytes(2_000, 2_000);
+    assert_eq!(telemetry.bytes_per_second(), Some(1_300));
+    assert_eq!(telemetry.eta_seconds(), Some(6));
+    assert_eq!(telemetry.stage_percent(), Some(30));
+
+    // 完成时 ETA 归零且阶段进度钳制在 100
+    telemetry.record_total_processed(12_000, 3_000);
+    assert_eq!(telemetry.eta_seconds(), Some(0));
+    assert_eq!(telemetry.stage_percent(), Some(100));
+
+    let enriched = telemetry.enrich(
+        InstallProgress::new(InstallStage::Extracting, 70, "Done", None).with_stage_percent(120),
+    );
+    assert_eq!(enriched.stage_percent, Some(100));
+    assert_eq!(enriched.bytes_processed, 12_000);
+    assert_eq!(enriched.total_bytes, 10_000);
+    assert_eq!(enriched.elapsed_ms, 3_000);
+
+    // 未知总字节数时 stage_percent 与 eta_seconds 均为 None
+    let unknown_total = ProgressTelemetry::new(0);
+    assert_eq!(unknown_total.stage_percent(), None);
+    assert_eq!(unknown_total.eta_seconds(), None);
+}
+
+#[test]
+fn engine_extract_stage_emits_byte_telemetry_and_sub_progress() {
+    let sys = StubSystem::new();
+    let engine = InstallEngine::new(&sys);
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let events = Arc::new(Mutex::new(Vec::<InstallProgress>::new()));
+    let events_sink = Arc::clone(&events);
+    let sink = FnProgressSink::new(move |evt| {
+        if let Ok(mut list) = events_sink.lock() {
+            list.push(evt);
+        }
+    });
+
+    engine
+        .execute(
+            InstallRequest::for_manifest(manifest, InstallAction::Install),
+            Some(&payload),
+            &sink,
+            &CancellationToken::new(),
+        )
+        .expect("install succeeds");
+
+    let captured = events.lock().expect("lock events");
+    let extract_events: Vec<&InstallProgress> = captured
+        .iter()
+        .filter(|e| e.stage == InstallStage::Extracting)
+        .collect();
+    assert!(extract_events.len() >= 2);
+    assert!(extract_events.iter().any(|e| e.bytes_processed > 0));
+    assert!(extract_events.iter().all(|e| e.stage_percent.is_some()));
+    assert!(extract_events.iter().all(|e| e.percent <= 70));
 }

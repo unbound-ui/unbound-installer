@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use semver::Version;
 
@@ -25,7 +26,7 @@ use crate::storage::{
 };
 use crate::traits::{
     ArpEntry, CancellationToken, FileAssociationRequest, InstallProgress, InstallStage,
-    PayloadSource, ProgressSink, ShortcutRequest, SystemAdapter,
+    PayloadSource, ProgressSink, ProgressTelemetry, ShortcutRequest, SystemAdapter,
 };
 use crate::vars::{VarContext, expand_path, expand_template, find_unexpanded_env_vars};
 
@@ -282,6 +283,186 @@ impl ExistingInstallState {
             | Self::DowngradeDetected { receipt, .. } => Some(receipt),
         }
     }
+
+    /// 判断探测结果是否为降级风险状态。
+    #[must_use]
+    pub const fn is_downgrade(&self) -> bool {
+        matches!(self, Self::DowngradeDetected { .. })
+    }
+}
+
+/// 前置安装目录校验结果严重级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathValidationSeverity {
+    /// 阻断性错误，必须修复后才能继续。
+    Error,
+    /// 非阻断性告警，允许用户在知情下继续。
+    Warning,
+}
+
+/// 稳定的前置安装目录校验问题枚举码（供 UI 层 100% i18n 映射，核心层不包含面向用户的文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathValidationCode {
+    /// 路径为空或仅包含空白字符。
+    Empty,
+    /// 路径不是绝对路径。
+    Relative,
+    /// 路径包含当前平台非法字符或控制字符。
+    InvalidChars,
+    /// 路径长度超过允许上限。
+    TooLong,
+    /// 目标路径已存在且为普通文件而非目录。
+    IsFile,
+    /// 目标路径指向受保护的系统根目录或敏感系统目录。
+    SystemProtected,
+    /// 目标路径（或最近已存在祖先目录）不可写。
+    NotWritable,
+    /// 目标作用域需要管理员权限，当前进程尚未提权。
+    ElevationRequired,
+    /// 目标卷可用磁盘空间不足。
+    InsufficientDiskSpace,
+    /// 检测到与目标应用冲突的进程正在运行。
+    ProcessRunning,
+    /// 无法查询目标卷可用磁盘空间。
+    DiskSpaceCheckUnavailable,
+    /// 无法探测目标路径可写性。
+    WritabilityCheckUnavailable,
+    /// 无法查询冲突运行中进程。
+    ProcessCheckUnavailable,
+}
+
+/// 单条结构化前置校验诊断项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathValidationIssue {
+    /// 稳定诊断枚举码。
+    pub code: PathValidationCode,
+    /// 严重级别（错误或告警）。
+    pub severity: PathValidationSeverity,
+    /// 所需字节数（仅用于磁盘空间不足场景）。
+    pub required_bytes: Option<u64>,
+    /// 可用字节数（仅用于磁盘空间不足场景）。
+    pub available_bytes: Option<u64>,
+    /// 冲突进程名列表（仅用于进程占用场景）。
+    pub conflicting_processes: Vec<String>,
+}
+
+impl PathValidationIssue {
+    /// 构造一条通用错误诊断项。
+    #[must_use]
+    pub const fn error(code: PathValidationCode) -> Self {
+        Self {
+            code,
+            severity: PathValidationSeverity::Error,
+            required_bytes: None,
+            available_bytes: None,
+            conflicting_processes: Vec::new(),
+        }
+    }
+
+    /// 构造一条通用告警诊断项。
+    #[must_use]
+    pub const fn warning(code: PathValidationCode) -> Self {
+        Self {
+            code,
+            severity: PathValidationSeverity::Warning,
+            required_bytes: None,
+            available_bytes: None,
+            conflicting_processes: Vec::new(),
+        }
+    }
+}
+
+/// 前置安装目录校验报告。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PathValidationReport {
+    /// 结构化诊断项列表（保留检测顺序）。
+    pub issues: Vec<PathValidationIssue>,
+    /// 检测到的目标卷可用磁盘空间（字节）；未检测或查询失败时为 `None`。
+    pub available_disk_bytes: Option<u64>,
+    /// 参与校验的所需磁盘空间（字节）。
+    pub required_disk_bytes: u64,
+    /// 检测到的冲突运行中进程名列表。
+    pub running_processes: Vec<String>,
+}
+
+impl PathValidationReport {
+    /// 无任何阻断性错误时返回 `true`。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.has_errors()
+    }
+
+    /// 是否存在任意阻断性错误。
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|issue| issue.severity == PathValidationSeverity::Error)
+    }
+
+    /// 是否存在任意非阻断性告警。
+    #[must_use]
+    pub fn has_warnings(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|issue| issue.severity == PathValidationSeverity::Warning)
+    }
+
+    /// 返回第一条阻断性错误（若存在）。
+    #[must_use]
+    pub fn first_error(&self) -> Option<&PathValidationIssue> {
+        self.errors().next()
+    }
+
+    /// 遍历全部阻断性错误。
+    pub fn errors(&self) -> impl Iterator<Item = &PathValidationIssue> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == PathValidationSeverity::Error)
+    }
+
+    /// 遍历全部非阻断性告警。
+    pub fn warnings(&self) -> impl Iterator<Item = &PathValidationIssue> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == PathValidationSeverity::Warning)
+    }
+}
+
+/// 前置安装目录校验选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathValidationOptions {
+    /// 安装作用域（用于判断是否需要管理员提权）。
+    pub scope: InstallScope,
+    /// 预计所需最小可用磁盘空间（字节）。
+    pub required_disk_bytes: u64,
+    /// 最大允许路径长度（字符数，默认 `240` 为 Windows `MAX_PATH` 预留子路径余量）。
+    pub max_path_len: usize,
+    /// 是否执行管理员权限检查。
+    pub check_elevation: bool,
+    /// 是否执行目录可写性探测。
+    pub check_writable: bool,
+    /// 是否执行磁盘空间检查。
+    pub check_disk_space: bool,
+    /// 是否拦截受保护的系统目录。
+    pub check_system_protected: bool,
+    /// 需要检测占用的目标进程名列表；为空时跳过进程检查。
+    pub running_process_names: Vec<String>,
+}
+
+impl Default for PathValidationOptions {
+    fn default() -> Self {
+        Self {
+            scope: InstallScope::PerUser,
+            required_disk_bytes: 0,
+            max_path_len: 240,
+            check_elevation: true,
+            check_writable: true,
+            check_disk_space: true,
+            check_system_protected: true,
+            running_process_names: Vec::new(),
+        }
+    }
 }
 
 /// 单次引擎执行请求的完整参数集合。
@@ -349,6 +530,13 @@ impl InstallRequest {
             remove_categories: None,
             close_running_processes: false,
         }
+    }
+
+    /// 显式设置是否允许降级安装（默认为 `false`）。
+    #[must_use]
+    pub const fn with_allow_downgrade(mut self, allow: bool) -> Self {
+        self.allow_downgrade = allow;
+        self
     }
 }
 
@@ -1124,13 +1312,26 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 3：按组件解压载荷并逐文件登记到事务日志。
-        progress.on_progress(InstallProgress::new(
-            InstallStage::Extracting,
-            35,
-            "Extracting component files",
-            None,
-        ));
+        // 阶段 3：按组件解压载荷并逐文件登记到事务日志，同时上报字节级进度遥测。
+        let total_extract_bytes: u64 = resolved_components
+            .iter()
+            .filter_map(|comp_id| manifest.components.iter().find(|c| c.id == *comp_id))
+            .map(|spec| spec.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        let extract_started = Instant::now();
+        let mut telemetry = ProgressTelemetry::new(total_extract_bytes);
+
+        progress.on_progress(
+            telemetry.enrich(
+                InstallProgress::new(
+                    InstallStage::Extracting,
+                    35,
+                    "Extracting component files",
+                    None,
+                )
+                .with_stage_percent(0),
+            ),
+        );
         let mut installed_files: Vec<PathBuf> = Vec::new();
         let mut recorded_created_dirs: HashSet<PathBuf> = HashSet::new();
         let total_components = resolved_components.len().max(1);
@@ -1173,19 +1374,32 @@ impl<'a> InstallEngine<'a> {
                 }
             }
 
-            let base_percent = 35u8.saturating_add(((idx * 35) / total_components) as u8);
-            let mut on_file = |file_path: &Path, _bytes: u64| -> Result<()> {
+            let component_stage_percent =
+                u8::try_from((idx * 100) / total_components).unwrap_or(100);
+            let mut on_file = |file_path: &Path, bytes: u64| -> Result<()> {
                 let owned = file_path.to_path_buf();
                 if !backed_up_originals.contains(&owned) {
                     journal.record(JournalEntry::CreatedFile(owned.clone()));
                 }
                 cancel.check()?;
-                progress.on_progress(InstallProgress::new(
-                    InstallStage::Extracting,
-                    base_percent,
-                    format!("Extracted component {comp_id}"),
-                    Some(owned.display().to_string()),
-                ));
+                let elapsed_ms =
+                    u64::try_from(extract_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                telemetry.record_bytes(bytes, elapsed_ms);
+                let sub_percent = telemetry.stage_percent().unwrap_or(component_stage_percent);
+                let overall_percent = 35u8.saturating_add(
+                    u8::try_from((u16::from(sub_percent) * 35) / 100).unwrap_or(35),
+                );
+                progress.on_progress(
+                    telemetry.enrich(
+                        InstallProgress::new(
+                            InstallStage::Extracting,
+                            overall_percent,
+                            format!("Extracted component {comp_id}"),
+                            Some(owned.display().to_string()),
+                        )
+                        .with_stage_percent(sub_percent),
+                    ),
+                );
                 Ok(())
             };
 
@@ -2391,6 +2605,136 @@ impl<'a> InstallEngine<'a> {
         Ok(())
     }
 
+    /// 对候选安装目录执行前置结构化校验（格式、受保护目录、文件冲突、权限、可写性、磁盘空间与进程占用）。
+    ///
+    /// 返回的诊断项仅携带稳定的 `PathValidationCode` 枚举码及必要数值/进程名上下文，
+    /// 不包含面向用户的硬编码文案，供 UI 层 100% i18n 映射与渲染去重修复动作。
+    #[must_use]
+    pub fn validate_install_dir(
+        &self,
+        path: &Path,
+        options: &PathValidationOptions,
+    ) -> PathValidationReport {
+        let mut report = PathValidationReport {
+            required_disk_bytes: options.required_disk_bytes,
+            ..PathValidationReport::default()
+        };
+
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim();
+
+        let mut path_syntax_ok = true;
+        if trimmed.is_empty() {
+            report
+                .issues
+                .push(PathValidationIssue::error(PathValidationCode::Empty));
+            path_syntax_ok = false;
+        } else {
+            if has_invalid_install_path_chars(trimmed) {
+                report
+                    .issues
+                    .push(PathValidationIssue::error(PathValidationCode::InvalidChars));
+                path_syntax_ok = false;
+            }
+            if !is_absolute_install_path(trimmed) {
+                report
+                    .issues
+                    .push(PathValidationIssue::error(PathValidationCode::Relative));
+                path_syntax_ok = false;
+            }
+            if options.max_path_len > 0 && trimmed.chars().count() > options.max_path_len {
+                report
+                    .issues
+                    .push(PathValidationIssue::error(PathValidationCode::TooLong));
+            }
+        }
+
+        if path_syntax_ok {
+            let trimmed_path = Path::new(trimmed);
+
+            if options.check_system_protected && is_protected_system_path(trimmed_path, self.sys) {
+                report.issues.push(PathValidationIssue::error(
+                    PathValidationCode::SystemProtected,
+                ));
+            }
+
+            let is_existing_file =
+                self.sys.path_exists(trimmed_path) && !self.sys.is_dir(trimmed_path);
+            if is_existing_file {
+                report
+                    .issues
+                    .push(PathValidationIssue::error(PathValidationCode::IsFile));
+            }
+
+            if options.check_writable && !is_existing_file {
+                match self.sys.is_path_writable(trimmed_path) {
+                    Ok(true) => {}
+                    Ok(false) => report
+                        .issues
+                        .push(PathValidationIssue::error(PathValidationCode::NotWritable)),
+                    Err(_) => report.issues.push(PathValidationIssue::warning(
+                        PathValidationCode::WritabilityCheckUnavailable,
+                    )),
+                }
+            }
+
+            if options.check_disk_space {
+                match self.sys.available_disk_space(trimmed_path) {
+                    Ok(available) => {
+                        report.available_disk_bytes = Some(available);
+                        if options.required_disk_bytes > 0
+                            && available < options.required_disk_bytes
+                        {
+                            report.issues.push(PathValidationIssue {
+                                code: PathValidationCode::InsufficientDiskSpace,
+                                severity: PathValidationSeverity::Error,
+                                required_bytes: Some(options.required_disk_bytes),
+                                available_bytes: Some(available),
+                                conflicting_processes: Vec::new(),
+                            });
+                        }
+                    }
+                    Err(_) => report.issues.push(PathValidationIssue::warning(
+                        PathValidationCode::DiskSpaceCheckUnavailable,
+                    )),
+                }
+            }
+        }
+
+        if options.check_elevation
+            && options.scope == InstallScope::PerMachine
+            && !self.sys.is_elevated()
+        {
+            report.issues.push(PathValidationIssue::error(
+                PathValidationCode::ElevationRequired,
+            ));
+        }
+
+        if !options.running_process_names.is_empty() {
+            match self
+                .sys
+                .find_running_processes(&options.running_process_names)
+            {
+                Ok(running) if !running.is_empty() => {
+                    report.running_processes = running.clone();
+                    report.issues.push(PathValidationIssue {
+                        code: PathValidationCode::ProcessRunning,
+                        severity: PathValidationSeverity::Error,
+                        required_bytes: None,
+                        available_bytes: None,
+                        conflicting_processes: running,
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => report.issues.push(PathValidationIssue::warning(
+                    PathValidationCode::ProcessCheckUnavailable,
+                )),
+            }
+        }
+
+        report
+    }
+
     /// 检查全机作用域所需的管理员权限，并在允许时触发提权重启。
     fn check_elevation(
         &self,
@@ -2519,6 +2863,112 @@ fn validate_scope_policy(policy: ScopePolicy, requested: InstallScope) -> Result
         )),
         _ => Ok(()),
     }
+}
+
+/// 判断路径是否包含控制字符或 Windows 保留非法字符（兼容 `C:` 盘符前缀）。
+fn has_invalid_install_path_chars(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let rest = if has_drive_prefix { &raw[2..] } else { raw };
+    rest.chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*' | ':'))
+}
+
+/// 跨平台判断路径是否为绝对路径（支持 POSIX `/`、Windows 盘符 `C:\` / `C:/` 与 UNC `\\server\share`）。
+fn is_absolute_install_path(raw: &str) -> bool {
+    if raw.starts_with('/') || raw.starts_with("\\\\") || raw.starts_with("//") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// 判断候选路径是否为受保护的系统根目录或敏感系统目录（精确拦截根目录与容器目录，但允许其合法子目录）。
+#[must_use]
+pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_end_matches('/');
+
+    // POSIX 根目录与敏感系统路径。
+    if norm == "/" || trimmed.is_empty() {
+        return true;
+    }
+    const POSIX_EXACT_PROTECTED: &[&str] = &[
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/lib",
+        "/lib64",
+        "/var",
+        "/opt",
+        "/home",
+        "/root",
+    ];
+    const POSIX_SUBTREE_PROTECTED: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/boot"];
+    if POSIX_EXACT_PROTECTED.contains(&trimmed) {
+        return true;
+    }
+    if POSIX_SUBTREE_PROTECTED
+        .iter()
+        .any(|prefix| trimmed == *prefix || trimmed.starts_with(&format!("{prefix}/")))
+    {
+        return true;
+    }
+
+    // Windows 盘符根目录（如 `C:\` / `C:/`）。
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+
+    // 动态读取 SystemRoot / WINDIR 环境变量保护对应子树。
+    for env_key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = sys.env_var(env_key) {
+            let env_norm = val
+                .trim()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !env_norm.is_empty()
+                && (trimmed == env_norm || trimmed.starts_with(&format!("{env_norm}/")))
+            {
+                return true;
+            }
+        }
+    }
+
+    // Windows 常见系统根目录与容器目录（禁止直接安装到容器根，允许其应用子目录）。
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let after_drive = &trimmed[2..];
+        const WIN_SUBTREE_PROTECTED: &[&str] =
+            &["/windows", "/$recycle.bin", "/system volume information"];
+        if WIN_SUBTREE_PROTECTED
+            .iter()
+            .any(|prefix| after_drive == *prefix || after_drive.starts_with(&format!("{prefix}/")))
+        {
+            return true;
+        }
+        const WIN_EXACT_PROTECTED: &[&str] = &[
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+            "/users",
+            "/users/default",
+            "/users/public",
+        ];
+        if WIN_EXACT_PROTECTED.contains(&after_drive) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// 判断可选组件引用在当前选中组件集合中是否生效。

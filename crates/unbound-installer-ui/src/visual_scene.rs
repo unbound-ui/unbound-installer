@@ -1,9 +1,10 @@
 //! 确定性无副作用视觉预览场景构造器与窗口启动器。
 //!
 //! 供自动化实况视觉采集流水线（`--visual-scene <page>`）直接渲染全部 8 个
-//! [`WizardPage`] 页面的真实曜石极光剧场（Obsidian Split）界面，不读写磁盘或注册表，
-//! 并禁用启动画面淡出延迟以便首帧稳定截取。
+//! [`WizardPage`] 页面的真实 Variant B（顶部极简步骤条 + 居中单栏 + 折叠详情抽屉）界面，
+//! 不读写磁盘或注册表，并禁用启动画面淡出延迟以便首帧稳定截取。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +16,9 @@ use unbound_platform::{WindowConfig, WindowCornerPreference, WindowPosition};
 use unbound_installer_core::{
     AppMetadata, CURRENT_SCHEMA_VERSION, ComponentSpec, ExistingInstallState, ExitCode,
     InstallAction, InstallConfig, InstallOutcome, InstallProgress, InstallReceipt, InstallScope,
-    InstallStage, InstallerError, InstallerManifest, Result, ScopePolicy, ShortcutLocation,
-    ShortcutSpec, ThemePreference, ThemeSpec, UninstallSizeBreakdown,
+    InstallStage, InstallerError, InstallerManifest, PathEntrySpec, Result, ScopePolicy,
+    ShortcutLocation, ShortcutSpec, StorageCategory, ThemePreference, ThemeSpec,
+    UninstallSizeBreakdown,
 };
 
 use crate::app::{
@@ -186,7 +188,10 @@ fn demo_visual_manifest(theme_mode: ThemePreference) -> InstallerManifest {
                 optional: true,
             },
         ],
-        path_entries: Vec::new(),
+        path_entries: vec![PathEntrySpec {
+            relative_dir: "bin".to_owned(),
+            component: Some("cli".to_owned()),
+        }],
         file_associations: Vec::new(),
         registry_entries: Vec::new(),
         hooks: Default::default(),
@@ -256,6 +261,16 @@ pub fn build_visual_scene_app(
         }
         WizardPage::UninstallConfirm => {
             vm.apply_initial_action(InstallAction::Uninstall);
+            let category_bytes = BTreeMap::from([
+                (StorageCategory::UserData, 14 * 1024 * 1024),
+                (StorageCategory::Config, 4 * 1024 * 1024),
+                (StorageCategory::Cache, 14 * 1024 * 1024),
+                (StorageCategory::Logs, 3 * 1024 * 1024),
+                (StorageCategory::CrashDumps, 1024 * 1024),
+                (StorageCategory::Updates, 4 * 1024 * 1024),
+                (StorageCategory::Runtime, 1024 * 1024),
+                (StorageCategory::Temp, 1024 * 1024),
+            ]);
             vm.set_uninstall_breakdown(UninstallSizeBreakdown {
                 app_bytes: 128 * 1024 * 1024,
                 cache_bytes: 24 * 1024 * 1024,
@@ -267,6 +282,7 @@ pub fn build_visual_scene_app(
                 data_dirs: vec![PathBuf::from(
                     "C:\\Users\\Demo\\AppData\\Roaming\\Unbound Studio",
                 )],
+                category_bytes,
                 ..UninstallSizeBreakdown::default()
             });
         }
@@ -275,24 +291,42 @@ pub fn build_visual_scene_app(
             vm.set_license_accepted(true);
             let _ = vm.go_next();
             let _ = vm.go_next();
-            vm.apply_progress(InstallProgress::new(
-                InstallStage::Preflight,
-                12,
-                "Verified package signature and disk space",
-                None,
-            ));
-            vm.apply_progress(InstallProgress::new(
-                InstallStage::Extracting,
-                38,
-                "Extracting core runtime binaries",
-                Some("unbound-studio.exe".to_owned()),
-            ));
-            vm.apply_progress(InstallProgress::new(
-                InstallStage::Extracting,
-                64,
-                "Extracting GPU shader pipeline assets",
-                Some("shaders/aurora_composite.spv".to_owned()),
-            ));
+            let total_bytes = 128 * 1024 * 1024;
+            vm.apply_progress(
+                InstallProgress::new(
+                    InstallStage::Preflight,
+                    12,
+                    "Verified package signature and disk space",
+                    None,
+                )
+                .with_bytes(0, total_bytes)
+                .with_elapsed_ms(1_200)
+                .with_stage_percent(100),
+            );
+            vm.apply_progress(
+                InstallProgress::new(
+                    InstallStage::Extracting,
+                    38,
+                    "Extracting core runtime binaries",
+                    Some("unbound-studio.exe".to_owned()),
+                )
+                .with_bytes(48 * 1024 * 1024, total_bytes)
+                .with_rate_and_eta(Some(14 * 1024 * 1024), Some(6))
+                .with_elapsed_ms(4_600)
+                .with_stage_percent(42),
+            );
+            vm.apply_progress(
+                InstallProgress::new(
+                    InstallStage::Extracting,
+                    64,
+                    "Extracting GPU shader pipeline assets",
+                    Some("shaders/aurora_composite.spv".to_owned()),
+                )
+                .with_bytes(82 * 1024 * 1024, total_bytes)
+                .with_rate_and_eta(Some(16 * 1024 * 1024), Some(3))
+                .with_elapsed_ms(6_800)
+                .with_stage_percent(76),
+            );
         }
         WizardPage::Complete => {
             let _ = vm.go_next();
@@ -308,7 +342,10 @@ pub fn build_visual_scene_app(
                 installed_files: vec![PathBuf::from("unbound-studio.exe")],
                 removed_files: Vec::new(),
                 receipt: None,
-                warnings: Vec::new(),
+                warnings: vec![
+                    "Shell icon cache refresh skipped; restart Explorer if icons appear stale."
+                        .to_owned(),
+                ],
             });
         }
         WizardPage::Error => {
@@ -316,9 +353,10 @@ pub fn build_visual_scene_app(
             vm.set_license_accepted(true);
             let _ = vm.go_next();
             let _ = vm.go_next();
-            vm.finish_error(
+            vm.finish_error_with_processes(
                 "Failed to replace locked file 'unbound-studio.exe': access denied by running process.",
                 true,
+                vec!["unbound-studio.exe".to_owned()],
             );
         }
     }
@@ -370,6 +408,8 @@ mod tests {
 
     #[test]
     fn all_eight_visual_scenes_render_cleanly_in_headless_harness() {
+        use crate::app::keys;
+
         let scenes = [
             ("welcome", WizardPage::Welcome),
             ("maintenance", WizardPage::Maintenance),
@@ -391,11 +431,60 @@ mod tests {
                     HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
                 harness.runtime_mut().enable_debug_sanitizers(true);
                 let _ = harness.step_frame(1.0 / 60.0);
+                let vm = harness.runtime().state().view_model();
                 assert_eq!(
-                    harness.runtime().state().view_model().page(),
+                    vm.page(),
                     expected_page,
                     "scene {name} ({theme_arg}) should start on {expected_page:?}"
                 );
+                // 核验 Variant B 公共壳层节点存在。
+                assert!(
+                    harness.runtime().widget_rect(keys::WIZARD_STEPS).is_some(),
+                    "scene {name} ({theme_arg}) should render WIZARD_STEPS"
+                );
+                if matches!(expected_page, WizardPage::Installing | WizardPage::Error) {
+                    assert!(
+                        harness.runtime().widget_rect(keys::DRAWER_TOGGLE).is_none(),
+                        "scene {name} ({theme_arg}) should hide DRAWER_TOGGLE to avoid duplicate log panels"
+                    );
+                } else {
+                    assert!(
+                        harness.runtime().widget_rect(keys::DRAWER_TOGGLE).is_some(),
+                        "scene {name} ({theme_arg}) should render DRAWER_TOGGLE"
+                    );
+                }
+
+                // 核验各场景对应的 Slice 1+2+3 新契约夹具数据完整。
+                match expected_page {
+                    WizardPage::Options => {
+                        assert!(
+                            vm.has_path_entries(),
+                            "options scene should expose PATH entry"
+                        );
+                    }
+                    WizardPage::UninstallConfirm => {
+                        let breakdown = vm
+                            .uninstall_breakdown()
+                            .expect("uninstall-confirm scene should include breakdown");
+                        assert_eq!(breakdown.category_bytes.len(), 8);
+                    }
+                    WizardPage::Installing => {
+                        assert!(vm.bytes_processed() > 0);
+                        assert!(vm.total_bytes() >= vm.bytes_processed());
+                        assert!(vm.bytes_per_second().is_some());
+                        assert!(vm.eta_seconds().is_some());
+                        assert!(vm.elapsed_ms() > 0);
+                        assert!(vm.stage_percent().is_some());
+                    }
+                    WizardPage::Complete => {
+                        let outcome = vm.outcome().expect("complete scene should include outcome");
+                        assert!(!outcome.warnings.is_empty());
+                    }
+                    WizardPage::Error => {
+                        assert!(!vm.blocking_processes().is_empty());
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -168,6 +168,34 @@ pub trait SystemAdapter: Send + Sync {
     /// 检查路径是否为目录。
     fn is_dir(&self, path: &Path) -> bool;
 
+    /// 探测目标路径（或最近已存在祖先目录）是否可写；无法写入时返回 `Ok(false)`。
+    fn is_path_writable(&self, path: &Path) -> Result<bool> {
+        let mut probe = Some(path);
+        while let Some(current) = probe {
+            if self.path_exists(current) {
+                if !self.is_dir(current) {
+                    return Ok(false);
+                }
+                let probe_file =
+                    current.join(format!(".unbound-write-probe-{}", std::process::id()));
+                return match self.write_file(&probe_file, b"") {
+                    Ok(()) => {
+                        let _ = self.remove_file(&probe_file);
+                        Ok(true)
+                    }
+                    Err(InstallerError::Io(ref err))
+                        if err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        Ok(false)
+                    }
+                    Err(_) => Ok(false),
+                };
+            }
+            probe = current.parent();
+        }
+        Ok(false)
+    }
+
     /// 读取完整文件字节内容。
     fn read_file(&self, path: &Path) -> Result<Vec<u8>>;
 
@@ -749,10 +777,22 @@ pub struct InstallProgress {
     pub message: String,
     /// 可选附加明细（如当前文件路径）。
     pub detail: Option<String>,
+    /// 已处理字节数（未知时为 `0`）。
+    pub bytes_processed: u64,
+    /// 预计总字节数（未知时为 `0`）。
+    pub total_bytes: u64,
+    /// 平滑实时处理速率（字节/秒；采样不足时为 `None`）。
+    pub bytes_per_second: Option<u64>,
+    /// 预计剩余时间（秒；无法估算时为 `None`）。
+    pub eta_seconds: Option<u64>,
+    /// 本次执行已耗时（毫秒）。
+    pub elapsed_ms: u64,
+    /// 当前阶段子进度百分比（0..=100；未知时为 `None`）。
+    pub stage_percent: Option<u8>,
 }
 
 impl InstallProgress {
-    /// 构造一条进度事件，百分比自动钳制在 0..=100。
+    /// 构造一条进度事件，百分比自动钳制在 0..=100；遥测字段默认为空或 `0` 以保持向后兼容。
     #[must_use]
     pub fn new(
         stage: InstallStage,
@@ -765,7 +805,188 @@ impl InstallProgress {
             percent: percent.min(100),
             message: message.into(),
             detail,
+            bytes_processed: 0,
+            total_bytes: 0,
+            bytes_per_second: None,
+            eta_seconds: None,
+            elapsed_ms: 0,
+            stage_percent: None,
         }
+    }
+
+    /// 设置已处理字节数与总字节数。
+    #[must_use]
+    pub const fn with_bytes(mut self, processed: u64, total: u64) -> Self {
+        self.bytes_processed = processed;
+        self.total_bytes = total;
+        self
+    }
+
+    /// 设置平滑速率（字节/秒）与预计剩余秒数（ETA）。
+    #[must_use]
+    pub const fn with_rate_and_eta(
+        mut self,
+        bytes_per_second: Option<u64>,
+        eta_seconds: Option<u64>,
+    ) -> Self {
+        self.bytes_per_second = bytes_per_second;
+        self.eta_seconds = eta_seconds;
+        self
+    }
+
+    /// 设置本次执行已耗时（毫秒）。
+    #[must_use]
+    pub const fn with_elapsed_ms(mut self, elapsed_ms: u64) -> Self {
+        self.elapsed_ms = elapsed_ms;
+        self
+    }
+
+    /// 设置当前阶段子进度百分比，自动钳制在 0..=100。
+    #[must_use]
+    pub fn with_stage_percent(mut self, stage_percent: u8) -> Self {
+        self.stage_percent = Some(stage_percent.min(100));
+        self
+    }
+}
+
+/// 进度字节计数、整数千分比 EMA 平滑速率、已耗时与 ETA 计算器。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressTelemetry {
+    total_bytes: u64,
+    bytes_processed: u64,
+    elapsed_ms: u64,
+    last_sample_ms: u64,
+    last_sample_bytes: u64,
+    smoothed_bps: Option<u64>,
+    alpha_per_mille: u16,
+}
+
+impl ProgressTelemetry {
+    /// 默认平滑系数（千分比 `300` 等价于 `0.3`）。
+    pub const DEFAULT_ALPHA_PER_MILLE: u16 = 300;
+
+    /// 创建进度遥测计算器，`total_bytes` 为 `0` 表示总大小未知。
+    #[must_use]
+    pub const fn new(total_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            bytes_processed: 0,
+            elapsed_ms: 0,
+            last_sample_ms: 0,
+            last_sample_bytes: 0,
+            smoothed_bps: None,
+            alpha_per_mille: Self::DEFAULT_ALPHA_PER_MILLE,
+        }
+    }
+
+    /// 自定义 EMA 平滑系数（千分比，自动钳制到 `1..=1000`）。
+    #[must_use]
+    pub fn with_alpha_per_mille(mut self, alpha_per_mille: u16) -> Self {
+        self.alpha_per_mille = alpha_per_mille.clamp(1, 1000);
+        self
+    }
+
+    /// 更新总字节数（例如在解压开始前拿到更准确的估算值）。
+    pub fn set_total_bytes(&mut self, total_bytes: u64) {
+        self.total_bytes = total_bytes;
+    }
+
+    /// 追加一段已处理字节增量并按当前已耗时刷新速率。
+    pub fn record_bytes(&mut self, delta_bytes: u64, elapsed_ms: u64) {
+        let next_total = self.bytes_processed.saturating_add(delta_bytes);
+        self.record_total_processed(next_total, elapsed_ms);
+    }
+
+    /// 以累计已处理字节数与当前已耗时刷新速率（同一毫秒内会累积到下次采样）。
+    pub fn record_total_processed(&mut self, total_processed: u64, elapsed_ms: u64) {
+        self.bytes_processed = total_processed;
+        self.elapsed_ms = self.elapsed_ms.max(elapsed_ms);
+
+        let delta_ms = self.elapsed_ms.saturating_sub(self.last_sample_ms);
+        let delta_bytes = self.bytes_processed.saturating_sub(self.last_sample_bytes);
+        if delta_ms > 0 && delta_bytes > 0 {
+            let instant_bps =
+                u64::try_from((u128::from(delta_bytes) * 1000) / u128::from(delta_ms))
+                    .unwrap_or(u64::MAX);
+            self.smoothed_bps = Some(match self.smoothed_bps {
+                Some(prev) => {
+                    let alpha = u128::from(self.alpha_per_mille);
+                    let inv = 1000u128.saturating_sub(alpha);
+                    u64::try_from((u128::from(instant_bps) * alpha + u128::from(prev) * inv) / 1000)
+                        .unwrap_or(u64::MAX)
+                }
+                None => instant_bps,
+            });
+            self.last_sample_ms = self.elapsed_ms;
+            self.last_sample_bytes = self.bytes_processed;
+        }
+    }
+
+    /// 返回累计已处理字节数。
+    #[must_use]
+    pub const fn bytes_processed(&self) -> u64 {
+        self.bytes_processed
+    }
+
+    /// 返回总字节数（未知时为 `0`）。
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// 返回已耗时（毫秒）。
+    #[must_use]
+    pub const fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms
+    }
+
+    /// 返回平滑实时速率（字节/秒）。
+    #[must_use]
+    pub const fn bytes_per_second(&self) -> Option<u64> {
+        self.smoothed_bps
+    }
+
+    /// 返回按平滑速率计算的预计剩余秒数（向上取整）；已完成时返回 `Some(0)`，无法估算时返回 `None`。
+    #[must_use]
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        if self.bytes_processed >= self.total_bytes {
+            return Some(0);
+        }
+        let bps = self.smoothed_bps?;
+        if bps == 0 {
+            return None;
+        }
+        let remaining = self.total_bytes.saturating_sub(self.bytes_processed);
+        let eta = (u128::from(remaining) + u128::from(bps) - 1) / u128::from(bps);
+        Some(u64::try_from(eta).unwrap_or(u64::MAX))
+    }
+
+    /// 返回基于字节比例的阶段子进度百分比（0..=100）；总字节未知时返回 `None`。
+    #[must_use]
+    pub fn stage_percent(&self) -> Option<u8> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        let clamped = self.bytes_processed.min(self.total_bytes);
+        let pct = (u128::from(clamped) * 100) / u128::from(self.total_bytes);
+        Some(u8::try_from(pct).unwrap_or(100))
+    }
+
+    /// 将当前遥测快照填充进 `InstallProgress`（若事件已自带 `stage_percent` 则保留原值）。
+    #[must_use]
+    pub fn enrich(&self, mut progress: InstallProgress) -> InstallProgress {
+        progress.bytes_processed = self.bytes_processed;
+        progress.total_bytes = self.total_bytes;
+        progress.bytes_per_second = self.smoothed_bps;
+        progress.eta_seconds = self.eta_seconds();
+        progress.elapsed_ms = self.elapsed_ms;
+        if progress.stage_percent.is_none() {
+            progress.stage_percent = self.stage_percent();
+        }
+        progress
     }
 }
 
