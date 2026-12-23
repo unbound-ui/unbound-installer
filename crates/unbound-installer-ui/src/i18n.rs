@@ -178,6 +178,139 @@ impl UiStrings {
     pub fn launch_app(&self, app_name: &str) -> String {
         format!("{} {app_name}", self.launch_app_prefix)
     }
+
+    /// 格式化顶部步骤计数器（如 `"Step 1 / 4"` / `"步骤 1 / 4"`）。
+    #[must_use]
+    pub fn step_counter(&self, step: usize, total: usize) -> String {
+        self.fmt_step_counter(step, total)
+    }
+
+    /// 格式化剩余时间估算（自动按秒或分钟/秒格式切换）。
+    #[must_use]
+    pub fn progress_eta(&self, remaining_seconds: u64) -> String {
+        if remaining_seconds >= 60 {
+            let minutes = remaining_seconds / 60;
+            let seconds = remaining_seconds % 60;
+            self.fmt_progress_eta_minutes(minutes, seconds)
+        } else {
+            self.fmt_progress_eta_seconds(remaining_seconds)
+        }
+    }
+
+    /// 将核心引擎输出的动态非致命告警映射为当前语种的本地化文本。
+    #[must_use]
+    pub fn localize_engine_warning(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        let path = extract_single_quoted(trimmed).unwrap_or("");
+        if trimmed.contains("scheduled deletion on reboot") {
+            if trimmed.contains("could not be scheduled") {
+                return self.fmt_warn_reboot_delete_needs_admin(path);
+            }
+            return self.fmt_warn_reboot_delete_scheduled(path);
+        }
+        if trimmed.contains("without elevation") && trimmed.contains("locked") {
+            return self.fmt_warn_reboot_delete_needs_admin(path);
+        }
+        if trimmed.contains("scheduling reboot deletion failed")
+            || trimmed.contains("reboot cleanup failed")
+        {
+            return self.fmt_warn_reboot_delete_failed(path);
+        }
+        if trimmed.contains("failed to clean up backup directory") {
+            return self.fmt_warn_backup_cleanup_failed(path);
+        }
+        if trimmed.contains("failed to refresh shortcut cache") {
+            return self.warn_shortcut_cache_refresh_failed.to_owned();
+        }
+        if trimmed.contains("failed to remove shortcut") {
+            return self.fmt_warn_shortcut_remove_failed(path);
+        }
+        if trimmed.contains("registry") || trimmed.contains("ARP entry") {
+            return self.warn_registry_cleanup_failed.to_owned();
+        }
+        if trimmed.contains("retained ") && trimmed.contains("unmanaged item") {
+            let count = trimmed
+                .strip_prefix("retained ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|num| num.parse::<usize>().ok())
+                .unwrap_or(1);
+            return self.fmt_warn_unmanaged_items_retained(count, path);
+        }
+        if trimmed.contains("ignored hook failure") {
+            return self.warn_hook_ignored.to_owned();
+        }
+        if trimmed.contains("cross-account") {
+            return self.warn_cross_account_elevation.to_owned();
+        }
+        if trimmed.contains("unexpanded environment variable") {
+            return self.fmt_warn_unexpanded_env_var(path);
+        }
+        if trimmed.contains("blocked unsafe") || trimmed.contains("skipped unsafe") {
+            return self.fmt_warn_unsafe_path_blocked(path);
+        }
+        if trimmed.contains("while scanning size")
+            || trimmed.contains("during glob scan")
+            || trimmed.contains("while reading metadata")
+            || trimmed.contains("skipped unreadable entry")
+        {
+            return self.fmt_warn_storage_scan_skipped(path);
+        }
+        if trimmed.contains("failed to remove") || trimmed.contains("failed to prune") {
+            return self.fmt_warn_dir_cleanup_failed(path);
+        }
+        self.warn_generic.to_owned()
+    }
+
+    /// 将核心引擎错误消息映射为当前语种的本地化摘要文本。
+    #[must_use]
+    pub fn localize_error_message(&self, raw: &str) -> String {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("elevation is required") {
+            return self.err_elevation_required.to_owned();
+        }
+        if lower.contains("elevation was cancelled") {
+            return self.err_elevation_cancelled.to_owned();
+        }
+        if lower.contains("insufficient disk space") {
+            return self.err_insufficient_disk_space.to_owned();
+        }
+        if lower.contains("integrity check failed") {
+            return self.err_integrity_failed.to_owned();
+        }
+        if lower.contains("cancelled") {
+            return self.error_cancelled_by_user.to_owned();
+        }
+        if lower.contains("already installed") {
+            return self.err_already_installed.to_owned();
+        }
+        if lower.contains("downgrade") && lower.contains("blocked") {
+            return self.err_downgrade_blocked.to_owned();
+        }
+        if lower.contains("no existing installation receipt") {
+            return self.err_not_installed.to_owned();
+        }
+        if lower.contains("payload source is required") {
+            return self.err_missing_payload.to_owned();
+        }
+        if lower.contains("hook command") && lower.contains("failed") {
+            return self.err_hook_failed.to_owned();
+        }
+        if lower.contains("system operation") {
+            return self.err_system_operation.to_owned();
+        }
+        if lower.contains("io error") {
+            return self.err_io_failure.to_owned();
+        }
+        self.error_default_detail.to_owned()
+    }
+}
+
+/// 从英文引擎诊断字符串中提取首段单引号包裹的路径或标识。
+fn extract_single_quoted(input: &str) -> Option<&str> {
+    let start = input.find('\'')?;
+    let rest = &input[start + 1..];
+    let end = rest.find('\'')?;
+    Some(&rest[..end])
 }
 
 #[cfg(test)]
