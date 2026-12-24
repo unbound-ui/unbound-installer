@@ -768,7 +768,8 @@ impl SystemAdapter for NativeSystemAdapter {
 
     fn add_to_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
         if self.desktop_integration {
-            sync_unix_bin_symlinks(dir, scope, true)?;
+            let home_override = self.env_var("HOME");
+            sync_unix_bin_symlinks(dir, scope, home_override.as_deref(), true)?;
         }
         let dir_buf = dir.to_path_buf();
         self.with_state_mut(|state| {
@@ -786,7 +787,8 @@ impl SystemAdapter for NativeSystemAdapter {
 
     fn remove_from_path(&self, dir: &Path, scope: InstallScope) -> Result<bool> {
         if self.desktop_integration {
-            sync_unix_bin_symlinks(dir, scope, false)?;
+            let home_override = self.env_var("HOME");
+            sync_unix_bin_symlinks(dir, scope, home_override.as_deref(), false)?;
         }
         self.with_state_mut(|state| {
             let list = match scope {
@@ -1728,7 +1730,7 @@ fn build_desktop_filename(req: &ShortcutRequest) -> String {
     }
 }
 
-/// 清洗 `.desktop` 单行字段中的 `\r` / `\n`，防止条目注入。
+/// 清洗 `.desktop` 单行字段中的换行与控制字符，防止条目注入。
 fn sanitize_desktop_single_line(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut prev_newline = false;
@@ -1738,6 +1740,8 @@ fn sanitize_desktop_single_line(value: &str) -> String {
                 out.push(' ');
             }
             prev_newline = true;
+        } else if ch.is_control() {
+            continue;
         } else {
             out.push(ch);
             prev_newline = false;
@@ -1904,10 +1908,14 @@ fn render_desktop_entry(req: &ShortcutRequest) -> String {
 }
 
 /// 解析当前作用域对应的用户/系统可执行软链目录（`~/.local/bin` 或 `/usr/local/bin`）。
-fn resolve_unix_bin_dir(scope: InstallScope) -> PathBuf {
+fn resolve_unix_bin_dir(scope: InstallScope, home_override: Option<&str>) -> PathBuf {
     match scope {
         InstallScope::PerUser => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            let home = home_override
+                .filter(|h| !h.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_else(|| "/tmp".to_owned());
             PathBuf::from(home).join(".local").join("bin")
         }
         InstallScope::PerMachine => PathBuf::from("/usr/local/bin"),
@@ -1915,12 +1923,17 @@ fn resolve_unix_bin_dir(scope: InstallScope) -> PathBuf {
 }
 
 /// 在 `~/.local/bin` 或 `/usr/local/bin` 中为安装目录下的可执行文件同步创建或清理软链接。
-fn sync_unix_bin_symlinks(dir: &Path, scope: InstallScope, create: bool) -> Result<()> {
+fn sync_unix_bin_symlinks(
+    dir: &Path,
+    scope: InstallScope,
+    home_override: Option<&str>,
+    create: bool,
+) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let bin_dir = resolve_unix_bin_dir(scope);
+        let bin_dir = resolve_unix_bin_dir(scope, home_override);
         if create {
             if !dir.is_dir() {
                 return Ok(());

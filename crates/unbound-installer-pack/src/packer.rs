@@ -368,9 +368,9 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<SourceFileEntry>)
     for path in read_entries {
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
-        if file_type.is_symlink() {
+        if crate::security::metadata_is_symlink_or_reparse_point(&meta) {
             return Err(InstallerError::PayloadError(format!(
-                "source directory contains forbidden symlink '{}'",
+                "source directory contains forbidden symlink or reparse point '{}'",
                 path.display()
             )));
         }

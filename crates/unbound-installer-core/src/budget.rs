@@ -244,19 +244,26 @@ impl PathOwnershipBudget {
             }
         }
 
-        // 3. 对每条非 Excluded 规则计算其严格更深层的子规则作为排除集，执行扫描并归桶。
+        // 3. 预计算每条展开规则的规范化键，避免在 O(N^2) 子规则排除匹配中重复执行路径规范化分配。
+        let expanded_keys: Vec<String> = expanded_rules
+            .iter()
+            .map(|r| normalize_key(&r.path))
+            .collect();
+
+        // 4. 对每条非 Excluded 规则计算其严格更深层的子规则作为排除集，执行扫描并归桶。
         for (idx, rule) in expanded_rules.iter().enumerate() {
             if rule.bucket == OwnershipBucket::Excluded {
                 continue;
             }
+            let rule_key = &expanded_keys[idx];
 
             let excludes: Vec<PathBuf> = expanded_rules
                 .iter()
                 .enumerate()
                 .filter(|(other_idx, other)| {
                     *other_idx != idx
+                        && &expanded_keys[*other_idx] != rule_key
                         && path_is_within(&other.path, &rule.path)
-                        && normalize_key(&other.path) != normalize_key(&rule.path)
                 })
                 .map(|(_, other)| other.path.clone())
                 .collect();

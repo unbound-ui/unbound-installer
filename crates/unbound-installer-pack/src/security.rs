@@ -8,6 +8,24 @@ use unbound_installer_core::{InstallerError, Result};
 /// 默认解压总大小上限（4 GiB），用于防止解压炸弹攻击。
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// 默认归档条目数上限（100,000），用于防范海量空文件/空目录导致的 inode 耗尽与解压炸弹攻击。
+pub const DEFAULT_MAX_EXTRACT_ENTRIES: u64 = 100_000;
+
+/// 判断文件元数据是否代表符号链接或 Windows Reparse Point / Junction。
+pub(crate) fn metadata_is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// 校验归档条目路径并规范化为安全的相对路径。
 ///
 /// 拒绝包含 `..`、绝对路径、Windows 盘符前缀、UNC 路径、空字节以及 Windows 保留设备名的条目。
@@ -137,11 +155,13 @@ pub fn ensure_entry_type_allowed(entry_type: EntryType, path: &Path) -> Result<(
     }
 }
 
-/// 流式解压字节配额跟踪器，用于防范解压炸弹。
+/// 流式解压字节与条目配额跟踪器，用于防范解压炸弹与 inode 耗尽攻击。
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractionQuota {
     extracted_bytes: u64,
     max_bytes: u64,
+    extracted_entries: u64,
+    max_entries: u64,
 }
 
 impl ExtractionQuota {
@@ -151,7 +171,31 @@ impl ExtractionQuota {
         Self {
             extracted_bytes: 0,
             max_bytes,
+            extracted_entries: 0,
+            max_entries: DEFAULT_MAX_EXTRACT_ENTRIES,
         }
+    }
+
+    /// 配置允许解压的最大归档条目数上限（默认 `DEFAULT_MAX_EXTRACT_ENTRIES`）。
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: u64) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// 累加已处理归档条目数；若超出条目上限则返回 `PayloadError`。
+    pub fn consume_entry(&mut self) -> Result<()> {
+        let next = self.extracted_entries.checked_add(1).ok_or_else(|| {
+            InstallerError::PayloadError("extraction entry count overflowed u64 limit".to_owned())
+        })?;
+        if next > self.max_entries {
+            return Err(InstallerError::PayloadError(format!(
+                "extraction entry count limit exceeded: attempted {next} entries, limit {} entries",
+                self.max_entries
+            )));
+        }
+        self.extracted_entries = next;
+        Ok(())
     }
 
     /// 累加已解压字节数；若超出配额上限则返回 `PayloadError`。
@@ -173,6 +217,12 @@ impl ExtractionQuota {
     #[must_use]
     pub fn extracted_bytes(&self) -> u64 {
         self.extracted_bytes
+    }
+
+    /// 返回当前已累计处理的归档条目数。
+    #[must_use]
+    pub fn extracted_entries(&self) -> u64 {
+        self.extracted_entries
     }
 }
 

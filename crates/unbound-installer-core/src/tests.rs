@@ -40,6 +40,7 @@ struct StubSystemState {
     relaunch_calls: Vec<Vec<String>>,
     files: HashMap<PathBuf, Vec<u8>>,
     dirs: HashSet<PathBuf>,
+    symlinks: HashSet<PathBuf>,
     current_exe: PathBuf,
     registry: HashMap<(RegistryHive, String, String), RegistryValue>,
     arp_entries: HashMap<(InstallScope, String), ArpEntry>,
@@ -112,11 +113,22 @@ impl StubSystem {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut guard)
     }
+
+    /// 辅助方法：标记指定路径为符号链接或 Windows Junction。
+    fn add_symlink(&self, path: impl Into<PathBuf>) {
+        self.with_state(|s| {
+            s.symlinks.insert(path.into());
+        });
+    }
 }
 
 impl SystemAdapter for StubSystem {
     fn env_var(&self, name: &str) -> Option<String> {
         self.with_state(|s| s.env.get(name).cloned())
+    }
+
+    fn is_symlink_or_reparse_point(&self, path: &Path) -> Result<bool> {
+        Ok(self.with_state(|s| s.symlinks.contains(path)))
     }
 
     fn available_disk_space(&self, _path: &Path) -> Result<u64> {
@@ -3776,4 +3788,104 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         !machine_str.contains('%') && !machine_str.contains('{'),
         "unexpected machine preview: {machine_str}"
     );
+}
+
+#[test]
+fn execute_install_blocks_unsafe_protected_device_relative_and_symlink_install_dirs() {
+    let sys = StubSystem::new();
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    // 1. 相对路径、Win32 设备命名空间与受保护系统根目录必须被执行引擎直接拦截。
+    for bad_dir in [
+        "relative/demo",
+        r"\\.\PhysicalDrive0",
+        r"\\server\share",
+        "/etc/demo",
+        "/",
+    ] {
+        let mut req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
+        req.install_dir = Some(PathBuf::from(bad_dir));
+        let err = engine
+            .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+            .expect_err(&format!("unsafe install_dir '{bad_dir}' must be rejected"));
+        assert!(
+            matches!(err, InstallerError::InvalidArguments(_)),
+            "expected InvalidArguments for '{bad_dir}', got: {err:?}"
+        );
+    }
+
+    // 2. 安装目录自身或其既有祖先为符号链接/Junction 时必须被拦截。
+    let hijacked_parent = PathBuf::from("/virtual/users/alice/HijackedLink");
+    sys.add_symlink(hijacked_parent.clone());
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.install_dir = Some(hijacked_parent.join("DemoApp"));
+    let err = engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect_err("symlink ancestor must be rejected");
+    assert!(
+        matches!(err, InstallerError::InvalidArguments(_))
+            && err.to_string().contains("symlink or junction"),
+        "expected symlink/junction rejection, got: {err:?}"
+    );
+}
+
+#[test]
+fn is_protected_system_path_blocks_bare_unc_and_device_paths_but_allows_unc_subdir() {
+    let sys = StubSystem::new();
+    assert!(is_protected_system_path(Path::new(r"\\server"), &sys));
+    assert!(is_protected_system_path(Path::new(r"\\server\share"), &sys));
+    assert!(is_protected_system_path(
+        Path::new(r"\\.\C:\Program Files\Demo"),
+        &sys
+    ));
+    assert!(is_protected_system_path(Path::new(r"\\?\C:\Windows"), &sys));
+    assert!(!is_protected_system_path(
+        Path::new(r"\\server\share\DemoApp"),
+        &sys
+    ));
+}
+
+#[test]
+fn arp_uninstall_string_escapes_trailing_backslash_for_command_line() {
+    let sys = StubSystem::new();
+    let manifest = sample_manifest("1.0.0");
+    let payload = StubPayload::new(&sys, manifest.clone(), "v1");
+    let engine = InstallEngine::new(&sys);
+    let cancel = CancellationToken::new();
+
+    let app_id = manifest.app.id.clone();
+    let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
+    req.install_dir = Some(PathBuf::from(r"/virtual/users/alice/DemoApp\"));
+    engine
+        .execute(req, Some(&payload), &NoopProgressSink, &cancel)
+        .expect("install should succeed");
+
+    let arp = sys
+        .with_state(|s| {
+            s.arp_entries
+                .get(&(InstallScope::PerUser, app_id.clone()))
+                .cloned()
+        })
+        .expect("arp entry should be registered");
+    assert!(
+        arp.uninstall_string
+            .contains(r#""/virtual/users/alice/DemoApp\\""#),
+        "trailing backslash must be doubled before closing quote, got: {}",
+        arp.uninstall_string
+    );
+}
+
+#[test]
+fn glob_matches_ascii_fast_path_and_unicode_equivalence() {
+    use crate::storage::glob_matches;
+
+    assert!(glob_matches("*.LOG", "app-2026.log"));
+    assert!(glob_matches("cache-?.tmp", "CACHE-9.TMP"));
+    assert!(!glob_matches("cache-?.tmp", "cache-10.tmp"));
+    assert!(glob_matches("*.日志", "运行记录.日志"));
+    assert!(glob_matches("前缀*后缀.TXT", "前缀ABC后缀.txt"));
+    assert!(!glob_matches("前缀*后缀.TXT", "前缀ABC其他.txt"));
 }

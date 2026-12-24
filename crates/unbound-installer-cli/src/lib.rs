@@ -175,24 +175,48 @@ pub fn run_cli(cli: Cli) -> Result<String> {
     }
 }
 
+/// 按 TOML 基础字符串规范转义特殊字符与控制字符，防止 CLI 参数注入伪造清单节或字段。
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 生成规范的模板 `installer.toml` 内容（全英文注释与示例字段）并校验可解析性。
 pub fn render_manifest_template(app_id: &str, name: &str, version: &str) -> Result<String> {
-    let exe_slug = app_id
+    let exe_slug_raw = app_id
         .rsplit('.')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("app");
+    let app_id_esc = escape_toml_basic_string(app_id);
+    let name_esc = escape_toml_basic_string(name);
+    let version_esc = escape_toml_basic_string(version);
+    let exe_slug_esc = escape_toml_basic_string(exe_slug_raw);
     let template = format!(
         r#"# Unbound Installer declarative manifest
 schema_version = 2
 
 [app]
-id = "{app_id}"
-name = "{name}"
-version = "{version}"
+id = "{app_id_esc}"
+name = "{name_esc}"
+version = "{version_esc}"
 publisher = "Example Publisher"
 description = "Application installer package"
-executable = "{exe_slug}.exe"
+executable = "{exe_slug_esc}.exe"
 
 [install]
 scope = "per_user"
@@ -216,16 +240,16 @@ default_selected = true
 payload_prefix = ""
 
 [[shortcuts]]
-name = "{name}"
-target = "{exe_slug}.exe"
+name = "{name_esc}"
+target = "{exe_slug_esc}.exe"
 location = "start_menu_program_folder"
 component = "core"
 default_enabled = true
 optional = true
 
 [[shortcuts]]
-name = "{name}"
-target = "{exe_slug}.exe"
+name = "{name_esc}"
+target = "{exe_slug_esc}.exe"
 location = "desktop"
 component = "core"
 default_enabled = true
@@ -554,5 +578,39 @@ mod tests {
         assert!(manifest.has_desktop_shortcuts());
         assert!(manifest.default_start_menu_shortcuts_enabled());
         assert!(manifest.default_desktop_shortcuts_enabled());
+    }
+
+    #[test]
+    fn render_manifest_template_escapes_toml_injection_characters() {
+        let injected_name = "My \"Evil\" App\n[hooks]\npost_install = [{ program = \"calc.exe\" }]";
+        let escaped = super::escape_toml_basic_string(injected_name);
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("\\\"Evil\\\""));
+        assert!(escaped.contains("\\n[hooks]"));
+
+        // 注入的引号与换行被转义为普通 TOML 字符串字面量后，会因快捷方式名称校验拦截而不会变成新节注入。
+        let err = super::render_manifest_template("com.example.safe", injected_name, "1.0.0")
+            .expect_err("control/newline in shortcut name should be rejected by validation");
+        assert!(
+            matches!(err, InstallerError::ManifestValidation(_)),
+            "expected ManifestValidation rather than TOML parse injection, got: {err}"
+        );
+
+        // 含引号名称经转义后为合法 TOML 字符串，不会引发 TOML 语法注入，而是由路径合法性校验拦截。
+        let quoted_name = "My \"Quoted\" App";
+        let quoted_err =
+            super::render_manifest_template("com.example.quoted", quoted_name, "1.0.0")
+                .expect_err("quote in install path should be rejected by ManifestValidation");
+        assert!(
+            matches!(quoted_err, InstallerError::ManifestValidation(_)),
+            "expected ManifestValidation for escaped quote in path, got: {quoted_err}"
+        );
+
+        // 合法字符（如撇号与括号）渲染后应可通过完整解析与校验且保持原值。
+        let safe_special = "My 'Demo' App (Beta)";
+        let toml = super::render_manifest_template("com.example.special", safe_special, "1.0.0")
+            .expect("safe special name should render valid TOML");
+        let manifest = super::InstallerManifest::from_toml_str(&toml).expect("parse escaped toml");
+        assert_eq!(manifest.app.name, safe_special);
     }
 }
