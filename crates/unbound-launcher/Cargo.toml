@@ -3,7 +3,7 @@ name = "unbound-launcher"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standalone Unbound Game Launcher with sidebar navigation, framework settings, system tray, and online incremental game delivery."
+description = "Universal declarative dual-track thin launcher for unbound-installer & unbound-updater."
 
 [[bin]]
 name = "unbound-launcher"
@@ -14,13 +14,9 @@ default = ["gui"]
 gui = [
     "dep:unbound-abi",
     "dep:unbound-app",
-    "dep:unbound-icons",
     "dep:unbound-math",
     "dep:unbound-platform",
-    "dep:unbound-settings",
-    "dep:unbound-settings-core",
     "dep:unbound-theme",
-    "dep:unbound-ui",
     "dep:unbound-widgets",
 ]
 
@@ -33,13 +29,9 @@ unbound-updater.workspace = true
 unbound-updater-core.workspace = true
 unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
-unbound-icons = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
-unbound-settings = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
-unbound-settings-core = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
-unbound-ui = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "8eaf93fccfe7d2cdb3a071e9b122e6b8b667ec57", optional = true }
 
 [dev-dependencies]

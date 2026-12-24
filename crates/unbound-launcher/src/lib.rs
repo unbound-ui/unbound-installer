@@ -1,17 +1,12 @@
-//! `unbound-launcher` —— 基于 `unbound-ui` 的独立完整游戏启动器与双轨增量更新引擎。
+//! `unbound-launcher` —— 通用声明式双轨薄启动器。
 //!
-//! 职责边界：
-//! - 启动器自身拥有独立的 Windows 安装包与自更新轨道（`unbound-updater-helper.exe`），不包含任何游戏文件；
-//! - 游戏由启动器在线下载并隔离安装到 `%LOCALAPPDATA%\Unbound\Games\<app_id>`，支持增量更新、校验修复、卸载与启动；
-//! - 集成 `unbound-ui` 标准侧边栏导航（`NavigationViewDesc`）、框架内置设置系统（`SettingsSystemBuilder`）与系统托盘后台定时轮询通知；
-//! - 同时保留 `--check-only`、`--apply-headless`、`--no-launch`、`--offline`、`--config` 等 CLI 能力供自动化 E2E 与脚本使用。
+//! 读取同级目录 `launcher.toml`，启动时静默快检游戏更新（默认 3s 超时，断网/无更新零弹窗秒启游戏）；
+//! 当发现新版本时先校验 `min_launcher_version`，必要时走 `unbound-updater-helper.exe`（携带
+//! `--skip-installer-version-sync`）低频自更新启动器，否则在 `game/` 目录原地原子增量更新游戏并同步
+//! `.unbound-installer-receipt.json` 与 Windows ARP `DisplayVersion`。
 
 pub mod config;
 pub mod runner;
-#[cfg(feature = "gui")]
-pub mod settings;
-#[cfg(feature = "gui")]
-pub mod tray;
 #[cfg(feature = "gui")]
 pub mod ui;
 
@@ -35,7 +30,6 @@ pub struct CliArgs {
     pub check_only: bool,
     pub apply_headless: bool,
     pub no_launch: bool,
-    pub minimized: bool,
 }
 
 impl CliArgs {
@@ -50,7 +44,6 @@ impl CliArgs {
                 "--check-only" => out.check_only = true,
                 "--apply-headless" => out.apply_headless = true,
                 "--no-launch" => out.no_launch = true,
-                "--minimized" => out.minimized = true,
                 "--config" => {
                     let val = args
                         .next()
@@ -90,69 +83,24 @@ pub fn run_from_env() -> ExitCode {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let (config_path, explicit_config) = match cli.config_path {
-        Some(ref path) => (path.clone(), true),
-        None => (exe_dir.join("launcher.toml"), false),
-    };
+    let config_path = cli
+        .config_path
+        .unwrap_or_else(|| exe_dir.join("launcher.toml"));
     let install_dir = config_path
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or(exe_dir);
 
-    let config = if explicit_config {
-        match LauncherConfig::from_file(&config_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("unbound-launcher: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        match LauncherConfig::from_file_or_default(&config_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("unbound-launcher: {err}");
-                return ExitCode::FAILURE;
-            }
+    let config = match LauncherConfig::from_file(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("unbound-launcher: {err}");
+            return ExitCode::FAILURE;
         }
     };
 
-    // 无头检查 / 无头安装更新 / 不拉起模式走纯 CLI 路径（供 E2E 与自动化脚本调用）。
-    if cli.check_only || cli.apply_headless || cli.no_launch {
-        return run_headless_cli(&cli, &install_dir, &current_exe, &config);
-    }
-
-    #[cfg(feature = "gui")]
-    {
-        let opts = ui::LauncherWindowOptions {
-            launcher_dir: install_dir,
-            current_exe,
-            config,
-            offline: cli.offline,
-            start_minimized: cli.minimized,
-        };
-        match ui::run_launcher_window(opts) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("unbound-launcher: {err}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-    #[cfg(not(feature = "gui"))]
-    {
-        run_headless_cli(&cli, &install_dir, &current_exe, &config)
-    }
-}
-
-fn run_headless_cli(
-    cli: &CliArgs,
-    install_dir: &std::path::Path,
-    current_exe: &std::path::Path,
-    config: &LauncherConfig,
-) -> ExitCode {
-    let current_game_version = detect_current_game_version(install_dir, config);
-    let outcome = fast_check_game_update(install_dir, config, cli.offline);
+    let current_game_version = detect_current_game_version(&install_dir, &config);
+    let outcome = fast_check_game_update(&install_dir, &config, cli.offline);
 
     if cli.check_only {
         let report = match &outcome {
@@ -163,7 +111,6 @@ fn run_headless_cli(
                 target_game_version: None,
                 min_launcher_version: None,
                 download_bytes: None,
-                release_notes: None,
                 detail: None,
             },
             FastCheckOutcome::UpToDate { current_version } => CheckOnlyReport {
@@ -173,7 +120,6 @@ fn run_headless_cli(
                 target_game_version: Some(current_version.clone()),
                 min_launcher_version: None,
                 download_bytes: Some(0),
-                release_notes: None,
                 detail: None,
             },
             FastCheckOutcome::TimedOutOrOffline { reason } => CheckOnlyReport {
@@ -183,7 +129,6 @@ fn run_headless_cli(
                 target_game_version: None,
                 min_launcher_version: None,
                 download_bytes: None,
-                release_notes: None,
                 detail: Some(reason.clone()),
             },
             FastCheckOutcome::LauncherUpdateRequired {
@@ -197,7 +142,6 @@ fn run_headless_cli(
                 target_game_version: Some(game_summary.target_version.clone()),
                 min_launcher_version: Some(required_launcher_version.clone()),
                 download_bytes: Some(game_summary.delta.download_bytes),
-                release_notes: game_summary.release_notes.clone(),
                 detail: None,
             },
             FastCheckOutcome::GameUpdateAvailable { summary, .. } => CheckOnlyReport {
@@ -207,7 +151,6 @@ fn run_headless_cli(
                 target_game_version: Some(summary.target_version.clone()),
                 min_launcher_version: summary.min_launcher_version.clone(),
                 download_bytes: Some(summary.delta.download_bytes),
-                release_notes: summary.release_notes.clone(),
                 detail: None,
             },
         };
@@ -224,7 +167,7 @@ fn run_headless_cli(
             if cli.no_launch {
                 return ExitCode::SUCCESS;
             }
-            match launch_game(install_dir, config) {
+            match launch_game(&install_dir, &config) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("unbound-launcher: {err}");
@@ -236,13 +179,13 @@ fn run_headless_cli(
             let sink = Arc::new(|snap| {
                 eprintln!("[unbound-launcher] {}", summarize_progress(&snap));
             });
-            match download_and_apply_game_update(install_dir, config, sink) {
+            match download_and_apply_game_update(&install_dir, &config, sink) {
                 Ok(report) => {
                     println!("updated game to {}", report.target_version);
                     if cli.no_launch {
                         ExitCode::SUCCESS
                     } else {
-                        match launch_game(install_dir, config) {
+                        match launch_game(&install_dir, &config) {
                             Ok(()) => ExitCode::SUCCESS,
                             Err(err) => {
                                 eprintln!("unbound-launcher: {err}");
@@ -261,7 +204,7 @@ fn run_headless_cli(
             let sink = Arc::new(|snap| {
                 eprintln!("[unbound-launcher] {}", summarize_progress(&snap));
             });
-            match download_and_handoff_launcher_update(install_dir, config, current_exe, sink) {
+            match download_and_handoff_launcher_update(&install_dir, &config, &current_exe, sink) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("unbound-launcher: {err}");
@@ -269,15 +212,29 @@ fn run_headless_cli(
                 }
             }
         }
-        _ => {
-            if cli.no_launch {
-                ExitCode::SUCCESS
-            } else {
-                match launch_game(install_dir, config) {
+        other => {
+            #[cfg(feature = "gui")]
+            {
+                match ui::run_update_dialog(install_dir, current_exe, config, other) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
                         eprintln!("unbound-launcher: {err}");
                         ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = other;
+                if cli.no_launch {
+                    ExitCode::SUCCESS
+                } else {
+                    match launch_game(&install_dir, &config) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(err) => {
+                            eprintln!("unbound-launcher: {err}");
+                            ExitCode::FAILURE
+                        }
                     }
                 }
             }
