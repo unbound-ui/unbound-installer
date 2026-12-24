@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{InstallerError, Result};
 use crate::storage::{StoragePathSpec, validate_match_glob, validate_storage_path_spec};
-use crate::vars::validate_template_env_vars;
+use crate::vars::{TemplateScope, preview_default_dirs, validate_template};
 
 /// 当前支持的清单模式版本号（Schema v2）。
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
@@ -632,11 +632,7 @@ impl InstallerManifest {
             _ => {}
         }
 
-        validate_template_env_vars(&self.install.default_dir_user, "install.default_dir_user")?;
-        validate_template_env_vars(
-            &self.install.default_dir_machine,
-            "install.default_dir_machine",
-        )?;
+        let _ = preview_default_dirs(self)?;
 
         if let Some(pointer_file) = &self.install.storage_pointer_file {
             if pointer_file.trim().is_empty() {
@@ -644,7 +640,11 @@ impl InstallerManifest {
                     "install.storage_pointer_file must not be empty when specified".to_owned(),
                 ));
             }
-            validate_template_env_vars(pointer_file, "install.storage_pointer_file")?;
+            validate_template(
+                pointer_file,
+                "install.storage_pointer_file",
+                TemplateScope::PostInstall,
+            )?;
         }
 
         for glob in &self.install.install_dir_cleanup_globs {
@@ -653,7 +653,7 @@ impl InstallerManifest {
 
         for spec in &self.storage_paths {
             validate_storage_path_spec(spec)?;
-            validate_template_env_vars(&spec.path, "storage_paths.path")?;
+            validate_template(&spec.path, "storage_paths.path", TemplateScope::PostInstall)?;
         }
 
         if self.components.is_empty() {
@@ -715,13 +715,20 @@ impl InstallerManifest {
                     "shortcut target must not be empty".to_owned(),
                 ));
             }
+            if let Some(arguments) = &shortcut.arguments {
+                validate_template(arguments, "shortcuts.arguments", TemplateScope::PostInstall)?;
+            }
             if let Some(working_dir) = &shortcut.working_dir {
                 if working_dir.trim().is_empty() {
                     return Err(InstallerError::ManifestValidation(
                         "shortcut working_dir must not be empty when specified".to_owned(),
                     ));
                 }
-                validate_template_env_vars(working_dir, "shortcuts.working_dir")?;
+                validate_template(
+                    working_dir,
+                    "shortcuts.working_dir",
+                    TemplateScope::PostInstall,
+                )?;
             }
             if let Some(aumid) = &shortcut.app_user_model_id {
                 validate_aumid(aumid)?;
@@ -755,7 +762,47 @@ impl InstallerManifest {
                     "registry entry subkey must not be empty".to_owned(),
                 ));
             }
+            validate_template(
+                &reg.subkey,
+                "registry_entries.subkey",
+                TemplateScope::PostInstall,
+            )?;
+            match &reg.value {
+                RegistryValue::String(v) | RegistryValue::ExpandString(v) => {
+                    validate_template(v, "registry_entries.value", TemplateScope::PostInstall)?;
+                }
+                RegistryValue::Dword(_) => {}
+            }
             validate_optional_component(&reg.component, &component_map, "registry_entry")?;
+        }
+
+        for (phase_name, hooks) in [
+            ("hooks.pre_install", &self.hooks.pre_install),
+            ("hooks.post_install", &self.hooks.post_install),
+            ("hooks.pre_uninstall", &self.hooks.pre_uninstall),
+            ("hooks.post_uninstall", &self.hooks.post_uninstall),
+        ] {
+            for hook in hooks {
+                validate_template(
+                    &hook.program,
+                    &format!("{phase_name}.program"),
+                    TemplateScope::PostInstall,
+                )?;
+                for arg in &hook.args {
+                    validate_template(
+                        arg,
+                        &format!("{phase_name}.args"),
+                        TemplateScope::PostInstall,
+                    )?;
+                }
+                if let Some(dir) = &hook.working_dir {
+                    validate_template(
+                        dir,
+                        &format!("{phase_name}.working_dir"),
+                        TemplateScope::PostInstall,
+                    )?;
+                }
+            }
         }
 
         if let Some(color) = &self.theme.accent_color {

@@ -28,7 +28,10 @@ use crate::traits::{
     ArpEntry, CancellationToken, FileAssociationRequest, InstallProgress, InstallStage,
     PayloadSource, ProgressSink, ProgressTelemetry, ShortcutRequest, SystemAdapter,
 };
-use crate::vars::{VarContext, expand_path, expand_template, find_unexpanded_env_vars};
+use crate::vars::{
+    VarContext, expand_path, expand_template, find_all_unexpanded_placeholders,
+    has_invalid_install_path_chars, is_absolute_install_path,
+};
 
 /// 升级或修改期间存放覆盖备份文件的内部子目录名。
 const BACKUP_DIR_NAME: &str = ".unbound-backup";
@@ -1805,7 +1808,7 @@ impl<'a> InstallEngine<'a> {
             .as_deref()
             .and_then(|tpl| {
                 let expanded = expand_path(tpl.trim(), &var_ctx, self.sys);
-                let unexpanded = find_unexpanded_env_vars(&expanded.to_string_lossy());
+                let unexpanded = find_all_unexpanded_placeholders(&expanded.to_string_lossy());
                 if !unexpanded.is_empty() {
                     warnings.push(format!(
                         "ignored storage_pointer_file '{tpl}' due to unexpanded environment variable(s): {}",
@@ -2875,27 +2878,6 @@ fn validate_scope_policy(policy: ScopePolicy, requested: InstallScope) -> Result
         )),
         _ => Ok(()),
     }
-}
-
-/// 判断路径是否包含控制字符或 Windows 保留非法字符（兼容 `C:` 盘符前缀）。
-fn has_invalid_install_path_chars(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let rest = if has_drive_prefix { &raw[2..] } else { raw };
-    rest.chars()
-        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*' | ':'))
-}
-
-/// 跨平台判断路径是否为绝对路径（支持 POSIX `/`、Windows 盘符 `C:\` / `C:/` 与 UNC `\\server\share`）。
-fn is_absolute_install_path(raw: &str) -> bool {
-    if raw.starts_with('/') || raw.starts_with("\\\\") || raw.starts_with("//") {
-        return true;
-    }
-    let bytes = raw.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// 判断候选路径是否为受保护的系统根目录或敏感系统目录（精确拦截根目录与容器目录，但允许其合法子目录）。

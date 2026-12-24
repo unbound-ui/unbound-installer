@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{InstallerError, Result};
 use crate::traits::SystemAdapter;
-use crate::vars::{VarContext, expand_path, find_unexpanded_env_vars};
+use crate::vars::{VarContext, expand_path, find_all_unexpanded_placeholders};
 
 /// 运行期存储指针文件当前的模式版本号。
 pub const STORAGE_POINTER_SCHEMA_VERSION: u32 = 1;
@@ -402,7 +402,7 @@ pub fn resolve_storage_paths(
         }
         let expanded = expand_path(trimmed, var_ctx, sys);
         let expanded_str = expanded.to_string_lossy();
-        let unexpanded = find_unexpanded_env_vars(&expanded_str);
+        let unexpanded = find_all_unexpanded_placeholders(&expanded_str);
         if !unexpanded.is_empty() {
             warnings.push(format!(
                 "skipped storage path '{}' due to unexpanded environment variable(s): {}",
