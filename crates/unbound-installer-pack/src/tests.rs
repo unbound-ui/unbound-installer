@@ -663,3 +663,147 @@ fn packer_backfills_zero_component_sizes_from_payload_prefix() {
     let payload_source = UpkgPayloadSource::from_reader(reader);
     assert_eq!(payload_source.stub_size_bytes(), Some(15));
 }
+
+#[cfg(unix)]
+#[test]
+fn extraction_blocks_preexisting_symlink_directory_and_target_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    create_sample_source(&src_dir);
+
+    let pkg_path = tmp.path().join("symlink_defense.upkg");
+    let manifest = sample_manifest();
+    UpkgPacker::new()
+        .pack_with_stub_bytes(&[], &manifest, &src_dir, &pkg_path)
+        .expect("pack sample archive");
+    let reader = UpkgReader::open(&pkg_path).expect("open reader");
+
+    // 场景 1：dest_dir 下已存在指向外部目录的符号链接子目录（core/sub -> outside）。
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let dest_dir_1 = tmp.path().join("dest_symlink_dir");
+    std::fs::create_dir_all(&dest_dir_1).expect("create dest_dir_1");
+    symlink(&outside_dir, dest_dir_1.join("sub")).expect("create dir symlink");
+
+    let mut noop = |_p: &std::path::Path, _n: u64| Ok(());
+    let err1 = reader
+        .extract_component(
+            "core",
+            "core",
+            &dest_dir_1,
+            &CancellationToken::new(),
+            &mut noop,
+        )
+        .expect_err("extraction through symlinked subdirectory must fail");
+    assert!(
+        err1.to_string().contains("symlink"),
+        "expected symlink error, got: {err1}"
+    );
+    assert!(
+        !outside_dir.join("config.toml").exists(),
+        "file must never be written outside dest_dir via symlink"
+    );
+
+    // 场景 2：dest_dir 下已存在指向外部文件的符号链接目标文件（demo.exe -> outside/secret.txt）。
+    let secret_file = outside_dir.join("secret.txt");
+    std::fs::write(&secret_file, b"original-secret").expect("write secret");
+    let dest_dir_2 = tmp.path().join("dest_symlink_file");
+    std::fs::create_dir_all(&dest_dir_2).expect("create dest_dir_2");
+    symlink(&secret_file, dest_dir_2.join("demo.exe")).expect("create file symlink");
+
+    let err2 = reader
+        .extract_component(
+            "core",
+            "core",
+            &dest_dir_2,
+            &CancellationToken::new(),
+            &mut noop,
+        )
+        .expect_err("extraction targeting existing symlink must fail");
+    assert!(
+        err2.to_string().contains("symlink"),
+        "expected symlink error, got: {err2}"
+    );
+    assert_eq!(
+        std::fs::read(&secret_file).expect("read secret"),
+        b"original-secret"
+    );
+}
+
+#[test]
+fn preview_and_skipped_entries_enforce_decompression_quota() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(src_dir.join("core")).expect("create core dir");
+    std::fs::create_dir_all(src_dir.join("extras")).expect("create extras dir");
+    std::fs::write(src_dir.join("core/demo.exe"), b"small-core").expect("write core");
+    // 在非目标组件前缀下写入 128 KiB 数据，验证预览与跳过条目均受解压上限保护。
+    std::fs::write(src_dir.join("extras/big.bin"), vec![0x55u8; 128 * 1024])
+        .expect("write large skipped file");
+
+    let pkg_path = tmp.path().join("quota_skipped.upkg");
+    let manifest = sample_manifest();
+    UpkgPacker::new()
+        .pack_with_stub_bytes(&[], &manifest, &src_dir, &pkg_path)
+        .expect("pack archive");
+
+    let reader = UpkgReader::open(&pkg_path)
+        .expect("open reader")
+        .with_max_extract_bytes(1024);
+
+    assert!(
+        reader.preview_component_entries("core", "core").is_err(),
+        "preview_component_entries must reject archives exceeding extraction quota"
+    );
+
+    let dest_dir = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).expect("create dest");
+    let mut noop = |_p: &std::path::Path, _n: u64| Ok(());
+    assert!(
+        reader
+            .extract_component(
+                "core",
+                "core",
+                &dest_dir,
+                &CancellationToken::new(),
+                &mut noop,
+            )
+            .is_err(),
+        "extract_component must enforce decompression stream limit even on skipped entries"
+    );
+}
+
+#[test]
+fn packer_writes_atomically_and_preserves_existing_output_on_failure() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    create_sample_source(&src_dir);
+
+    let out_path = tmp.path().join("existing.upkg");
+    std::fs::write(&out_path, b"EXISTING_VALID_INSTALLER").expect("write sentinel output");
+
+    // 传入非法清单（空 app.id）或不存在的源目录，确保既有输出文件不受破坏且无临时文件残留。
+    let mut bad_manifest = sample_manifest();
+    bad_manifest.app.id.clear();
+    assert!(
+        UpkgPacker::new()
+            .pack_with_stub_bytes(&[], &bad_manifest, &src_dir, &out_path)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&out_path).expect("read existing output"),
+        b"EXISTING_VALID_INSTALLER"
+    );
+
+    let leftover_temps: Vec<_> = std::fs::read_dir(tmp.path())
+        .expect("read tmp dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".unbound-pack-"))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "no temporary pack files should remain on failure: {leftover_temps:?}"
+    );
+}
