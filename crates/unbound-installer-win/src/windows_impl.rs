@@ -2785,17 +2785,20 @@ mod tests {
 
     /// 创建无需管理员权限的 NTFS 目录 Junction（用于验证重解析点边界行为）。
     fn create_test_junction(link: &Path, target: &Path) {
-        let status = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .status()
+        let link_win = link.to_string_lossy().replace('/', "\\");
+        let target_win = target.to_string_lossy().replace('/', "\\");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link_win, &target_win])
+            .output()
             .expect("cmd mklink /J should execute");
-        assert!(status.success(), "cmd mklink /J should succeed");
+        assert!(
+            output.status.success(),
+            "cmd mklink /J should succeed for '{}' -> '{}': stdout={}, stderr={}",
+            link_win,
+            target_win,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     #[test]
@@ -2839,10 +2842,18 @@ mod tests {
             .expect("remove_dir_all should unlink dangling junction");
         assert!(fs::symlink_metadata(&dangling_junction).is_err());
 
-        // 3. 嵌套在目录树内的 Junction：仅解除 Junction 本身，绝不递归外部目标。
+        // 3. 嵌套在目录树内的 Junction（含悬空嵌套 Junction）：仅解除 Junction 本身，绝不递归外部目标。
         let tree = temp_dir.path().join("install_tree");
-        fs::create_dir_all(tree.join("sub")).expect("create tree");
-        create_test_junction(&tree.join("sub/nested_junction"), &external_dir);
+        let sub_dir = tree.join("sub");
+        fs::create_dir_all(&sub_dir).expect("create tree");
+        create_test_junction(&sub_dir.join("nested_junction"), &external_dir);
+        let nested_transient_target = temp_dir.path().join("nested_transient_target");
+        fs::create_dir_all(&nested_transient_target).expect("create nested_transient_target");
+        let nested_dangling = sub_dir.join("nested_dangling_junction");
+        create_test_junction(&nested_dangling, &nested_transient_target);
+        fs::remove_dir(&nested_transient_target).expect("remove nested_transient_target");
+        assert!(!nested_dangling.exists());
+        assert!(fs::symlink_metadata(&nested_dangling).is_ok());
         adapter
             .remove_dir_all(&tree)
             .expect("remove_dir_all should remove tree with nested junction");
