@@ -32,8 +32,8 @@ unbound-installer-core = { path = "crates/unbound-installer-core" }
 unbound-installer-pack = { path = "crates/unbound-installer-pack" }
 unbound-installer-win = { path = "crates/unbound-installer-win" }
 unbound-installer-ui = { path = "crates/unbound-installer-ui" }
-unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "29948eef06c7917e2a224afb2d5f2f21ae24ac9e" }
-unbound-updater = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "29948eef06c7917e2a224afb2d5f2f21ae24ac9e" }
+unbound-updater-core = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "e34a3bf2c9c57d80bdb638088e067d5b8c963a75" }
+unbound-updater = { git = "https://github.com/unbound-ui/unbound-updater.git", rev = "e34a3bf2c9c57d80bdb638088e067d5b8c963a75" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
