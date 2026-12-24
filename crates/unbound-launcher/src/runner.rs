@@ -30,7 +30,7 @@ pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum LauncherError {
     /// 配置文件错误。
     #[error(transparent)]
-    Config(#[from] crate::config::ConfigError),
+    Config(Box<crate::config::ConfigError>),
     /// 更新引擎错误。
     #[error("update failed: {0}")]
     Update(String),
@@ -44,6 +44,12 @@ pub enum LauncherError {
     /// 文件系统错误。
     #[error("filesystem I/O failed: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<crate::config::ConfigError> for LauncherError {
+    fn from(err: crate::config::ConfigError) -> Self {
+        Self::Config(Box::new(err))
+    }
 }
 
 /// 静默快检结论。
