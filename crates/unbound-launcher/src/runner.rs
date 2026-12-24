@@ -1,8 +1,8 @@
-//! 双轨更新编排引擎：静默快检、最低启动器版本门槛、游戏原地更新与启动器外部交接。
+//! 双轨更新编排引擎：在线首装、增量更新、校验修复、隔离卸载、静默快检与启动器自更新交接。
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -20,17 +20,20 @@ use unbound_updater_core::{
     cleanup_rollback_backups, parse_staged_manifest, sync_installer_receipt,
 };
 
-use crate::config::{LauncherConfig, parse_release_channel};
+use crate::config::{LauncherConfig, ResolvedGameConfig, parse_release_channel, sanitize_app_id};
 
 /// 当前启动器内建版本号（由 `Cargo.toml` / 发版流水线注入）。
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 隔离游戏目录内的独立游戏安装回执文件名。
+pub const GAME_RECEIPT_FILENAME: &str = ".unbound-game-receipt.json";
 
 /// 启动器运行期错误。
 #[derive(Debug, Error)]
 pub enum LauncherError {
     /// 配置文件错误。
     #[error(transparent)]
-    Config(Box<crate::config::ConfigError>),
+    Config(#[from] crate::config::ConfigError),
     /// 更新引擎错误。
     #[error("update failed: {0}")]
     Update(String),
@@ -46,13 +49,16 @@ pub enum LauncherError {
     Io(#[from] std::io::Error),
 }
 
-impl From<crate::config::ConfigError> for LauncherError {
-    fn from(err: crate::config::ConfigError) -> Self {
-        Self::Config(Box::new(err))
-    }
+/// 单个游戏的本地安装状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameInstallState {
+    /// 目标可执行文件不存在，尚未在线安装。
+    NotInstalled,
+    /// 已安装在本地，附带识别出的版本号。
+    Installed { version: String },
 }
 
-/// 静默快检结论。
+/// 静默快检 / 远端检查结论。
 #[derive(Debug, Clone)]
 pub enum FastCheckOutcome {
     /// 跳过检查（禁用更新或用户指定 `--no-update-check`）。
@@ -67,7 +73,7 @@ pub enum FastCheckOutcome {
         required_launcher_version: String,
         game_summary: UpdateCheckSummary,
     },
-    /// 检测到游戏新版本，当前启动器兼容，可直接原地增量更新游戏。
+    /// 检测到游戏新版本（或本地尚未安装需要在线首装），当前启动器兼容，可直接下载/增量更新游戏。
     GameUpdateAvailable {
         current_game_version: String,
         summary: UpdateCheckSummary,
@@ -83,7 +89,18 @@ pub struct CheckOnlyReport {
     pub target_game_version: Option<String>,
     pub min_launcher_version: Option<String>,
     pub download_bytes: Option<u64>,
+    pub release_notes: Option<String>,
     pub detail: Option<String>,
+}
+
+/// 游戏安装回执 JSON 结构（保存在隔离游戏目录 `.unbound-game-receipt.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GameReceipt {
+    schema_version: u32,
+    app_id: String,
+    version: String,
+    #[serde(default)]
+    installed_files: Vec<String>,
 }
 
 /// 解析安装目录中 `.unbound-installer-receipt.json` 的最小只读视图。
@@ -96,20 +113,79 @@ struct MinimalReceipt {
     installed_files: Vec<String>,
 }
 
-/// 解析已安装游戏版本号（优先 `.unbound-installer-receipt.json`，缺失时回落 `fallback_version`）。
+/// 检测指定游戏在本地的安装状态（未安装 / 已安装及版本号）。
 #[must_use]
-pub fn detect_current_game_version(install_dir: &Path, config: &LauncherConfig) -> String {
-    let receipt_path = install_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
-    if let Ok(raw) = fs::read_to_string(&receipt_path)
+pub fn detect_game_install_state(
+    launcher_dir: &Path,
+    game: &ResolvedGameConfig,
+) -> GameInstallState {
+    if !game.executable.is_file() {
+        return GameInstallState::NotInstalled;
+    }
+
+    // 1. 优先读取隔离游戏目录内的 `.unbound-game-receipt.json`。
+    let game_receipt = game.game_dir.join(GAME_RECEIPT_FILENAME);
+    if let Ok(raw) = fs::read_to_string(&game_receipt)
         && let Ok(parsed) = serde_json::from_str::<MinimalReceipt>(&raw)
         && let Some(ver) = parsed.version
     {
         let trimmed = ver.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_owned();
+            return GameInstallState::Installed {
+                version: trimmed.to_owned(),
+            };
         }
     }
-    config.app.fallback_version.clone()
+
+    // 2. 传统同目录布局回落读取 `.unbound-installer-receipt.json`。
+    if game.legacy_layout {
+        let receipt_path = launcher_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
+        if let Ok(raw) = fs::read_to_string(&receipt_path)
+            && let Ok(parsed) = serde_json::from_str::<MinimalReceipt>(&raw)
+            && let Some(ver) = parsed.version
+        {
+            let trimmed = ver.trim();
+            if !trimmed.is_empty() {
+                return GameInstallState::Installed {
+                    version: trimmed.to_owned(),
+                };
+            }
+        }
+    }
+
+    let fallback = game.fallback_version.trim();
+    GameInstallState::Installed {
+        version: if fallback.is_empty() {
+            "0.0.0".to_owned()
+        } else {
+            fallback.to_owned()
+        },
+    }
+}
+
+/// 解析已安装游戏版本号（兼容单游戏入口：未安装时返回 `0.0.0`，否则优先回执、回落 `fallback_version`）。
+#[must_use]
+pub fn detect_current_game_version(install_dir: &Path, config: &LauncherConfig) -> String {
+    let game = config.primary_game(install_dir);
+    match detect_game_install_state(install_dir, &game) {
+        GameInstallState::Installed { version } => version,
+        GameInstallState::NotInstalled => {
+            // 若可执行文件尚未落盘但传统回执已存在（例如单测场景），保持兼容回读。
+            if game.legacy_layout {
+                let receipt_path = install_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
+                if let Ok(raw) = fs::read_to_string(&receipt_path)
+                    && let Ok(parsed) = serde_json::from_str::<MinimalReceipt>(&raw)
+                    && let Some(ver) = parsed.version
+                {
+                    let trimmed = ver.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
+                    }
+                }
+            }
+            "0.0.0".to_owned()
+        }
+    }
 }
 
 /// 读取现有安装回执中的文件列表（缺失时返回空列表）。
@@ -124,21 +200,10 @@ fn read_existing_receipt_files(install_dir: &Path) -> Vec<String> {
     Vec::new()
 }
 
-/// 解析更新工作缓存目录（优先 `%LOCALAPPDATA%/<app.id>/updates`，回落到临时目录）。
+/// 解析指定应用 ID 的更新工作缓存目录（优先 `%LOCALAPPDATA%/<app_id>/updates`）。
 #[must_use]
-pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathBuf {
-    let safe_id: String = config
-        .app
-        .id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
+pub fn resolve_updates_dir_for_id(fallback_root: &Path, app_id: &str) -> PathBuf {
+    let safe_id = sanitize_app_id(app_id);
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
         && !local_app_data.is_empty()
     {
@@ -149,7 +214,13 @@ pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathB
     {
         return PathBuf::from(xdg).join(&safe_id).join("updates");
     }
-    install_dir.join(".unbound-updates")
+    fallback_root.join(".unbound-updates").join(&safe_id)
+}
+
+/// 解析更新工作缓存目录（兼容单游戏签名）。
+#[must_use]
+pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathBuf {
+    resolve_updates_dir_for_id(install_dir, &config.primary_game(install_dir).id)
 }
 
 /// 判断当前启动器版本是否低于游戏清单要求的 `min_launcher_version`。
@@ -196,57 +267,72 @@ fn build_fetcher() -> Result<MirrorArtifactFetcher, LauncherError> {
     Ok(MirrorArtifactFetcher::new(client))
 }
 
-/// 构造游戏轨道 `IncrementalUpdateRequest`。
-pub fn build_game_update_request(
-    install_dir: &Path,
-    config: &LauncherConfig,
+/// 为指定 [`ResolvedGameConfig`] 构造游戏轨道 `IncrementalUpdateRequest`。
+pub fn build_resolved_game_update_request(
+    launcher_dir: &Path,
+    game: &ResolvedGameConfig,
+    updater_helper: &str,
     current_game_version: &str,
 ) -> Result<IncrementalUpdateRequest, LauncherError> {
-    let game_dir = config.resolve_game_dir(install_dir);
-    let updates_dir = resolve_updates_dir(install_dir, config).join("game");
-    let manifest_override = config
-        .game_update
+    let updates_dir = resolve_updates_dir_for_id(launcher_dir, &game.id).join("game");
+    let manifest_override = game
+        .update
         .manifest_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let asset_base = config
-        .game_update
+    let asset_base = game
+        .update
         .asset_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_default();
-    let github_repo = config
-        .game_update
+    let github_repo = game
+        .update
         .github_repo
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let verifier = build_verifier(config.game_update.ed25519_public_key_hex.as_deref())?;
+    let verifier = build_verifier(game.update.ed25519_public_key_hex.as_deref())?;
 
     Ok(IncrementalUpdateRequest {
-        target_platform: config.game_update.target_platform.clone(),
+        target_platform: game.update.target_platform.clone(),
         asset_base_url: asset_base,
         manifest_url_override: manifest_override,
         current_version: current_game_version.to_owned(),
-        app_dir: game_dir,
+        app_dir: game.game_dir.clone(),
         updates_dir,
-        updater_binary: install_dir.join(&config.launcher_update.updater_helper),
-        relaunch_exe: config.resolve_executable(install_dir),
+        updater_binary: launcher_dir.join(updater_helper),
+        relaunch_exe: game.executable.clone(),
         signature_verifier: verifier,
         full_package_fallback: None,
         max_concurrent_downloads: 0,
         max_connections_per_file: 0,
         concurrency: None,
         github_repo,
-        channel: parse_release_channel(&config.game_update.channel),
+        channel: parse_release_channel(&game.update.channel),
         channel_index_urls: Vec::new(),
         discovery_high_water_path: None,
     })
+}
+
+/// 构造游戏轨道 `IncrementalUpdateRequest`（单游戏兼容入口）。
+pub fn build_game_update_request(
+    install_dir: &Path,
+    config: &LauncherConfig,
+    current_game_version: &str,
+) -> Result<IncrementalUpdateRequest, LauncherError> {
+    let game = config.primary_game(install_dir);
+    build_resolved_game_update_request(
+        install_dir,
+        &game,
+        &config.launcher_update.updater_helper,
+        current_game_version,
+    )
 }
 
 /// 构造启动器轨道 `IncrementalUpdateRequest`。
@@ -255,7 +341,7 @@ pub fn build_launcher_update_request(
     config: &LauncherConfig,
     current_exe: &Path,
 ) -> Result<IncrementalUpdateRequest, LauncherError> {
-    let updates_dir = resolve_updates_dir(install_dir, config).join("launcher");
+    let updates_dir = resolve_updates_dir_for_id(install_dir, "dev.unbound.launcher").join("self");
     let manifest_override = config
         .launcher_update
         .manifest_url_override
@@ -301,31 +387,29 @@ pub fn build_launcher_update_request(
     })
 }
 
-/// 执行带超时保护的静默快检。
-pub fn fast_check_game_update(
-    install_dir: &Path,
-    config: &LauncherConfig,
+/// 检查指定游戏的远端更新或在线首装信息（带超时保护）。
+pub fn check_game_update_with_timeout(
+    launcher_dir: &Path,
+    game: &ResolvedGameConfig,
+    updater_helper: &str,
     offline: bool,
+    timeout: Duration,
 ) -> FastCheckOutcome {
-    if offline || !config.game_update.enabled {
-        return FastCheckOutcome::Skipped;
-    }
-    let has_source = config
-        .game_update
-        .github_repo
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || config
-            .game_update
-            .manifest_url_override
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    if !has_source {
+    if offline || !game.has_update_source() {
         return FastCheckOutcome::Skipped;
     }
 
-    let current_game_version = detect_current_game_version(install_dir, config);
-    let req = match build_game_update_request(install_dir, config, &current_game_version) {
+    let current_game_version = match detect_game_install_state(launcher_dir, game) {
+        GameInstallState::Installed { version } => version,
+        GameInstallState::NotInstalled => "0.0.0".to_owned(),
+    };
+
+    let req = match build_resolved_game_update_request(
+        launcher_dir,
+        game,
+        updater_helper,
+        &current_game_version,
+    ) {
         Ok(req) => req,
         Err(err) => {
             return FastCheckOutcome::TimedOutOrOffline {
@@ -334,7 +418,6 @@ pub fn fast_check_game_update(
         }
     };
 
-    let timeout = Duration::from_millis(config.game_update.fast_check_timeout_ms.max(200));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let res = (|| -> Result<UpdateCheckSummary, LauncherError> {
@@ -381,14 +464,83 @@ pub fn fast_check_game_update(
     }
 }
 
-/// 下载、暂存并在 `game_dir` 原地应用游戏增量更新，同时同步安装回执与 Windows ARP 版本号。
-pub fn download_and_apply_game_update(
+/// 执行带超时保护的静默快检（单游戏兼容入口）。
+pub fn fast_check_game_update(
     install_dir: &Path,
     config: &LauncherConfig,
+    offline: bool,
+) -> FastCheckOutcome {
+    let game = config.primary_game(install_dir);
+    let timeout = Duration::from_millis(game.update.fast_check_timeout_ms.max(200));
+    check_game_update_with_timeout(
+        install_dir,
+        &game,
+        &config.launcher_update.updater_helper,
+        offline,
+        timeout,
+    )
+}
+
+/// 独立检查启动器自身是否有可用更新。
+pub fn check_launcher_self_update(
+    install_dir: &Path,
+    config: &LauncherConfig,
+    current_exe: &Path,
+) -> Result<Option<UpdateCheckSummary>, LauncherError> {
+    if !config.launcher_update.enabled {
+        return Ok(None);
+    }
+    let has_source = config
+        .launcher_update
+        .github_repo
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || config
+            .launcher_update
+            .manifest_url_override
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_source {
+        return Ok(None);
+    }
+
+    let req = build_launcher_update_request(install_dir, config, current_exe)?;
+    let fetcher = build_fetcher()?;
+    let reporter = ThrottledProgressReporter::new(Arc::new(|_| {}));
+    let coord = UpdateCoordinator::new(reporter);
+    let summary = coord
+        .check_incremental_update(&fetcher, &req, None)
+        .map_err(|err| LauncherError::Update(err.to_string()))?;
+    if summary.update_available {
+        Ok(Some(summary))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 在线首装或增量更新指定游戏（自动处理空目录首装与已有版本增量补丁）。
+pub fn install_or_update_game(
+    launcher_dir: &Path,
+    game: &ResolvedGameConfig,
+    updater_helper: &str,
+    force_verify_repair: bool,
     progress_sink: ProgressSink,
 ) -> Result<StagedUpdateReport, LauncherError> {
-    let current_game_version = detect_current_game_version(install_dir, config);
-    let req = build_game_update_request(install_dir, config, &current_game_version)?;
+    let current_game_version = if force_verify_repair {
+        "0.0.0".to_owned()
+    } else {
+        match detect_game_install_state(launcher_dir, game) {
+            GameInstallState::Installed { version } => version,
+            GameInstallState::NotInstalled => "0.0.0".to_owned(),
+        }
+    };
+    fs::create_dir_all(&game.game_dir)?;
+    let req = build_resolved_game_update_request(
+        launcher_dir,
+        game,
+        updater_helper,
+        &current_game_version,
+    )?;
     let fetcher = build_fetcher()?;
     let reporter = ThrottledProgressReporter::new(progress_sink);
     let coord = UpdateCoordinator::new(reporter);
@@ -397,24 +549,24 @@ pub fn download_and_apply_game_update(
         .stage_incremental_update(&fetcher, &req, None)
         .map_err(|err| LauncherError::Update(err.to_string()))?;
 
-    apply_staged_game_update_in_place(install_dir, config, &report)?;
+    apply_staged_resolved_game_update(launcher_dir, game, &report)?;
     Ok(report)
 }
 
-/// 将已暂存的游戏更新原地原子替换到 `game_dir`，并同步 `.unbound-installer-receipt.json` 与 ARP。
-pub fn apply_staged_game_update_in_place(
-    install_dir: &Path,
-    config: &LauncherConfig,
+/// 将已暂存的游戏更新原地原子替换到 `game.game_dir`，并写入隔离游戏回执。
+pub fn apply_staged_resolved_game_update(
+    launcher_dir: &Path,
+    game: &ResolvedGameConfig,
     report: &StagedUpdateReport,
 ) -> Result<(), LauncherError> {
-    let game_dir = config.resolve_game_dir(install_dir);
-    fs::create_dir_all(&game_dir)?;
+    fs::create_dir_all(&game.game_dir)?;
 
     let raw_manifest = fs::read_to_string(&report.handoff.staged_manifest_path)?;
     let staged = parse_staged_manifest(&raw_manifest)
         .map_err(|err| LauncherError::Update(format!("failed to parse staged manifest: {err}")))?;
 
     let mut replacements = Vec::with_capacity(staged.entries.len());
+    let mut rel_files = Vec::with_capacity(staged.entries.len());
     for entry in &staged.entries {
         let staged_path = Path::new(&entry.staged_path);
         let staged_full = if staged_path.is_absolute() {
@@ -422,9 +574,10 @@ pub fn apply_staged_game_update_in_place(
         } else {
             report.handoff.staging_dir.join(staged_path)
         };
+        rel_files.push(entry.relative_path.clone());
         replacements.push(FileReplacement {
             staged: staged_full,
-            dest: game_dir.join(&entry.relative_path),
+            dest: game.game_dir.join(&entry.relative_path),
             expected_sha256: Some(entry.sha256.clone()),
             executable: entry.executable,
         });
@@ -432,15 +585,15 @@ pub fn apply_staged_game_update_in_place(
     let removals: Vec<PathBuf> = staged
         .removed_files
         .iter()
-        .map(|rel| game_dir.join(rel))
+        .map(|rel| game.game_dir.join(rel))
         .collect();
 
-    let updates_dir = resolve_updates_dir(install_dir, config).join("game");
+    let updates_dir = resolve_updates_dir_for_id(launcher_dir, &game.id).join("game");
     let rollback_dir =
         build_rollback_backup_dir(&updates_dir, &report.target_version, current_unix_secs());
     let tx_opts = FileTransactionOptions {
         backup_dir: Some(rollback_dir),
-        target_root: Some(game_dir.clone()),
+        target_root: Some(game.game_dir.clone()),
         ..FileTransactionOptions::default()
     };
 
@@ -448,16 +601,102 @@ pub fn apply_staged_game_update_in_place(
         LauncherError::Update(format!("game file transaction failed (rolled back): {err}"))
     })?;
 
-    // 同步安装回执与 Windows ARP 版本号：传入替换/移除的绝对路径，自动保留根目录启动器文件并刷新游戏版本。
-    let replaced_paths: Vec<PathBuf> = replacements.iter().map(|r| r.dest.clone()).collect();
-    let _ = sync_installer_receipt(
-        install_dir,
-        Some(&report.target_version),
-        &replaced_paths,
-        &removals,
-    );
-    let _ = cleanup_rollback_backups(&game_dir);
+    // 写入游戏目录独立回执 `.unbound-game-receipt.json`。
+    let game_receipt = GameReceipt {
+        schema_version: 1,
+        app_id: game.id.clone(),
+        version: report.target_version.clone(),
+        installed_files: rel_files,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&game_receipt) {
+        let _ = fs::write(game.game_dir.join(GAME_RECEIPT_FILENAME), json);
+    }
+
+    // 传统单游戏同目录布局下同步安装回执与 Windows ARP 版本号。
+    if game.legacy_layout {
+        let replaced_paths: Vec<PathBuf> = replacements.iter().map(|r| r.dest.clone()).collect();
+        let _ = sync_installer_receipt(
+            launcher_dir,
+            Some(&report.target_version),
+            &replaced_paths,
+            &removals,
+        );
+    }
+
+    let _ = cleanup_rollback_backups(&game.game_dir);
     let _ = fs::remove_dir_all(&report.staging_dir);
+    Ok(())
+}
+
+/// 下载、暂存并在 `game_dir` 原地应用游戏增量更新（单游戏兼容入口）。
+pub fn download_and_apply_game_update(
+    install_dir: &Path,
+    config: &LauncherConfig,
+    progress_sink: ProgressSink,
+) -> Result<StagedUpdateReport, LauncherError> {
+    let game = config.primary_game(install_dir);
+    install_or_update_game(
+        install_dir,
+        &game,
+        &config.launcher_update.updater_helper,
+        false,
+        progress_sink,
+    )
+}
+
+/// 将已暂存的游戏更新原地原子替换到 `game_dir`（单游戏兼容入口）。
+pub fn apply_staged_game_update_in_place(
+    install_dir: &Path,
+    config: &LauncherConfig,
+    report: &StagedUpdateReport,
+) -> Result<(), LauncherError> {
+    let game = config.primary_game(install_dir);
+    apply_staged_resolved_game_update(install_dir, &game, report)
+}
+
+/// 安全卸载隔离的游戏目录（绝不删除启动器本体目录）。
+pub fn uninstall_game(launcher_dir: &Path, game: &ResolvedGameConfig) -> Result<(), LauncherError> {
+    if !game.game_dir.exists() {
+        return Ok(());
+    }
+    let canon_launcher = fs::canonicalize(launcher_dir).unwrap_or_else(|_| launcher_dir.into());
+    let canon_game = fs::canonicalize(&game.game_dir).unwrap_or_else(|_| game.game_dir.clone());
+    if canon_game == canon_launcher || canon_launcher.starts_with(&canon_game) {
+        return Err(LauncherError::Update(
+            "refusing to uninstall game directory that contains the launcher itself".to_owned(),
+        ));
+    }
+    fs::remove_dir_all(&game.game_dir)?;
+    Ok(())
+}
+
+/// 在系统文件管理器中打开指定目录。
+pub fn open_folder_in_file_manager(dir: &Path) -> Result<(), LauncherError> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("explorer.exe");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn().map_err(|source| LauncherError::Spawn {
+        path: dir.to_path_buf(),
+        source,
+    })?;
     Ok(())
 }
 
@@ -497,14 +736,20 @@ pub fn download_and_handoff_launcher_update(
     Ok(())
 }
 
-/// 直接拉起目标游戏进程（不等待其退出）。
+/// 拉起指定游戏进程并返回子进程句柄（供启动器监控运行状态与静默推迟更新通知）。
+pub fn launch_game_process(game: &ResolvedGameConfig) -> Result<Child, LauncherError> {
+    let mut cmd = Command::new(&game.executable);
+    cmd.current_dir(&game.working_dir).args(&game.args);
+    cmd.spawn().map_err(|source| LauncherError::Spawn {
+        path: game.executable.clone(),
+        source,
+    })
+}
+
+/// 直接拉起目标游戏进程（不等待其退出，单游戏兼容入口）。
 pub fn launch_game(install_dir: &Path, config: &LauncherConfig) -> Result<(), LauncherError> {
-    let exe = config.resolve_executable(install_dir);
-    let working_dir = config.resolve_working_dir(install_dir);
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(&working_dir).args(&config.app.args);
-    cmd.spawn()
-        .map_err(|source| LauncherError::Spawn { path: exe, source })?;
+    let game = config.primary_game(install_dir);
+    let _ = launch_game_process(&game)?;
     Ok(())
 }
 
@@ -563,6 +808,51 @@ mod tests {
     }
 
     #[test]
+    fn detects_not_installed_and_uninstalls_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher_dir = dir.path().join("launcher");
+        let game_dir = dir.path().join("games").join("demo");
+        fs::create_dir_all(&launcher_dir).unwrap();
+
+        let game = ResolvedGameConfig {
+            id: "dev.unbound.demo".to_owned(),
+            name: "Demo".to_owned(),
+            description: String::new(),
+            game_dir: game_dir.clone(),
+            executable: game_dir.join("demo.exe"),
+            working_dir: game_dir.clone(),
+            fallback_version: "0.0.0".to_owned(),
+            args: Vec::new(),
+            update: Default::default(),
+            legacy_layout: false,
+        };
+
+        assert_eq!(
+            detect_game_install_state(&launcher_dir, &game),
+            GameInstallState::NotInstalled
+        );
+
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("demo.exe"), b"bin").unwrap();
+        fs::write(
+            game_dir.join(GAME_RECEIPT_FILENAME),
+            r#"{"schema_version":1,"app_id":"dev.unbound.demo","version":"0.2.1","installed_files":["demo.exe"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            detect_game_install_state(&launcher_dir, &game),
+            GameInstallState::Installed {
+                version: "0.2.1".to_owned()
+            }
+        );
+
+        uninstall_game(&launcher_dir, &game).unwrap();
+        assert!(!game_dir.exists());
+        assert!(launcher_dir.exists());
+    }
+
+    #[test]
     fn in_place_game_update_replaces_game_files_and_syncs_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let install_dir = dir.path();
@@ -612,6 +902,7 @@ mod tests {
                 fast_check_timeout_ms: 3000,
                 auto_launch_when_up_to_date: true,
             },
+            games: Vec::new(),
             launcher_update: Default::default(),
             ui: Default::default(),
         };

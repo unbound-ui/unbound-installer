@@ -274,6 +274,7 @@ jobs:
           "${DIST_DIR}/unbound-launcher.exe" --version
           "${DIST_DIR}/unbound-updater-helper.exe" --version || true
           SMOKE_DIR="$(mktemp -d)"
+          export SMOKE_DIR
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           mkdir -p "${SMOKE_DIR}/payload/bin"
           printf 'smoke-binary' > "${SMOKE_DIR}/payload/bin/smoke-app.exe"
@@ -290,6 +291,29 @@ jobs:
             --output "${SMOKE_DIR}/smoke-setup.exe"
           "${DIST_DIR}/unbound-installer-cli.exe" inspect "${SMOKE_DIR}/smoke-setup.exe" --json
           "${DIST_DIR}/unbound-installer-cli.exe" verify "${SMOKE_DIR}/smoke-setup.exe"
+
+          # 打包独立启动器 Windows 安装包（unbound-launcher-setup-windows-x64.exe，零游戏文件）
+          LAUNCHER_STAGE="${SMOKE_DIR}/launcher-payload"
+          mkdir -p "$LAUNCHER_STAGE"
+          cp "${DIST_DIR}/unbound-launcher.exe" "${LAUNCHER_STAGE}/unbound-launcher.exe"
+          cp "${DIST_DIR}/unbound-updater-helper.exe" "${LAUNCHER_STAGE}/unbound-updater-helper.exe"
+          python3 - << 'PYEOF'
+          import os, re
+          from pathlib import Path
+          ver = os.environ["VERSION"].strip()
+          src = Path("packaging/launcher-installer.toml").read_text(encoding="utf-8")
+          if re.match(r"^\d+\.\d+\.\d+", ver):
+              src = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', src, count=1)
+          Path(os.environ["SMOKE_DIR"]).joinpath("launcher-installer.toml").write_text(src, encoding="utf-8")
+          PYEOF
+          "${DIST_DIR}/unbound-installer-cli.exe" validate "${SMOKE_DIR}/launcher-installer.toml"
+          "${DIST_DIR}/unbound-installer-cli.exe" pack \
+            --manifest "${SMOKE_DIR}/launcher-installer.toml" \
+            --source "$LAUNCHER_STAGE" \
+            --stub "${DIST_DIR}/unbound-installer.exe" \
+            --output "${DIST_DIR}/unbound-launcher-setup-windows-x64.exe"
+          "${DIST_DIR}/unbound-installer-cli.exe" inspect "${DIST_DIR}/unbound-launcher-setup-windows-x64.exe" --json
+          "${DIST_DIR}/unbound-installer-cli.exe" verify "${DIST_DIR}/unbound-launcher-setup-windows-x64.exe"
 
           # 生成薄启动器独立更新轨道清单（Schema v1：update-manifest-launcher-windows-x64.json）
           python3 - << 'PYEOF'
@@ -345,6 +369,7 @@ jobs:
               unbound-installer-cli.exe \
               unbound-installer-windows-x64.zip \
               unbound-installer.exe \
+              unbound-launcher-setup-windows-x64.exe \
               unbound-launcher.exe \
               unbound-updater-helper.exe \
               update-manifest-launcher-windows-x64.json \
@@ -376,6 +401,7 @@ jobs:
             release-dist/unbound-installer-cli.exe \
             release-dist/unbound-installer.exe \
             release-dist/unbound-launcher.exe \
+            release-dist/unbound-launcher-setup-windows-x64.exe \
             release-dist/unbound-updater-helper.exe \
             release-dist/update-manifest-launcher-windows-x64.json \
             release-dist/unbound-installer-windows-x64.zip \
