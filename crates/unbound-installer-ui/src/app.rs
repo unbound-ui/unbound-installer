@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use unbound_abi::{Align, Dim, Edges, Justify, NodeFlags, RawNodeDesc};
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
@@ -18,9 +19,9 @@ use unbound_app::notice_host::NoticeHostConfig;
 use unbound_app::splash::{SplashConfig, SplashController, StartupHandle};
 use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
-    AlertDialogAction, AlertDialogCheckbox, AlertDialogSeverity, AppContext, AppEvent, AppKey,
-    Application, ConfirmTone, DevToolsPolicy, DirtyFlags, EventOutcome, ScrollViewConfig,
-    StandardAlertDialog, TitleBarSlots, ViewBuilder, WindowCommand,
+    AlertDialogAction, AlertDialogCheckbox, AlertDialogSeverity, AppContext, AppEvent,
+    AppEventSender, AppKey, Application, ConfirmTone, DevToolsPolicy, DirtyFlags, EventOutcome,
+    ScrollViewConfig, StandardAlertDialog, TimerToken, TitleBarSlots, ViewBuilder, WindowCommand,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -77,6 +78,9 @@ const MAINTENANCE_ACTION_BTN_MIN_WIDTH: f32 = 90.0;
 
 /// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
+
+/// 同阶段高频进度更新时的最小重绘间隔（约 30 FPS），避免逐文件解压引发帧重绘风暴。
+const PROGRESS_REDRAW_INTERVAL: Duration = Duration::from_millis(33);
 
 /// 树形组件展开/折叠图标按钮（`ButtonSize::Sm` + 空标签 + 16px 图标）的精确布局宽度（逻辑像素）。
 ///
@@ -337,6 +341,26 @@ enum WorkerMessage {
     },
 }
 
+/// 将后台消息写入跨线程队列并在释放互斥锁后合并唤醒 UI 事件循环，避免持锁调用系统唤醒或引发事件风暴。
+fn enqueue_worker_message(
+    queue: &Mutex<VecDeque<WorkerMessage>>,
+    wake_pending: &AtomicBool,
+    sender: Option<&AppEventSender>,
+    msg: WorkerMessage,
+) {
+    {
+        let mut guard = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push_back(msg);
+    }
+    if let Some(tx) = sender
+        && !wake_pending.swap(true, Ordering::AcqRel)
+    {
+        let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
+    }
+}
+
 /// `InstallerApp` 内部运行时状态（由 `unbound-app` 状态机托管）。
 pub struct InstallerState {
     /// 无头向导状态机。
@@ -357,6 +381,10 @@ pub struct InstallerState {
     dir_input_cache: String,
     /// 与 `run_installer_gui` 共享的最终进程退出码。
     shared_exit_code: Arc<Mutex<ExitCode>>,
+    /// 最近一次因进度更新触发重绘的时间戳（用于同阶段高频进度的帧重绘节流）。
+    last_progress_paint_at: Option<Instant>,
+    /// 已调度的尾缘进度补刷定时器令牌（避免节流窗口内最后一条进度滞留未绘）。
+    pending_progress_paint_timer: Option<TimerToken>,
 }
 
 impl InstallerState {
@@ -437,6 +465,8 @@ pub struct InstallerApp {
     predecoded_icon_png: Option<Option<Vec<u8>>>,
     /// 跨线程事件缓冲队列（由 `AppEventSender::send_custom` 唤醒排空）。
     queue: Arc<Mutex<VecDeque<WorkerMessage>>>,
+    /// 是否已有未消费的 `EVT_DRAIN_QUEUE` 唤醒事件在途（用于合并高频后台唤醒）。
+    wake_pending: Arc<AtomicBool>,
     /// 与外部启动入口共享的最终退出码。
     shared_exit_code: Arc<Mutex<ExitCode>>,
     /// CompactPill 轻量反馈管理器（仅用于复制/导出成功或失败提示）。
@@ -495,6 +525,7 @@ impl InstallerApp {
             cached_icon_asset: None,
             predecoded_icon_png: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
             shared_exit_code: Arc::clone(&shared_exit_code),
             notice_manager: NoticeManager::new(),
             next_notice_id: 1,
@@ -521,6 +552,7 @@ impl InstallerApp {
             cached_icon_asset: None,
             predecoded_icon_png: None,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
             shared_exit_code: Arc::clone(&shared_exit_code),
             notice_manager: NoticeManager::new(),
             next_notice_id: 1,
@@ -598,6 +630,7 @@ impl InstallerApp {
         state.vm.mark_uninstall_scan_started();
         let install_dir = state.vm.install_dir().to_path_buf();
         let queue = Arc::clone(&self.queue);
+        let wake_pending = Arc::clone(&self.wake_pending);
         let sender = ctx.event_sender();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -605,13 +638,12 @@ impl InstallerApp {
             }))
             .ok()
             .flatten();
-            let mut guard = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push_back(WorkerMessage::UninstallBreakdownReady(result));
-            if let Some(tx) = &sender {
-                let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-            }
+            enqueue_worker_message(
+                &queue,
+                &wake_pending,
+                sender.as_ref(),
+                WorkerMessage::UninstallBreakdownReady(result),
+            );
         });
     }
 
@@ -661,6 +693,9 @@ impl InstallerApp {
         let queue_progress = Arc::clone(&self.queue);
         let queue_done = Arc::clone(&self.queue);
         let queue_panic = Arc::clone(&self.queue);
+        let wake_progress = Arc::clone(&self.wake_pending);
+        let wake_done = Arc::clone(&self.wake_pending);
+        let wake_panic = Arc::clone(&self.wake_pending);
         let sender_progress = ctx.event_sender();
         let sender_done = ctx.event_sender();
         let sender_panic = ctx.event_sender();
@@ -668,24 +703,22 @@ impl InstallerApp {
         let done_sent_cb = Arc::clone(&done_sent);
 
         let progress_sink: Arc<dyn ProgressSink> = Arc::new(FnProgressSink::new(move |ev| {
-            let mut guard = queue_progress
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push_back(WorkerMessage::Progress(ev));
-            if let Some(tx) = &sender_progress {
-                let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-            }
+            enqueue_worker_message(
+                &queue_progress,
+                &wake_progress,
+                sender_progress.as_ref(),
+                WorkerMessage::Progress(ev),
+            );
         }));
 
         let on_done: WorkerDoneFn = Box::new(move |completion| {
             if !done_sent_cb.swap(true, Ordering::SeqCst) {
-                let mut guard = queue_done
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.push_back(WorkerMessage::Completed(completion));
-                if let Some(tx) = &sender_done {
-                    let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                }
+                enqueue_worker_message(
+                    &queue_done,
+                    &wake_done,
+                    sender_done.as_ref(),
+                    WorkerMessage::Completed(completion),
+                );
             }
         });
 
@@ -704,40 +737,59 @@ impl InstallerApp {
                 } else {
                     "unexpected panic in installer worker thread".to_owned()
                 };
-                let mut guard = queue_panic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.push_back(WorkerMessage::Completed(WorkerCompletion::Failed {
-                    message: format!("Installer worker panicked: {panic_msg}"),
-                    rolled_back: false,
-                    exit_code: ExitCode::GeneralError,
-                    running_processes: Vec::new(),
-                }));
-                if let Some(tx) = &sender_panic {
-                    let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                }
+                enqueue_worker_message(
+                    &queue_panic,
+                    &wake_panic,
+                    sender_panic.as_ref(),
+                    WorkerMessage::Completed(WorkerCompletion::Failed {
+                        message: format!("Installer worker panicked: {panic_msg}"),
+                        rolled_back: false,
+                        exit_code: ExitCode::GeneralError,
+                        running_processes: Vec::new(),
+                    }),
+                );
             }
         });
     }
 
-    /// 排空跨线程事件队列并同步更新向导状态机。
-    fn drain_queue(&mut self, state: &mut InstallerState, ctx: &mut AppContext) -> bool {
-        let messages: Vec<WorkerMessage> = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
+    /// 排空跨线程事件队列并同步更新向导状态机，返回是否需要立即重绘。
+    ///
+    /// - 在锁外先复位唤醒合并标志，再以 `mem::take` O(1) 取出全部积压消息，最大化压缩锁持有时间；
+    /// - 连续的 `Progress` 事件合并为单次 `apply_progress_batch` 批量写入 `ConsoleBuffer`；
+    /// - 同阶段高频进度更新受 `PROGRESS_REDRAW_INTERVAL` 节流并挂接尾缘补刷定时器，阶段切换/100%/完成态则立即重绘。
+    fn drain_queue(&mut self, state: &mut InstallerState, ctx: &mut AppContext) -> DirtyFlags {
+        self.wake_pending.store(false, Ordering::Release);
+        let mut messages = {
+            let mut guard = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
         if messages.is_empty() {
-            return false;
+            return DirtyFlags::NONE;
         }
 
-        for msg in messages {
+        let mut immediate_paint = false;
+        let mut had_progress = false;
+        let mut progress_batch: Vec<InstallProgress> = Vec::new();
+
+        while let Some(msg) = messages.pop_front() {
             match msg {
                 WorkerMessage::Progress(event) => {
-                    state.vm.apply_progress(event);
+                    had_progress = true;
+                    progress_batch.push(event);
+                    while matches!(messages.front(), Some(WorkerMessage::Progress(_))) {
+                        if let Some(WorkerMessage::Progress(next_ev)) = messages.pop_front() {
+                            progress_batch.push(next_ev);
+                        }
+                    }
+                    if state.vm.apply_progress_batch(progress_batch.drain(..)) {
+                        immediate_paint = true;
+                    }
                 }
                 WorkerMessage::Completed(WorkerCompletion::Succeeded(outcome)) => {
+                    immediate_paint = true;
                     state.worker_running = false;
                     state.cancel_token = None;
                     state.set_exit_code(ExitCode::Success);
@@ -749,6 +801,7 @@ impl InstallerApp {
                     exit_code,
                     running_processes,
                 }) => {
+                    immediate_paint = true;
                     state.worker_running = false;
                     state.cancel_token = None;
                     state.set_exit_code(exit_code);
@@ -757,6 +810,7 @@ impl InstallerApp {
                         .finish_error_with_processes(message, rolled_back, running_processes);
                 }
                 WorkerMessage::FolderPicked(path) => {
+                    immediate_paint = true;
                     let app_folder = sanitize_app_folder_name(&state.vm.manifest().app.name);
                     let raw = path.display().to_string();
                     let completed = append_subdir_if_missing(&raw, &app_folder);
@@ -765,12 +819,15 @@ impl InstallerApp {
                     ctx.set_path_picker_value(keys::PATH_PICKER_INSTALL_DIR, completed);
                 }
                 WorkerMessage::UninstallBreakdownReady(Some(breakdown)) => {
+                    immediate_paint = true;
                     state.vm.set_uninstall_breakdown(breakdown);
                 }
                 WorkerMessage::UninstallBreakdownReady(None) => {
+                    immediate_paint = true;
                     state.vm.mark_uninstall_scan_failed();
                 }
                 WorkerMessage::ExportFinished { success, is_logs } => {
+                    immediate_paint = true;
                     let s = UiStrings::for_locale(state.language);
                     if success {
                         let msg = if is_logs {
@@ -785,7 +842,32 @@ impl InstallerApp {
                 }
             }
         }
-        true
+
+        let now = Instant::now();
+        if immediate_paint {
+            state.last_progress_paint_at = Some(now);
+            state.pending_progress_paint_timer = None;
+            return DirtyFlags::PAINT;
+        }
+
+        if had_progress {
+            if let Some(last) = state.last_progress_paint_at {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < PROGRESS_REDRAW_INTERVAL {
+                    if state.pending_progress_paint_timer.is_none() {
+                        let remaining = PROGRESS_REDRAW_INTERVAL.saturating_sub(elapsed);
+                        let token = ctx.set_timeout(remaining, |token| AppEvent::Timer { token });
+                        state.pending_progress_paint_timer = Some(token);
+                    }
+                    return DirtyFlags::NONE;
+                }
+            }
+            state.last_progress_paint_at = Some(now);
+            state.pending_progress_paint_timer = None;
+            return DirtyFlags::PAINT;
+        }
+
+        DirtyFlags::NONE
     }
 
     /// 解析切换安装作用域后的默认目录路径。
@@ -2501,6 +2583,8 @@ impl Application for InstallerApp {
             worker_running: false,
             dir_input_cache: initial_dir,
             shared_exit_code: Arc::clone(&self.shared_exit_code),
+            last_progress_paint_at: None,
+            pending_progress_paint_timer: None,
         };
         if state.vm.page() == WizardPage::UninstallConfirm
             || !matches!(
@@ -2580,12 +2664,12 @@ impl Application for InstallerApp {
             AppEvent::Custom {
                 id: EVT_DRAIN_QUEUE,
                 ..
-            } => {
-                if self.drain_queue(state, ctx) {
-                    EventOutcome::new(DirtyFlags::PAINT)
-                } else {
-                    EventOutcome::new(DirtyFlags::NONE)
-                }
+            } => EventOutcome::new(self.drain_queue(state, ctx)),
+            AppEvent::Timer { token } if state.pending_progress_paint_timer == Some(token) => {
+                state.pending_progress_paint_timer = None;
+                state.last_progress_paint_at = Some(Instant::now());
+                let _ = self.drain_queue(state, ctx);
+                EventOutcome::new(DirtyFlags::PAINT)
             }
             AppEvent::Key {
                 key: AppKey::Escape,
@@ -2977,19 +3061,19 @@ impl InstallerApp {
             if state.vm.can_change_dir() {
                 let initial = state.vm.install_dir().to_path_buf();
                 let queue = Arc::clone(&self.queue);
+                let wake_pending = Arc::clone(&self.wake_pending);
                 let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
                     .title(UiStrings::for_locale(state.language).destination_heading)
                     .initial_dir(initial);
                 pick_folder_async(cfg, move |picked| {
                     if let Some(path) = picked {
-                        let mut guard = queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push_back(WorkerMessage::FolderPicked(path));
-                        if let Some(tx) = sender {
-                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                        }
+                        enqueue_worker_message(
+                            &queue,
+                            &wake_pending,
+                            sender.as_ref(),
+                            WorkerMessage::FolderPicked(path),
+                        );
                     }
                 });
                 return EventOutcome::new(DirtyFlags::NONE);
@@ -3225,6 +3309,7 @@ impl InstallerApp {
                     .unwrap_or(s.license_empty_fallback)
                     .to_owned();
                 let queue = Arc::clone(&self.queue);
+                let wake_pending = Arc::clone(&self.wake_pending);
                 let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
                     .title(s.btn_export_license)
@@ -3232,16 +3317,15 @@ impl InstallerApp {
                 save_file_async(cfg, move |picked| {
                     if let Some(path) = picked {
                         let success = std::fs::write(path, text.as_bytes()).is_ok();
-                        let mut guard = queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push_back(WorkerMessage::ExportFinished {
-                            success,
-                            is_logs: false,
-                        });
-                        if let Some(tx) = sender {
-                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                        }
+                        enqueue_worker_message(
+                            &queue,
+                            &wake_pending,
+                            sender.as_ref(),
+                            WorkerMessage::ExportFinished {
+                                success,
+                                is_logs: false,
+                            },
+                        );
                     }
                 });
                 return EventOutcome::new(DirtyFlags::NONE);
@@ -3265,6 +3349,7 @@ impl InstallerApp {
                 let s = UiStrings::for_locale(state.language);
                 let text = state.vm.export_logs_text();
                 let queue = Arc::clone(&self.queue);
+                let wake_pending = Arc::clone(&self.wake_pending);
                 let sender = ctx.event_sender();
                 let cfg = FileDialogConfig::new()
                     .title(s.logs_export)
@@ -3272,16 +3357,15 @@ impl InstallerApp {
                 save_file_async(cfg, move |picked| {
                     if let Some(path) = picked {
                         let success = std::fs::write(path, text.as_bytes()).is_ok();
-                        let mut guard = queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push_back(WorkerMessage::ExportFinished {
-                            success,
-                            is_logs: true,
-                        });
-                        if let Some(tx) = sender {
-                            let _ = tx.send_custom(EVT_DRAIN_QUEUE, "");
-                        }
+                        enqueue_worker_message(
+                            &queue,
+                            &wake_pending,
+                            sender.as_ref(),
+                            WorkerMessage::ExportFinished {
+                                success,
+                                is_logs: true,
+                            },
+                        );
                     }
                 });
                 return EventOutcome::new(DirtyFlags::NONE);
@@ -5111,5 +5195,117 @@ mod tests {
                 "drawer toggle should stay within window height {h}"
             );
         }
+    }
+
+    #[test]
+    fn headless_high_frequency_progress_batches_and_throttles_repaints_cleanly() {
+        let worker: InstallWorkerFn = Arc::new(|_req, _sink, _cancel, _done| {});
+        let (app, _exit_code) = InstallerApp::new(test_config(
+            test_manifest(false, ThemeSpec::default()),
+            worker,
+        ));
+        let queue_handle = Arc::clone(&app.queue);
+        let wake_handle = Arc::clone(&app.wake_pending);
+
+        let mut harness =
+            HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+        let _ = harness.step_frame(1.0 / 60.0);
+        click_widget(&mut harness, keys::BTN_NEXT); // Options
+        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+
+        // 1. 首批进入 Extracting 阶段：发生阶段切换，应立即触发 PAINT 并重置唤醒标志。
+        wake_handle.store(true, Ordering::Release);
+        {
+            let mut guard = queue_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_back(WorkerMessage::Progress(InstallProgress::new(
+                InstallStage::Extracting,
+                10,
+                "Extracting files...",
+                Some("a.bin".to_owned()),
+            )));
+        }
+        let first_dirty = harness.runtime_mut().dispatch(AppEvent::Custom {
+            id: EVT_DRAIN_QUEUE,
+            payload: String::new(),
+        });
+        assert!(
+            first_dirty.contains(DirtyFlags::PAINT),
+            "stage transition progress must repaint immediately"
+        );
+        assert!(
+            !wake_handle.load(Ordering::Acquire),
+            "drain_queue must reset wake_pending"
+        );
+
+        // 2. 紧接着在同一帧节流窗口内注入 120 条同阶段进度：视图模型须全部入账，但重绘被节流并挂接尾缘定时器。
+        {
+            let mut guard = queue_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for i in 0..120 {
+                guard.push_back(WorkerMessage::Progress(InstallProgress::new(
+                    InstallStage::Extracting,
+                    20 + (i / 3) as u8,
+                    "Extracting files...",
+                    Some(format!("chunk_{i}.bin")),
+                )));
+            }
+        }
+        let throttled_dirty = harness.runtime_mut().dispatch(AppEvent::Custom {
+            id: EVT_DRAIN_QUEUE,
+            payload: String::new(),
+        });
+        assert_eq!(
+            throttled_dirty,
+            DirtyFlags::NONE,
+            "rapid same-stage progress inside redraw window should defer repaint"
+        );
+        assert_eq!(
+            harness.runtime().state().view_model().recent_logs().len(),
+            121
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .pending_progress_paint_timer
+                .is_some(),
+            "throttled progress must arm a trailing paint timer"
+        );
+
+        // 3. 阶段切换（CreatingShortcuts）应绕过节流窗口并立即触发 PAINT。
+        {
+            let mut guard = queue_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_back(WorkerMessage::Progress(InstallProgress::new(
+                InstallStage::CreatingShortcuts,
+                90,
+                "Configuring shortcuts...",
+                None,
+            )));
+        }
+        let stage_dirty = harness.runtime_mut().dispatch(AppEvent::Custom {
+            id: EVT_DRAIN_QUEUE,
+            payload: String::new(),
+        });
+        assert!(
+            stage_dirty.contains(DirtyFlags::PAINT),
+            "subsequent stage change must bypass throttle and repaint immediately"
+        );
+        assert!(
+            harness
+                .runtime()
+                .state()
+                .pending_progress_paint_timer
+                .is_none(),
+            "immediate repaint should clear pending trailing timer"
+        );
+        assert_eq!(
+            harness.runtime().state().view_model().progress_percent(),
+            90
+        );
     }
 }

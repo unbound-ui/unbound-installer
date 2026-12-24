@@ -4,11 +4,12 @@
 //! 快捷方式与文件关联）持久化在本地状态目录的 JSON 文件中，用于 Linux/macOS 端到端静默测试。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use unbound_installer_core::{
@@ -21,6 +22,9 @@ const DEFAULT_UNIX_DISK_SPACE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
 /// 本地状态持久化文件名。
 const STATE_FILENAME: &str = "state.json";
+
+/// 原子写入临时文件的进程内单调递增序号（避免并发或同毫秒冲突）。
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 可序列化的 ARP 条目持久化结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,11 +203,33 @@ impl NativeSystemAdapter {
         &self.state_dir
     }
 
-    /// 读取本地持久化状态文件；不存在时返回默认空状态。
+    /// 读取本地持久化状态文件；不存在时返回默认空状态，拒绝跟随符号链接。
     fn load_state(&self) -> Result<LocalSystemState> {
         let state_path = self.state_dir.join(STATE_FILENAME);
-        if !state_path.exists() {
-            return Ok(LocalSystemState::default());
+        let meta = match fs::symlink_metadata(&state_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LocalSystemState::default());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(InstallerError::System {
+                operation: "load_local_state".to_owned(),
+                detail: format!(
+                    "refusing to read symlinked state file '{}'",
+                    state_path.display()
+                ),
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(InstallerError::System {
+                operation: "load_local_state".to_owned(),
+                detail: format!(
+                    "state path '{}' is not a regular file",
+                    state_path.display()
+                ),
+            });
         }
         let bytes = fs::read(&state_path)?;
         serde_json::from_slice(&bytes).map_err(|err| InstallerError::System {
@@ -212,16 +238,14 @@ impl NativeSystemAdapter {
         })
     }
 
-    /// 将本地系统集成状态原子写入状态目录。
+    /// 将本地系统集成状态通过临时文件落盘并原子重命名写入状态目录（拒绝覆写符号链接）。
     fn save_state(&self, state: &LocalSystemState) -> Result<()> {
-        fs::create_dir_all(&self.state_dir)?;
         let state_path = self.state_dir.join(STATE_FILENAME);
         let bytes = serde_json::to_vec_pretty(state).map_err(|err| InstallerError::System {
             operation: "save_local_state".to_owned(),
             detail: format!("failed to serialize local state: {err}"),
         })?;
-        fs::write(&state_path, bytes)?;
-        Ok(())
+        write_file_atomic_no_follow(&state_path, &bytes, None, true, "save_local_state")
     }
 
     /// 在互斥锁保护下读写并回存本地状态。
@@ -290,9 +314,7 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            fs::remove_dir_all(path)?;
-        }
+        remove_path_tree_no_follow(path)?;
         Ok(())
     }
 
@@ -534,7 +556,6 @@ impl SystemAdapter for NativeSystemAdapter {
                 }
             }
         }
-        fs::create_dir_all(&dir)?;
         let shortcut_path = dir.join(format!("{}.lnk", req.name));
         let descriptor = format!(
             "target={}\nworking_dir={}\narguments={}\n",
@@ -542,7 +563,13 @@ impl SystemAdapter for NativeSystemAdapter {
             req.working_dir.display(),
             req.arguments.as_deref().unwrap_or("")
         );
-        fs::write(&shortcut_path, descriptor)?;
+        write_file_atomic_no_follow(
+            &shortcut_path,
+            descriptor.as_bytes(),
+            None,
+            false,
+            "create_shortcuts",
+        )?;
         Ok(vec![shortcut_path])
     }
 
@@ -1377,33 +1404,133 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// 写入 `.desktop` 文件并设置目标 Unix 权限位。
+/// 通过同目录独占临时文件（`create_new`）+ `sync_all` + `rename` 原子写入文件，绝不跟随目标符号链接。
+///
+/// - `reject_existing_symlink = true`：若目标已是符号链接则直接拒绝并返回错误（适用于内部状态持久化文件）；
+/// - `reject_existing_symlink = false`：由 `rename` 原子替换符号链接条目本身而不触碰其指向目标（适用于快捷方式修复覆写）。
+fn write_file_atomic_no_follow(
+    path: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    reject_existing_symlink: bool,
+    operation: &str,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| InstallerError::System {
+            operation: operation.to_owned(),
+            detail: format!("target path '{}' has no parent directory", path.display()),
+        })?;
+    fs::create_dir_all(parent)?;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && reject_existing_symlink {
+                return Err(InstallerError::System {
+                    operation: operation.to_owned(),
+                    detail: format!("refusing to overwrite symlinked file '{}'", path.display()),
+                });
+            }
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                return Err(InstallerError::System {
+                    operation: operation.to_owned(),
+                    detail: format!(
+                        "refusing to overwrite directory '{}' with a file",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    };
+
+    let write_res: std::io::Result<()> = (|| {
+        tmp_file.write_all(content)?;
+        #[cfg(unix)]
+        if let Some(perm_mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file.set_permissions(fs::Permissions::from_mode(perm_mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// 递归删除文件或目录树（基于 `symlink_metadata`，遇符号链接含悬空链接与目录链接仅解除链接本身，绝不跟随进入外部目标）。
+fn remove_path_tree_no_follow(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return fs::remove_file(path);
+    }
+    for entry_res in fs::read_dir(path)? {
+        let entry = entry_res?;
+        remove_path_tree_no_follow(&entry.path())?;
+    }
+    fs::remove_dir(path)
+}
+
+/// 原子写入 `.desktop` 文件并在句柄上设置目标 Unix 权限位（绝不跟随已有符号链接）。
 fn write_desktop_entry_file(
     dir: &Path,
     filename: &str,
     content: &str,
     mode: u32,
 ) -> Result<PathBuf> {
-    fs::create_dir_all(dir)?;
     let path = dir.join(filename);
-    fs::write(&path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
-    }
+    write_file_atomic_no_follow(
+        &path,
+        content.as_bytes(),
+        Some(mode),
+        false,
+        "create_shortcuts",
+    )?;
     Ok(path)
 }
 
-/// 将文件或目录属主修正为发起用户（best-effort，非 root 权限不足时仅记录警告）。
+/// 将文件或目录属主修正为发起用户（使用 `lchown` 不跟随符号链接；best-effort，非 root 权限不足时仅记录警告）。
 fn chown_for_invoking_user(path: &Path, user: &InvokingUser) {
     #[cfg(unix)]
     {
-        if let Err(err) = std::os::unix::fs::chown(path, Some(user.uid), Some(user.gid)) {
+        if let Err(err) = std::os::unix::fs::lchown(path, Some(user.uid), Some(user.gid)) {
             eprintln!(
                 "[unbound-installer] warning: failed to chown '{}' to {}:{} ({}): {err}",
                 path.display(),
@@ -2432,6 +2559,229 @@ mod tests {
         assert_eq!(
             adapter.probe_shortcut(&sc).expect("xdg drifted"),
             ProbeStatus::Drifted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_state_is_atomic_and_rejects_symlink_state_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let state_dir = tmp.path().join("state");
+        let adapter = NativeSystemAdapter::with_state_dir(state_dir.clone());
+
+        // 正常持久化应原子落盘且不遗留临时文件。
+        adapter
+            .write_registry(
+                RegistryHive::CurrentUser,
+                InstallScope::PerUser,
+                r"Software\Unbound\Wave8",
+                "AtomicKey",
+                &RegistryValue::String("ok".to_owned()),
+            )
+            .expect("write_registry should persist state atomically");
+        assert_eq!(
+            adapter
+                .read_registry(
+                    RegistryHive::CurrentUser,
+                    InstallScope::PerUser,
+                    r"Software\Unbound\Wave8",
+                    "AtomicKey",
+                )
+                .expect("read_registry should succeed"),
+            Some(RegistryValue::String("ok".to_owned()))
+        );
+        let leftover_tmps: Vec<PathBuf> = fs::read_dir(&state_dir)
+            .expect("read state dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "atomic save_state must not leak temporary files: {leftover_tmps:?}"
+        );
+
+        // 若 state.json 被替换为指向外部敏感文件的符号链接，读写均须拒绝且不得触碰外部目标。
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"DO_NOT_TOUCH").expect("write victim");
+        let symlink_state_dir = tmp.path().join("symlink_state");
+        fs::create_dir_all(&symlink_state_dir).expect("create symlink_state_dir");
+        symlink(&victim, symlink_state_dir.join(STATE_FILENAME)).expect("plant state symlink");
+
+        let hostile_adapter = NativeSystemAdapter::with_state_dir(symlink_state_dir);
+        let read_err = hostile_adapter
+            .read_registry(
+                RegistryHive::CurrentUser,
+                InstallScope::PerUser,
+                r"Software\Unbound\Wave8",
+                "AtomicKey",
+            )
+            .expect_err("load_state must reject symlinked state.json");
+        assert!(matches!(
+            read_err,
+            InstallerError::System { ref operation, .. } if operation == "load_local_state"
+        ));
+
+        let write_err = hostile_adapter
+            .write_registry(
+                RegistryHive::CurrentUser,
+                InstallScope::PerUser,
+                r"Software\Unbound\Wave8",
+                "AtomicKey",
+                &RegistryValue::String("mutated".to_owned()),
+            )
+            .expect_err("save_state must reject symlinked state.json");
+        assert!(matches!(
+            write_err,
+            InstallerError::System { ref operation, .. } if operation == "load_local_state" || operation == "save_local_state"
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("victim should remain readable"),
+            b"DO_NOT_TOUCH"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_unlinks_dangling_and_directory_symlinks_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"));
+
+        // 1. 悬空符号链接应被清理而非因 Path::exists() == false 被静默跳过。
+        let dangling = tmp.path().join("dangling_link");
+        symlink(tmp.path().join("nonexistent_target"), &dangling).expect("create dangling symlink");
+        assert!(fs::symlink_metadata(&dangling).is_ok());
+        adapter
+            .remove_dir_all(&dangling)
+            .expect("remove_dir_all should unlink dangling symlink");
+        assert!(fs::symlink_metadata(&dangling).is_err());
+
+        // 2. 顶层目录符号链接应仅解除链接本身，绝不删除目标目录内文件。
+        let external_dir = tmp.path().join("external_keep");
+        fs::create_dir_all(&external_dir).expect("create external_dir");
+        let sentinel = external_dir.join("sentinel.txt");
+        fs::write(&sentinel, b"KEEP_ME").expect("write sentinel");
+
+        let top_dir_link = tmp.path().join("top_dir_link");
+        symlink(&external_dir, &top_dir_link).expect("create top dir symlink");
+        adapter
+            .remove_dir_all(&top_dir_link)
+            .expect("remove_dir_all should unlink top-level dir symlink");
+        assert!(fs::symlink_metadata(&top_dir_link).is_err());
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel must survive"),
+            b"KEEP_ME"
+        );
+
+        // 3. 目录树内部嵌套的目录符号链接同样仅解除链接本身，绝不递归外部目标。
+        let tree = tmp.path().join("install_tree");
+        fs::create_dir_all(tree.join("sub")).expect("create tree");
+        fs::write(tree.join("sub/normal.txt"), b"bye").expect("write normal file");
+        symlink(&external_dir, tree.join("sub/nested_link")).expect("create nested dir symlink");
+
+        adapter
+            .remove_dir_all(&tree)
+            .expect("remove_dir_all should remove tree safely");
+        assert!(fs::symlink_metadata(&tree).is_err());
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel must survive nested symlink removal"),
+            b"KEEP_ME"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_shortcuts_replaces_symlink_desktop_and_isolated_lnk_without_following() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let victim = tmp.path().join("victim_secret.txt");
+        fs::write(&victim, b"ORIGINAL_SECRET").expect("write victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).expect("chmod victim 0600");
+
+        // 1. XDG 桌面集成模式：.desktop 被替换为符号链接时，probe 报 Drifted，覆写后替换为普通文件且绝不触碰目标内容或权限。
+        let home = tmp.path().join("home");
+        let desktop_dir = home.join("Desktop");
+        fs::create_dir_all(&desktop_dir).expect("create desktop dir");
+
+        let xdg_adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state_xdg"))
+            .with_desktop_integration(true)
+            .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
+            .with_env_override("XDG_CONFIG_HOME", None)
+            .with_env_override("PATH", Some(String::new()));
+
+        let mut desktop_req = sample_shortcut_request();
+        desktop_req.location = ShortcutLocation::Desktop;
+        desktop_req.scope = InstallScope::PerUser;
+
+        let expected_desktop = xdg_adapter.expected_shortcut_paths(&desktop_req)[0].clone();
+        symlink(&victim, &expected_desktop).expect("plant symlink at .desktop");
+
+        assert_eq!(
+            xdg_adapter
+                .probe_shortcut(&desktop_req)
+                .expect("probe symlinked .desktop"),
+            ProbeStatus::Drifted
+        );
+        let created = xdg_adapter
+            .create_shortcuts(&desktop_req)
+            .expect("overwrite symlinked .desktop safely");
+        assert_eq!(created, vec![expected_desktop.clone()]);
+
+        let desktop_meta = fs::symlink_metadata(&expected_desktop).expect("stat replaced .desktop");
+        assert!(
+            !desktop_meta.file_type().is_symlink() && desktop_meta.file_type().is_file(),
+            ".desktop must be replaced with a regular file"
+        );
+        assert_eq!(desktop_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            xdg_adapter
+                .probe_shortcut(&desktop_req)
+                .expect("probe repaired .desktop"),
+            ProbeStatus::Present
+        );
+
+        // 外部目标文件内容与 0600 权限均完全未被改动。
+        assert_eq!(fs::read(&victim).expect("read victim"), b"ORIGINAL_SECRET");
+        assert_eq!(
+            fs::symlink_metadata(&victim)
+                .expect("stat victim")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 2. 隔离态模式：.lnk 被替换为符号链接时，同样原子替换为普通文件且绝不触碰目标。
+        let iso_adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state_iso"));
+        let iso_req = sample_shortcut_request();
+        let expected_lnk = iso_adapter.expected_shortcut_paths(&iso_req)[0].clone();
+        fs::create_dir_all(expected_lnk.parent().expect("lnk parent")).expect("create lnk dir");
+        symlink(&victim, &expected_lnk).expect("plant symlink at isolated .lnk");
+
+        assert_eq!(
+            iso_adapter
+                .probe_shortcut(&iso_req)
+                .expect("probe symlinked .lnk"),
+            ProbeStatus::Drifted
+        );
+        iso_adapter
+            .create_shortcuts(&iso_req)
+            .expect("overwrite symlinked isolated .lnk safely");
+        let lnk_meta = fs::symlink_metadata(&expected_lnk).expect("stat replaced .lnk");
+        assert!(!lnk_meta.file_type().is_symlink() && lnk_meta.file_type().is_file());
+        assert_eq!(
+            iso_adapter
+                .probe_shortcut(&iso_req)
+                .expect("probe repaired .lnk"),
+            ProbeStatus::Present
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim after iso"),
+            b"ORIGINAL_SECRET"
         );
     }
 }
