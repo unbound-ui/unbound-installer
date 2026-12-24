@@ -215,11 +215,21 @@ fn default_theme() -> String {
     String::from("system")
 }
 
-/// 校验相对路径安全，禁止绝对路径或 `..` 目录穿越。
-fn validate_safe_relative(field: &str, value: &str) -> Result<(), ConfigError> {
+/// 校验相对路径安全，跨平台禁止绝对路径、盘符/冒号前缀、控制字符或 `..` 目录穿越。
+pub(crate) fn validate_safe_relative(field: &str, value: &str) -> Result<(), ConfigError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ConfigError::Invalid(format!("`{field}` cannot be empty")));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ConfigError::Invalid(format!(
+            "`{field}` contains forbidden control characters"
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(ConfigError::Invalid(format!(
+            "`{field}` must be a relative path, not absolute: `{trimmed}`"
+        )));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
@@ -234,6 +244,21 @@ fn validate_safe_relative(field: &str, value: &str) -> Result<(), ConfigError> {
         ) {
             return Err(ConfigError::Invalid(format!(
                 "`{field}` contains illegal path component: `{trimmed}`"
+            )));
+        }
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".."
+            || segment.bytes().all(|b| b == b'.')
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || segment.contains(':')
+        {
+            return Err(ConfigError::Invalid(format!(
+                "`{field}` contains illegal path segment `{segment}`: `{trimmed}`"
             )));
         }
     }
@@ -272,8 +297,11 @@ impl LauncherConfig {
                 self.schema_version, LAUNCHER_CONFIG_SCHEMA_VERSION
             )));
         }
-        if self.app.id.trim().is_empty() {
-            return Err(ConfigError::Invalid("`app.id` cannot be empty".to_owned()));
+        let app_id = self.app.id.trim();
+        if app_id.is_empty() || app_id.bytes().all(|b| b == b'.') {
+            return Err(ConfigError::Invalid(
+                "`app.id` cannot be empty or dots-only".to_owned(),
+            ));
         }
         if self.app.name.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -287,12 +315,11 @@ impl LauncherConfig {
         {
             validate_safe_relative("app.working_dir", wd)?;
         }
-        if self.launcher_update.enabled {
-            validate_safe_relative(
-                "launcher_update.updater_helper",
-                &self.launcher_update.updater_helper,
-            )?;
-        }
+        // `build_game_update_request` 始终会拼接 `updater_helper`，因此无条件校验其相对路径安全性。
+        validate_safe_relative(
+            "launcher_update.updater_helper",
+            &self.launcher_update.updater_helper,
+        )?;
         Ok(())
     }
 
@@ -388,5 +415,45 @@ github_repo = "a/b"
         .unwrap();
 
         assert!(LauncherConfig::from_file(&cfg_path).is_err());
+    }
+
+    #[test]
+    fn rejects_cross_platform_backslash_drive_control_and_dot_id() {
+        let cases = [
+            (
+                "dev.test",
+                r"game\..\..\evil.exe",
+                "unbound-updater-helper.exe",
+            ),
+            (
+                "dev.test",
+                r"C:\Windows\System32\cmd.exe",
+                "unbound-updater-helper.exe",
+            ),
+            (
+                "dev.test",
+                "game/app.exe:stream",
+                "unbound-updater-helper.exe",
+            ),
+            (
+                "dev.test",
+                "game/app\u{0007}.exe",
+                "unbound-updater-helper.exe",
+            ),
+            ("dev.test", "game/app.exe", r"..\evil-helper.exe"),
+            ("..", "game/app.exe", "unbound-updater-helper.exe"),
+        ];
+        for (app_id, exe, helper) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("launcher.toml");
+            let content = format!(
+                "schema_version = 1\n[app]\nid = {app_id:?}\nname = \"Test\"\nexecutable = {exe:?}\n[game_update]\ngithub_repo = \"a/b\"\n[launcher_update]\nenabled = false\nupdater_helper = {helper:?}\n"
+            );
+            fs::write(&cfg_path, content).unwrap();
+            assert!(
+                LauncherConfig::from_file(&cfg_path).is_err(),
+                "expected config error for app_id={app_id:?}, exe={exe:?}, helper={helper:?}"
+            );
+        }
     }
 }

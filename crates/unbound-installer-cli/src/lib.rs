@@ -321,6 +321,11 @@ fn run_sign_hook(hook_cmd: &str, output_path: &Path) -> Result<()> {
             "sign-hook command must not be empty".to_owned(),
         ));
     }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(InstallerError::InvalidArguments(
+            "sign-hook command must not contain NUL or newline characters".to_owned(),
+        ));
+    }
 
     #[cfg(unix)]
     let output = Command::new("sh")
@@ -612,5 +617,19 @@ mod tests {
             .expect("safe special name should render valid TOML");
         let manifest = super::InstallerManifest::from_toml_str(&toml).expect("parse escaped toml");
         assert_eq!(manifest.app.name, safe_special);
+    }
+
+    #[test]
+    fn run_sign_hook_rejects_newline_and_nul_characters() {
+        let tmp = TempDir::new().expect("tempdir");
+        let pkg = tmp.path().join("demo.upkg");
+        for bad in ["echo ok\necho evil", "echo ok\recho evil", "echo ok\0evil"] {
+            let err = super::run_sign_hook(bad, &pkg)
+                .expect_err("newline/NUL in sign-hook must be rejected");
+            assert!(
+                matches!(err, InstallerError::InvalidArguments(_)),
+                "expected InvalidArguments for {bad:?}, got: {err}"
+            );
+        }
     }
 }

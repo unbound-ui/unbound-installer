@@ -612,17 +612,17 @@ impl<R: Read> Read for LimitedDecompressReader<R> {
 
 /// 逐段检查 `dest_dir` 下通往 `rel_path` 的所有已存在路径段，严禁穿越或覆盖符号链接与 Windows Reparse Point。
 fn ensure_no_symlink_components(dest_dir: &Path, rel_path: &Path, expect_dir: bool) -> Result<()> {
-    let segments: Vec<_> = rel_path
+    let mut segments = rel_path
         .components()
         .filter_map(|comp| match comp {
             Component::Normal(seg) => Some(seg),
             _ => None,
         })
-        .collect();
+        .peekable();
     let mut current = dest_dir.to_path_buf();
-    for (idx, seg) in segments.iter().enumerate() {
+    while let Some(seg) = segments.next() {
         current.push(seg);
-        let is_last = idx + 1 == segments.len();
+        let is_last = segments.peek().is_none();
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if metadata_is_symlink_or_reparse_point(&meta) {
