@@ -10,9 +10,14 @@ pub mod runner;
 #[cfg(feature = "gui")]
 pub mod ui;
 
+#[cfg(feature = "gui")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+#[cfg(feature = "gui")]
+use unbound_app::crash::{CrashPreset, CrashRuntime};
 
 use config::LauncherConfig;
 use runner::{
@@ -57,6 +62,70 @@ impl CliArgs {
     }
 }
 
+/// 启动器统一崩溃报告议题链接。
+#[cfg(feature = "gui")]
+const LAUNCHER_ISSUE_URL: &str = "https://github.com/unbound-ui/unbound-installer/issues";
+
+/// 解析薄启动器显式本地崩溃日志目录（遵守 ADR-0062，避免写入可能只读的 `install_dir`）。
+#[cfg(feature = "gui")]
+#[must_use]
+pub fn resolve_launcher_crash_dir() -> PathBuf {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let temp_dir = std::env::temp_dir();
+
+    resolve_launcher_crash_dir_from(
+        local_app_data.as_deref(),
+        xdg_state_home.as_deref(),
+        home_dir.as_deref(),
+        &temp_dir,
+    )
+}
+
+/// 纯函数版本的薄启动器崩溃目录解析（便于确定性单元测试）。
+#[cfg(feature = "gui")]
+fn resolve_launcher_crash_dir_from(
+    local_app_data: Option<&Path>,
+    xdg_state_home: Option<&Path>,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if let Some(local) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
+        return local.join("unbound-launcher").join("crashes");
+    }
+    if let Some(xdg) = xdg_state_home.filter(|p| !p.as_os_str().is_empty()) {
+        return xdg.join("unbound-launcher").join("crashes");
+    }
+    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return home
+            .join(".local")
+            .join("state")
+            .join("unbound-launcher")
+            .join("crashes");
+    }
+    temp_dir.join("unbound-launcher").join("crashes")
+}
+
+/// 以静默工具预设（[`CrashPreset::SilentTool`]）初始化薄启动器崩溃运行时。
+#[cfg(feature = "gui")]
+#[must_use]
+pub fn install_launcher_crash_runtime(crash_dir: PathBuf) -> CrashRuntime {
+    let _ = std::fs::create_dir_all(&crash_dir);
+    CrashRuntime::builder("unbound-launcher", crash_dir)
+        .app_version(LAUNCHER_VERSION)
+        .preset(CrashPreset::SilentTool)
+        .file_prefix("unbound-launcher-crash")
+        .issue_url(LAUNCHER_ISSUE_URL)
+        .install()
+}
+
 /// 启动器统一执行入口。
 pub fn run_from_env() -> ExitCode {
     let cli = match CliArgs::parse_from_env() {
@@ -70,6 +139,10 @@ pub fn run_from_env() -> ExitCode {
         println!("unbound-launcher {LAUNCHER_VERSION}");
         return ExitCode::SUCCESS;
     }
+
+    // 尽早安装静默工具崩溃运行时并持有至退出（仅在启用默认 gui 特性时编译，保持 --no-default-features 极简零 UI 依赖）。
+    #[cfg(feature = "gui")]
+    let _crash_runtime = install_launcher_crash_runtime(resolve_launcher_crash_dir());
 
     let current_exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -239,5 +312,62 @@ pub fn run_from_env() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod crash_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_crash_dir_obeys_explicit_state_hierarchy() {
+        let temp = PathBuf::from("/tmp/launcher-fallback");
+
+        let from_local = resolve_launcher_crash_dir_from(
+            Some(Path::new("C:/Users/Bob/AppData/Local")),
+            Some(Path::new("/home/bob/.state")),
+            Some(Path::new("/home/bob")),
+            &temp,
+        );
+        assert_eq!(
+            from_local,
+            PathBuf::from("C:/Users/Bob/AppData/Local/unbound-launcher/crashes")
+        );
+
+        let from_xdg = resolve_launcher_crash_dir_from(
+            None,
+            Some(Path::new("/home/bob/.state")),
+            Some(Path::new("/home/bob")),
+            &temp,
+        );
+        assert_eq!(
+            from_xdg,
+            PathBuf::from("/home/bob/.state/unbound-launcher/crashes")
+        );
+
+        let from_home =
+            resolve_launcher_crash_dir_from(None, None, Some(Path::new("/home/bob")), &temp);
+        assert_eq!(
+            from_home,
+            PathBuf::from("/home/bob/.local/state/unbound-launcher/crashes")
+        );
+
+        let from_temp = resolve_launcher_crash_dir_from(None, None, None, &temp);
+        assert_eq!(
+            from_temp,
+            PathBuf::from("/tmp/launcher-fallback/unbound-launcher/crashes")
+        );
+    }
+
+    #[test]
+    fn launcher_crash_runtime_installs_silently_with_explicit_dir() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let explicit_dir = dir.path().join("launcher-crashes");
+
+        let runtime = install_launcher_crash_runtime(explicit_dir.clone());
+        assert_eq!(runtime.preset(), CrashPreset::SilentTool);
+        assert!(explicit_dir.is_dir());
+        assert!(runtime.store().is_some());
+        assert!(runtime.guard_status().is_active());
     }
 }

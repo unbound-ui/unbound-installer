@@ -86,10 +86,13 @@ debug = 0
 opt-level = 3
 debug = 0
 
+# 保留函数符号表与行号表（Windows 生成紧凑 PDB、Linux 剥离 DWARF 调试段但保留 .symtab），在控制安装包体积的同时支持崩溃回溯定位；显式 panic = "unwind" 确保 CrashRuntime 捕获 panic。
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+debug = "line-tables-only"
+strip = "debuginfo"
+panic = "unwind"
 
 [profile.test]
 debug = "line-tables-only"

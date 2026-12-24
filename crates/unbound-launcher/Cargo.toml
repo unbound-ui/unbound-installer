@@ -27,12 +27,12 @@ toml.workspace = true
 thiserror.workspace = true
 unbound-updater.workspace = true
 unbound-updater-core.workspace = true
-unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
-unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
-unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
-unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
-unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
-unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f2f161d65ac9cd619bed4654f19fc5afa3a895f6", optional = true }
+unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
+unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
+unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
+unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
+unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "7b6f5e01ce605d924cfaf967682ac3ce3800191e", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

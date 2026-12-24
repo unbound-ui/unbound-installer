@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod view_model;
 pub mod visual_scene;
 
+pub use unbound_app::crash;
 pub use unbound_app::splash::SplashConfig;
 
 pub use crate::app::{
