@@ -565,22 +565,135 @@ pub trait SystemAdapter: Send + Sync {
     }
 }
 
-/// 判断候选路径是否位于任意排除子树之下（Windows 下忽略 ASCII 大小写与分隔符差异）。
-#[must_use]
-pub fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
-        let trimmed = s.trim_end_matches('/');
-        if cfg!(windows) {
-            trimmed.to_ascii_lowercase()
+/// 对路径字符串执行跨平台词法规范化：统一 `/` 分隔符、折叠冗余斜杠并消解 `.` 与 `..` 段，
+/// 防止利用 `..` 或重复斜杠绕过安全根目录与子树包含判定。
+pub(crate) fn normalize_lexical_path_str(raw: &str, lowercase: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let text = if lowercase {
+        replaced.to_ascii_lowercase()
+    } else {
+        replaced
+    };
+
+    enum RootKind {
+        None,
+        Posix,
+        DriveRooted(String),
+        DriveRelative(String),
+        Unc(String),
+    }
+
+    let (root, rest) = if let Some(after_unc) = text.strip_prefix("//") {
+        // 三个及以上前导斜杠属于 POSIX 根目录（如 `///etc`），双斜杠后接主机名才视为 UNC 路径。
+        if after_unc.starts_with('/') {
+            (RootKind::Posix, after_unc)
         } else {
-            trimmed.to_owned()
+            let mut parts = after_unc.split('/').filter(|seg| !seg.is_empty());
+            match (parts.next(), parts.next()) {
+                (Some(server), Some(share)) => {
+                    let prefix = format!("//{server}/{share}");
+                    let server_pos = after_unc.find(server).unwrap_or(0);
+                    let after_server = &after_unc[server_pos + server.len()..];
+                    let trimmed_after_server = after_server.trim_start_matches('/');
+                    let tail = trimmed_after_server.strip_prefix(share).unwrap_or("");
+                    (RootKind::Unc(prefix), tail)
+                }
+                (Some(server), None) => (RootKind::Unc(format!("//{server}")), ""),
+                _ => (RootKind::Posix, ""),
+            }
+        }
+    } else if text.starts_with('/') {
+        (RootKind::Posix, text.as_str())
+    } else {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = text[..2].to_owned();
+            let after_drive = &text[2..];
+            if after_drive.starts_with('/') {
+                (RootKind::DriveRooted(drive), after_drive)
+            } else {
+                (RootKind::DriveRelative(drive), after_drive)
+            }
+        } else {
+            (RootKind::None, text.as_str())
         }
     };
-    let c = norm(candidate);
-    let r = norm(root);
+
+    let is_rooted = matches!(
+        root,
+        RootKind::Posix | RootKind::DriveRooted(_) | RootKind::Unc(_)
+    );
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = stack.last()
+                && *last != ".."
+            {
+                stack.pop();
+            } else if !is_rooted {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    match root {
+        RootKind::Posix => {
+            if stack.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", stack.join("/"))
+            }
+        }
+        RootKind::DriveRooted(drive) => {
+            if stack.is_empty() {
+                drive
+            } else {
+                format!("{drive}/{}", stack.join("/"))
+            }
+        }
+        RootKind::DriveRelative(drive) => {
+            if stack.is_empty() {
+                drive
+            } else {
+                format!("{drive}{}", stack.join("/"))
+            }
+        }
+        RootKind::Unc(prefix) => {
+            if stack.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}/{}", stack.join("/"))
+            }
+        }
+        RootKind::None => stack.join("/"),
+    }
+}
+
+/// 对 `Path` 执行跨平台词法规范化。
+pub(crate) fn normalize_lexical_path(path: &Path, lowercase: bool) -> String {
+    normalize_lexical_path_str(&path.to_string_lossy(), lowercase)
+}
+
+/// 判断候选路径是否位于任意排除子树之下（词法消解 `.` / `..` 并在 Windows 下忽略 ASCII 大小写与分隔符差异）。
+#[must_use]
+pub fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    let c = normalize_lexical_path(candidate, cfg!(windows));
+    let r = normalize_lexical_path(root, cfg!(windows));
     if r.is_empty() {
         return false;
+    }
+    if r == "/" {
+        return c == "/" || (c.starts_with('/') && !c.starts_with("//"));
     }
     c == r || c.starts_with(&format!("{r}/"))
 }

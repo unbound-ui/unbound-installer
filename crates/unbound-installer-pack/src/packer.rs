@@ -1,8 +1,9 @@
 //! `UPKG` 单文件自解压安装包打包器实现。
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -219,7 +220,9 @@ impl UpkgPacker {
             fs::create_dir_all(parent)?;
         }
 
-        let out_file = File::create(output_path)?;
+        // 先独占写入同目录临时文件并由 RAII 守卫兜底清理，完整刷盘后再原子重命名至 output_path。
+        let (temp_output_path, out_file) = create_unique_temp_output_file(output_path)?;
+        let mut temp_guard = TempOutputGuard::new(temp_output_path.clone());
         let mut writer = BufWriter::new(out_file);
 
         // 1. 写入前置 Stub 字节。
@@ -285,8 +288,11 @@ impl UpkgPacker {
         #[cfg(unix)]
         if stub_bytes > 0 {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(output_path, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&temp_output_path, fs::Permissions::from_mode(0o755))?;
         }
+
+        fs::rename(&temp_output_path, output_path)?;
+        temp_guard.commit();
 
         let total_bytes = stub_bytes
             .checked_add(manifest_len)
@@ -412,4 +418,75 @@ impl<W: Write> Write for HashingCountingWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// 打包临时文件命名序号计数器（保障同进程并发打包命名唯一）。
+static PACK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 打包输出临时文件创建的最大冲突重试次数。
+const MAX_PACK_TEMP_ATTEMPTS: u64 = 10_000;
+
+/// 打包临时文件的 RAII 清理守卫，失败或提前返回时自动删除半成品临时文件。
+struct TempOutputGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl TempOutputGuard {
+    /// 绑定指定临时输出文件路径。
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    /// 标记临时文件已原子重命名为最终产物，退出作用域时无需清理。
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 在 `output_path` 同目录下以 `create_new(true)` 独占创建临时打包输出文件。
+fn create_unique_temp_output_file(output_path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("package");
+    let pid = std::process::id();
+
+    for _ in 0..MAX_PACK_TEMP_ATTEMPTS {
+        let seq = PACK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{base_name}.unbound-pack-{pid}-{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary pack output file in '{}' after {} attempts",
+            parent.display(),
+            MAX_PACK_TEMP_ATTEMPTS
+        ),
+    ))
 }

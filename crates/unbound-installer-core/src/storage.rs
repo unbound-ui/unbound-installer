@@ -231,6 +231,18 @@ pub fn validate_storage_path_spec(spec: &StoragePathSpec) -> Result<()> {
             "storage_paths entry path must not be empty".to_owned(),
         ));
     }
+    if trimmed.contains('\0') {
+        return Err(InstallerError::ManifestValidation(format!(
+            "storage_paths entry '{}' contains null byte",
+            spec.path
+        )));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(InstallerError::ManifestValidation(format!(
+            "storage_paths entry '{}' must not contain parent traversal '..'",
+            spec.path
+        )));
+    }
 
     if let Some(glob) = &spec.match_glob {
         validate_match_glob(glob)?;
@@ -272,16 +284,27 @@ pub fn validate_match_glob(glob: &str) -> Result<()> {
     Ok(())
 }
 
-/// 判断通配符是否为定向受限模式（拒绝 `*`、`*.*`、`**` 等会清空整个目录的宽泛通配符）。
+/// 判断通配符是否为定向受限模式（拒绝路径分隔符、`..` 以及仅由 `*`/`?`/`.` 构成的宽泛通配符）。
 #[must_use]
 pub fn is_scoped_match_glob(glob: &str) -> bool {
     let trimmed = glob.trim();
-    !trimmed.is_empty() && !matches!(trimmed, "*" | "**" | "*.*" | "?")
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed.chars().any(|ch| !matches!(ch, '*' | '?' | '.'))
 }
 
 /// 判断展开后的路径是否允许作为整目录删除或空父目录回收目标。
 #[must_use]
 pub fn is_safe_cleanup_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
+    if path.to_string_lossy().contains('\0') {
+        return false;
+    }
     let norm = normalize_for_guard(path);
     if norm.is_empty() || is_protected_root_normalized(&norm) {
         return false;
@@ -544,23 +567,14 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-/// 将路径统一规范化为小写正斜杠形式（去除末尾斜杠），用于安全根与共享目录匹配。
+/// 将路径统一词法规范化为小写正斜杠形式（消解 `.`/`..` 与冗余斜杠），用于安全根与共享目录匹配。
 fn normalize_for_guard(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() && raw.trim().starts_with('/') {
-        return "/".to_owned();
-    }
-    trimmed.to_ascii_lowercase()
+    crate::traits::normalize_lexical_path(path, true)
 }
 
 /// 静态检测模板字符串是否直接指向受保护的系统/用户根目录。
 fn is_protected_root_template(template: &str) -> bool {
-    let norm = template
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
+    let norm = crate::traits::normalize_lexical_path_str(template, true);
     if norm.is_empty() || is_protected_root_normalized(&norm) {
         return true;
     }
@@ -641,11 +655,7 @@ fn is_protected_root_normalized(norm: &str) -> bool {
 
 /// 静态检测模板是否指向跨应用共享命名空间目录。
 fn is_shared_namespace_template(template: &str) -> bool {
-    let norm = template
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
+    let norm = crate::traits::normalize_lexical_path_str(template, true);
     is_shared_namespace_normalized(&norm)
 }
 
