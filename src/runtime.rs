@@ -23,6 +23,8 @@ use unbound_installer_core::{
 use unbound_installer_core::{FnProgressSink, InstallStage};
 use unbound_installer_pack::{UpkgPayloadSource, has_embedded_payload};
 #[cfg(feature = "gui")]
+use unbound_installer_ui::crash::{CrashPreset, CrashRuntime};
+#[cfg(feature = "gui")]
 use unbound_installer_ui::{
     DefaultDirResolverFn, GuiLaunchConfig, InstallWorkerFn, LaunchAppFn, SplashConfig,
     UninstallSizeScannerFn, WizardExtension, WorkerCompletion, run_installer_gui,
@@ -32,6 +34,118 @@ use unbound_installer_win::{attach_parent_console, default_system_adapter};
 
 /// 维护模式临时文件与会话目录的进程内递增序号（防同毫秒碰撞）。
 static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 安装器统一崩溃报告议题链接。
+#[cfg(feature = "gui")]
+const INSTALLER_ISSUE_URL: &str = "https://github.com/unbound-ui/unbound-installer/issues";
+
+/// 按命令行运行模式选择安装器崩溃运行时预设：
+/// 静默/CLI/产物维护/孤儿清理等无交互场景使用 [`CrashPreset::SilentTool`]，
+/// 其余图形向导场景使用 [`CrashPreset::DesktopApp`]。
+#[cfg(feature = "gui")]
+#[must_use]
+pub fn select_installer_crash_preset(args: &RuntimeCliArgs) -> CrashPreset {
+    if args.silent
+        || args.help
+        || args.version
+        || args.artifacts.is_some()
+        || args.cleanup_orphan.is_some()
+    {
+        CrashPreset::SilentTool
+    } else {
+        CrashPreset::DesktopApp
+    }
+}
+
+/// 解析安装器显式本地崩溃日志目录（遵守 ADR-0062，不依赖隐式全局默认路径）。
+///
+/// 优先级：
+/// 1. 若用户显式指定 `--log <path>`，则落在日志同级目录下的 `crashes/` 子目录；
+/// 2. Windows 使用 `%LOCALAPPDATA%/unbound-installer/crashes`；
+/// 3. Unix 优先使用 `$XDG_STATE_HOME/unbound-installer/crashes`，其次 `$HOME/.local/state/unbound-installer/crashes`；
+/// 4. 兜底回落至系统临时目录下的 `unbound-installer/crashes`。
+#[cfg(feature = "gui")]
+#[must_use]
+pub fn resolve_installer_crash_dir(args: &RuntimeCliArgs) -> PathBuf {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let temp_dir = std::env::temp_dir();
+
+    resolve_installer_crash_dir_from(
+        args.log.as_deref(),
+        local_app_data.as_deref(),
+        xdg_state_home.as_deref(),
+        home_dir.as_deref(),
+        &temp_dir,
+    )
+}
+
+/// 纯函数版本的安装器崩溃目录解析（便于跨平台确定性单元测试，不触碰真实环境变量）。
+#[cfg(feature = "gui")]
+fn resolve_installer_crash_dir_from(
+    log_path: Option<&Path>,
+    local_app_data: Option<&Path>,
+    xdg_state_home: Option<&Path>,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if let Some(log) = log_path {
+        let base = log
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return base.join("crashes");
+    }
+
+    if let Some(local) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
+        return local.join("unbound-installer").join("crashes");
+    }
+
+    if let Some(xdg) = xdg_state_home.filter(|p| !p.as_os_str().is_empty()) {
+        return xdg.join("unbound-installer").join("crashes");
+    }
+
+    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return home
+            .join(".local")
+            .join("state")
+            .join("unbound-installer")
+            .join("crashes");
+    }
+
+    temp_dir.join("unbound-installer").join("crashes")
+}
+
+/// 按命令行参数与显式崩溃目录安装并启动双平台统一 [`CrashRuntime`]。
+///
+/// 对 `--help` / `--version` 等只读速返路径采用 [`CrashRuntime::memory_only`]，确保零磁盘副作用；
+/// 其余路径预先创建显式目录以保证 Linux 异步信号安全写盘可直接落盘。
+#[cfg(feature = "gui")]
+#[must_use]
+pub fn install_installer_crash_runtime(args: &RuntimeCliArgs, crash_dir: PathBuf) -> CrashRuntime {
+    if args.help || args.version {
+        return CrashRuntime::memory_only("unbound-installer")
+            .app_version(env!("CARGO_PKG_VERSION"))
+            .preset(CrashPreset::SilentTool)
+            .install();
+    }
+
+    let _ = fs::create_dir_all(&crash_dir);
+    let preset = select_installer_crash_preset(args);
+    CrashRuntime::builder("unbound-installer", crash_dir)
+        .app_version(env!("CARGO_PKG_VERSION"))
+        .preset(preset)
+        .file_prefix("unbound-installer-crash")
+        .issue_url(INSTALLER_ISSUE_URL)
+        .install()
+}
 
 /// 传递给 L3 完全自定义 GUI 运行器的已解析上下文。
 pub struct RuntimeLaunchContext {
@@ -169,6 +283,11 @@ impl InstallerRuntime {
         if args.silent || args.help || args.version || args.artifacts.is_some() {
             attach_parent_console();
         }
+
+        // 在进入任何实际安装/GUI 逻辑前尽早接入双平台统一崩溃运行时，并持有至进程退出。
+        #[cfg(feature = "gui")]
+        let _crash_runtime =
+            install_installer_crash_runtime(&args, resolve_installer_crash_dir(&args));
 
         let sys: Arc<dyn SystemAdapter> = Arc::from(default_system_adapter());
         self.run_with_adapter(&args, sys)
@@ -3056,5 +3175,123 @@ mod tests {
             .expect_err("nested ancestor symlink must be rejected");
         assert!(matches!(err_nested, InstallerError::InvalidArguments(_)));
         assert!(mock.shortcuts().is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod crash_tests {
+    use super::*;
+
+    #[test]
+    fn crash_preset_selection_matches_interactive_and_silent_modes() {
+        let gui_args = RuntimeCliArgs::default();
+        assert_eq!(
+            select_installer_crash_preset(&gui_args),
+            CrashPreset::DesktopApp
+        );
+
+        let silent_args = RuntimeCliArgs::parse_args(["--silent"]).expect("parse --silent");
+        assert_eq!(
+            select_installer_crash_preset(&silent_args),
+            CrashPreset::SilentTool
+        );
+
+        let artifacts_args =
+            RuntimeCliArgs::parse_args(["artifacts", "query"]).expect("parse artifacts query");
+        assert_eq!(
+            select_installer_crash_preset(&artifacts_args),
+            CrashPreset::SilentTool
+        );
+
+        let help_args = RuntimeCliArgs::parse_args(["--help"]).expect("parse --help");
+        assert_eq!(
+            select_installer_crash_preset(&help_args),
+            CrashPreset::SilentTool
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn crash_dir_resolution_obeys_explicit_priority_order() {
+        let temp = PathBuf::from("/tmp/fallback");
+
+        // 1. --log 优先派生同级 crashes 子目录。
+        let from_log = resolve_installer_crash_dir_from(
+            Some(Path::new("/var/log/installer/run.log")),
+            Some(Path::new("C:/Users/Alice/AppData/Local")),
+            Some(Path::new("/home/alice/.state")),
+            Some(Path::new("/home/alice")),
+            &temp,
+        );
+        assert_eq!(from_log, PathBuf::from("/var/log/installer/crashes"));
+
+        // 2. Windows LOCALAPPDATA 显式目录。
+        let from_local_app_data = resolve_installer_crash_dir_from(
+            None,
+            Some(Path::new("C:/Users/Alice/AppData/Local")),
+            None,
+            None,
+            &temp,
+        );
+        assert_eq!(
+            from_local_app_data,
+            PathBuf::from("C:/Users/Alice/AppData/Local/unbound-installer/crashes")
+        );
+
+        // 3. Unix XDG_STATE_HOME 显式目录。
+        let from_xdg = resolve_installer_crash_dir_from(
+            None,
+            None,
+            Some(Path::new("/home/alice/.custom-state")),
+            Some(Path::new("/home/alice")),
+            &temp,
+        );
+        assert_eq!(
+            from_xdg,
+            PathBuf::from("/home/alice/.custom-state/unbound-installer/crashes")
+        );
+
+        // 4. Unix HOME/.local/state 显式目录。
+        let from_home = resolve_installer_crash_dir_from(
+            None,
+            None,
+            None,
+            Some(Path::new("/home/alice")),
+            &temp,
+        );
+        assert_eq!(
+            from_home,
+            PathBuf::from("/home/alice/.local/state/unbound-installer/crashes")
+        );
+
+        // 5. 兜底回落至 temp_dir。
+        let from_temp = resolve_installer_crash_dir_from(None, None, None, None, &temp);
+        assert_eq!(
+            from_temp,
+            PathBuf::from("/tmp/fallback/unbound-installer/crashes")
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn install_crash_runtime_respects_explicit_dir_and_memory_only_contract() {
+        let dir = tempfile::tempdir().expect("create temp crash dir");
+        let explicit_dir = dir.path().join("nested").join("crashes");
+
+        // 静默模式安装：显式目录被创建，预设为 SilentTool，原生守卫激活，不 panic。
+        let silent_args = RuntimeCliArgs::parse_args(["--silent"]).expect("parse --silent");
+        let runtime = install_installer_crash_runtime(&silent_args, explicit_dir.clone());
+        assert_eq!(runtime.preset(), CrashPreset::SilentTool);
+        assert!(explicit_dir.is_dir());
+        assert!(runtime.store().is_some());
+        assert!(runtime.guard_status().is_active());
+        drop(runtime);
+
+        // --help 路径使用 memory_only，不触碰磁盘。
+        let untouched_dir = dir.path().join("should-not-exist");
+        let help_args = RuntimeCliArgs::parse_args(["--help"]).expect("parse --help");
+        let mem_runtime = install_installer_crash_runtime(&help_args, untouched_dir.clone());
+        assert!(mem_runtime.store().is_none());
+        assert!(!untouched_dir.exists());
     }
 }
