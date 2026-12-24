@@ -1,0 +1,16 @@
+[package]
+name = "unbound-updater-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin external updater helper binary powered by unbound-updater-core."
+
+[[bin]]
+name = "unbound-updater-helper"
+path = "src/main.rs"
+
+[dependencies]
+unbound-updater-core.workspace = true
+
+[lints]
+workspace = true
