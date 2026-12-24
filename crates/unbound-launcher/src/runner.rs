@@ -20,7 +20,7 @@ use unbound_updater_core::{
     cleanup_rollback_backups, parse_staged_manifest, sync_installer_receipt,
 };
 
-use crate::config::{LauncherConfig, parse_release_channel};
+use crate::config::{LauncherConfig, parse_release_channel, validate_safe_relative};
 
 /// 当前启动器内建版本号（由 `Cargo.toml` / 发版流水线注入）。
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -127,7 +127,7 @@ fn read_existing_receipt_files(install_dir: &Path) -> Vec<String> {
 /// 解析更新工作缓存目录（优先 `%LOCALAPPDATA%/<app.id>/updates`，回落到临时目录）。
 #[must_use]
 pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathBuf {
-    let safe_id: String = config
+    let raw_safe_id: String = config
         .app
         .id
         .chars()
@@ -139,15 +139,21 @@ pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathB
             }
         })
         .collect();
+    // 防止全点号 `app.id`（如 `.` / `..`）逃逸出缓存根目录。
+    let safe_id = if raw_safe_id.is_empty() || raw_safe_id.bytes().all(|b| b == b'.') {
+        "unbound-app"
+    } else {
+        raw_safe_id.as_str()
+    };
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
         && !local_app_data.is_empty()
     {
-        return PathBuf::from(local_app_data).join(&safe_id).join("updates");
+        return PathBuf::from(local_app_data).join(safe_id).join("updates");
     }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join(&safe_id).join("updates");
+        return PathBuf::from(xdg).join(safe_id).join("updates");
     }
     install_dir.join(".unbound-updates")
 }
@@ -416,10 +422,13 @@ pub fn apply_staged_game_update_in_place(
 
     let mut replacements = Vec::with_capacity(staged.entries.len());
     for entry in &staged.entries {
+        validate_safe_relative("staged.entry.relative_path", &entry.relative_path)?;
         let staged_path = Path::new(&entry.staged_path);
         let staged_full = if staged_path.is_absolute() {
             staged_path.to_path_buf()
         } else {
+            let staged_rel = entry.staged_path.to_string_lossy();
+            validate_safe_relative("staged.entry.staged_path", &staged_rel)?;
             report.handoff.staging_dir.join(staged_path)
         };
         replacements.push(FileReplacement {
@@ -429,11 +438,11 @@ pub fn apply_staged_game_update_in_place(
             executable: entry.executable,
         });
     }
-    let removals: Vec<PathBuf> = staged
-        .removed_files
-        .iter()
-        .map(|rel| game_dir.join(rel))
-        .collect();
+    let mut removals = Vec::with_capacity(staged.removed_files.len());
+    for rel in &staged.removed_files {
+        validate_safe_relative("staged.removed_files", rel)?;
+        removals.push(game_dir.join(rel));
+    }
 
     let updates_dir = resolve_updates_dir(install_dir, config).join("game");
     let rollback_dir =
@@ -679,5 +688,132 @@ mod tests {
         let files = read_existing_receipt_files(install_dir);
         assert!(files.contains(&"unbound-launcher.exe".to_owned()));
         assert!(files.contains(&"game/survivor-demo.exe".to_owned()));
+    }
+
+    #[test]
+    fn resolve_updates_dir_neutralizes_dot_traversal_app_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = LauncherConfig {
+            schema_version: 1,
+            app: crate::config::AppSection {
+                id: "..".to_owned(),
+                name: "Dots".to_owned(),
+                executable: "game/app.exe".to_owned(),
+                working_dir: None,
+                game_dir: "game".to_owned(),
+                fallback_version: "0.1.0".to_owned(),
+                args: Vec::new(),
+            },
+            game_update: crate::config::GameUpdateSection {
+                enabled: false,
+                github_repo: None,
+                channel: "stable".to_owned(),
+                target_platform: "windows-x64".to_owned(),
+                manifest_url_override: None,
+                asset_base_url: None,
+                ed25519_public_key_hex: None,
+                fast_check_timeout_ms: 3000,
+                auto_launch_when_up_to_date: true,
+            },
+            launcher_update: Default::default(),
+            ui: Default::default(),
+        };
+        let resolved = resolve_updates_dir(dir.path(), &cfg);
+        assert!(
+            !resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "updates dir must not contain parent traversal: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn in_place_game_update_rejects_traversal_in_staged_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path();
+        let game_dir = install_dir.join("game");
+        let staging_dir = install_dir.join(".staging-evil");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        let payload = b"evil";
+        fs::write(staging_dir.join("evil.exe"), payload).unwrap();
+        let staged_manifest_path = staging_dir.join("manifest.json");
+        let staged_manifest = StagedTransactionManifest {
+            schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+            target_version: "0.2.0".to_owned(),
+            entries: vec![StagedReplacementEntry {
+                relative_path: "../escape.exe".to_owned(),
+                staged_path: staging_dir.join("evil.exe"),
+                sha256: sha256_hex(payload),
+                executable: true,
+            }],
+            removed_files: Vec::new(),
+        };
+        staged_manifest
+            .write_to_path(&staged_manifest_path)
+            .unwrap();
+
+        let cfg = LauncherConfig {
+            schema_version: 1,
+            app: crate::config::AppSection {
+                id: "dev.unbound.test".to_owned(),
+                name: "Test".to_owned(),
+                executable: "game/app.exe".to_owned(),
+                working_dir: None,
+                game_dir: "game".to_owned(),
+                fallback_version: "0.1.0".to_owned(),
+                args: Vec::new(),
+            },
+            game_update: crate::config::GameUpdateSection {
+                enabled: false,
+                github_repo: None,
+                channel: "stable".to_owned(),
+                target_platform: "windows-x64".to_owned(),
+                manifest_url_override: None,
+                asset_base_url: None,
+                ed25519_public_key_hex: None,
+                fast_check_timeout_ms: 3000,
+                auto_launch_when_up_to_date: true,
+            },
+            launcher_update: Default::default(),
+            ui: Default::default(),
+        };
+        let report = StagedUpdateReport {
+            target_version: "0.2.0".to_owned(),
+            delta: UpdateDeltaMetrics {
+                download_bytes: payload.len() as u64,
+                full_package_bytes: payload.len() as u64,
+                saved_bytes: 0,
+                savings_ratio: 0.0,
+                skipped_components: 0,
+                is_incremental: true,
+            },
+            delta_applied_paths: vec![],
+            fallback_single_file_paths: vec![],
+            full_file_downloaded_paths: vec![],
+            skipped_count: 0,
+            staging_dir: staging_dir.clone(),
+            handoff: PendingUpdateHandoff {
+                schema_version: HANDOFF_SCHEMA_VERSION,
+                target_version: "0.2.0".to_owned(),
+                staging_dir,
+                staged_manifest_path,
+                target_dir: game_dir.clone(),
+                relaunch_exe: game_dir.join("app.exe"),
+                updater_binary: install_dir.join("unbound-updater-helper.exe"),
+                log_file: install_dir.join("updater.log"),
+                created_at_unix_secs: 1,
+                expires_at_unix_secs: 9_999_999_999,
+                requires_elevation: false,
+                skip_installer_version_sync: false,
+            },
+        };
+
+        let err = apply_staged_game_update_in_place(install_dir, &cfg, &report)
+            .expect_err("traversal in staged manifest must be rejected");
+        assert!(matches!(
+            err,
+            LauncherError::Config(_) | LauncherError::Update(_)
+        ));
     }
 }

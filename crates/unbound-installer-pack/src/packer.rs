@@ -114,22 +114,17 @@ impl UpkgPacker {
                 let mut stub_file = File::open(&staged_stub)?;
                 return self.pack_with_stub_reader(
                     &mut stub_file,
-                    &effective_manifest,
+                    effective_manifest,
                     source_root,
                     output_path,
                 );
             }
 
             let mut stub_file = File::open(stub)?;
-            self.pack_with_stub_reader(
-                &mut stub_file,
-                &effective_manifest,
-                source_root,
-                output_path,
-            )
+            self.pack_with_stub_reader(&mut stub_file, effective_manifest, source_root, output_path)
         } else {
             let mut cursor = io::Cursor::new(&[][..]);
-            self.pack_with_stub_reader(&mut cursor, &effective_manifest, source_root, output_path)
+            self.pack_with_stub_reader(&mut cursor, effective_manifest, source_root, output_path)
         }
     }
 
@@ -157,14 +152,14 @@ impl UpkgPacker {
             let mut stub_file = File::open(&staged_stub)?;
             return self.pack_with_stub_reader(
                 &mut stub_file,
-                &effective_manifest,
+                effective_manifest,
                 source_root,
                 output_path,
             );
         }
 
         let mut cursor = io::Cursor::new(stub_bytes);
-        self.pack_with_stub_reader(&mut cursor, &effective_manifest, source_root, output_path)
+        self.pack_with_stub_reader(&mut cursor, effective_manifest, source_root, output_path)
     }
 
     /// 若配置了含 PNG 字节的应用图标，则将其零解压内嵌到清单的 `theme.icon_png_base64`。
@@ -182,12 +177,12 @@ impl UpkgPacker {
     fn pack_with_stub_reader<R: io::Read>(
         &self,
         stub_reader: &mut R,
-        manifest: &InstallerManifest,
+        mut effective_manifest: InstallerManifest,
         source_root: &Path,
         output_path: &Path,
     ) -> Result<PackSummary> {
         // 打包前先严格校验清单合法性。
-        manifest.validate()?;
+        effective_manifest.validate()?;
 
         if !source_root.exists() || !source_root.is_dir() {
             return Err(InstallerError::PayloadError(format!(
@@ -202,7 +197,6 @@ impl UpkgPacker {
         entries.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
 
         // 对 size_bytes == 0 的组件按 payload_prefix 精确回填未压缩真实字节数。
-        let mut effective_manifest = manifest.clone();
         backfill_component_sizes(&mut effective_manifest, &entries)?;
 
         let manifest_toml = effective_manifest.to_toml_string()?;
@@ -384,11 +378,13 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<SourceFileEntry>)
                 ))
             })?;
             let clean = sanitize_archive_path(rel)?;
-            let archive_path = clean
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
+            let mut archive_path = String::with_capacity(clean.as_os_str().len());
+            for comp in clean.components() {
+                if !archive_path.is_empty() {
+                    archive_path.push('/');
+                }
+                archive_path.push_str(&comp.as_os_str().to_string_lossy());
+            }
             out.push(SourceFileEntry {
                 disk_path: path,
                 archive_path,

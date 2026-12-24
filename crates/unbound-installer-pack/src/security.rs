@@ -238,34 +238,13 @@ fn has_windows_drive_or_colon(segment: &str) -> bool {
     segment.contains(':')
 }
 
-/// 检查路径段是否命中 Windows 保留设备名（忽略大小写、扩展名及尾部空格/点）。
+/// 检查路径段是否命中 Windows 保留设备名（忽略大小写、扩展名及尾部空格/点，零堆分配）。
 fn is_windows_reserved_device_name(segment: &str) -> bool {
     let trimmed = segment.trim_end_matches([' ', '.']);
     let stem = trimmed.split('.').next().unwrap_or(trimmed);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
 }

@@ -26,6 +26,12 @@ const GRP_ICON_DIR_ENTRY_SIZE: usize = 14;
 /// 合法 PNG 包含 IHDR 宽高所需的最小字节数（8B 魔数 + 4B 长度 + 4B "IHDR" + 4B 宽 + 4B 高）。
 const MIN_PNG_IHDR_LEN: usize = 24;
 
+/// 图标文件读取体积上限（16 MiB），防止误传大文件或特殊文件导致 OOM。
+const MAX_ICON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// ICO 解码后所有帧累计拷贝字节上限（32 MiB），防范重叠帧放大攻击。
+const MAX_ICO_TOTAL_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
 /// 预处理完成的应用图标数据，同时面向 Windows PE 资源注入与 GUI 零解压加载。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedIcon {
@@ -62,7 +68,25 @@ pub fn is_pe_executable(bytes: &[u8]) -> bool {
 
 /// 从磁盘文件路径加载并预处理 `.png` 或 `.ico` 图标。
 pub fn load_icon_from_path(path: &Path) -> Result<PreparedIcon> {
-    let raw = fs::read(path)?;
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_ICON_FILE_BYTES {
+        return Err(InstallerError::InvalidArguments(format!(
+            "icon file '{}' exceeds maximum allowed size of {MAX_ICON_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut raw = Vec::new();
+    // 使用 take(MAX_ICON_FILE_BYTES + 1) 防止打开后文件增长导致 TOCTOU 内存耗尽。
+    file.take(MAX_ICON_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_ICON_FILE_BYTES {
+        return Err(InstallerError::InvalidArguments(format!(
+            "icon file '{}' exceeds maximum allowed size of {MAX_ICON_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     prepare_icon_bytes(&raw)
 }
 
@@ -169,17 +193,25 @@ pub fn parse_ico_frames(ico_bytes: &[u8]) -> Result<Vec<IcoFrame>> {
         )));
     }
 
-    let dir_end = ICO_HEADER_SIZE
-        .checked_add(usize::from(count) * ICO_DIR_ENTRY_SIZE)
+    let table_bytes = usize::from(count)
+        .checked_mul(ICO_DIR_ENTRY_SIZE)
         .ok_or_else(|| {
             InstallerError::InvalidArguments("ICO directory table size overflow".to_owned())
         })?;
+    let dir_end = ICO_HEADER_SIZE.checked_add(table_bytes).ok_or_else(|| {
+        InstallerError::InvalidArguments("ICO directory table size overflow".to_owned())
+    })?;
     if ico_bytes.len() < dir_end {
         return Err(InstallerError::InvalidArguments(
             "invalid ICO data: truncated ICONDIRENTRY table".to_owned(),
         ));
     }
 
+    let max_total_bytes = ico_bytes
+        .len()
+        .saturating_mul(2)
+        .min(MAX_ICO_TOTAL_FRAME_BYTES);
+    let mut total_frame_bytes: usize = 0;
     let mut frames = Vec::with_capacity(usize::from(count));
     for idx in 0..usize::from(count) {
         let base = ICO_HEADER_SIZE + idx * ICO_DIR_ENTRY_SIZE;
@@ -201,6 +233,14 @@ pub fn parse_ico_frames(ico_bytes: &[u8]) -> Result<Vec<IcoFrame>> {
             return Err(InstallerError::InvalidArguments(format!(
                 "invalid ICO frame {idx}: slice {image_offset}..{end} out of bounds (len {})",
                 ico_bytes.len()
+            )));
+        }
+        total_frame_bytes = total_frame_bytes.checked_add(bytes_in_res).ok_or_else(|| {
+            InstallerError::InvalidArguments("ICO total frame size overflow".to_owned())
+        })?;
+        if total_frame_bytes > max_total_bytes {
+            return Err(InstallerError::InvalidArguments(format!(
+                "ICO total frame payload ({total_frame_bytes} bytes) exceeds amplification limit ({max_total_bytes} bytes)"
             )));
         }
 
@@ -384,5 +424,35 @@ fn inject_pe_icon_windows(exe_path: &Path, frames: &[IcoFrame], group_dir: &[u8]
             let _ = unsafe { EndUpdateResourceW(handle, true) };
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ico_frames_rejects_overlapping_amplification_bomb() {
+        let payload_len = 256usize;
+        let count = 32u16;
+        let data_offset = (ICO_HEADER_SIZE + usize::from(count) * ICO_DIR_ENTRY_SIZE) as u32;
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            ico.push(16);
+            ico.push(16);
+            ico.push(0);
+            ico.push(0);
+            ico.extend_from_slice(&1u16.to_le_bytes());
+            ico.extend_from_slice(&32u16.to_le_bytes());
+            ico.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            ico.extend_from_slice(&data_offset.to_le_bytes());
+        }
+        ico.resize(ico.len() + payload_len, 0xAB);
+
+        let err = parse_ico_frames(&ico).expect_err("overlapping ICO frame bomb must be rejected");
+        assert!(matches!(err, InstallerError::InvalidArguments(_)));
     }
 }
