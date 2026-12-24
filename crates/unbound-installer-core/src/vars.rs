@@ -414,9 +414,12 @@ pub(crate) fn validate_default_dir_template(
     Ok(PathBuf::from(trimmed))
 }
 
-/// 判断路径是否包含控制字符或 Windows 保留非法字符（兼容 `C:` 盘符前缀）。
+/// 判断路径是否包含控制字符、Win32 设备命名空间前缀或 Windows 保留非法字符（兼容 `C:` 盘符前缀）。
 #[must_use]
 pub(crate) fn has_invalid_install_path_chars(raw: &str) -> bool {
+    if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
+        return true;
+    }
     let bytes = raw.as_bytes();
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let rest = if has_drive_prefix { &raw[2..] } else { raw };

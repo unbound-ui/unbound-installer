@@ -358,18 +358,26 @@ pub fn is_safe_cleanup_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
                 return false;
             }
             if var == "APPDATA"
-                && (norm == format!("{env_norm}/microsoft/windows/start menu")
-                    || norm == format!("{env_norm}/microsoft/windows/start menu/programs"))
+                && (matches_env_subpath(&norm, &env_norm, "/microsoft/windows/start menu")
+                    || matches_env_subpath(
+                        &norm,
+                        &env_norm,
+                        "/microsoft/windows/start menu/programs",
+                    ))
             {
                 return false;
             }
             if var == "PROGRAMDATA"
-                && (norm == format!("{env_norm}/microsoft/windows/start menu")
-                    || norm == format!("{env_norm}/microsoft/windows/start menu/programs"))
+                && (matches_env_subpath(&norm, &env_norm, "/microsoft/windows/start menu")
+                    || matches_env_subpath(
+                        &norm,
+                        &env_norm,
+                        "/microsoft/windows/start menu/programs",
+                    ))
             {
                 return false;
             }
-            if var == "PUBLIC" && norm == format!("{env_norm}/desktop") {
+            if var == "PUBLIC" && matches_env_subpath(&norm, &env_norm, "/desktop") {
                 return false;
             }
         }
@@ -538,6 +546,37 @@ pub fn merge_storage_paths(
 /// 判断文件名是否匹配简单通配符模式（支持 `*` 与 `?`，忽略 ASCII 大小写差异）。
 #[must_use]
 pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    // 绝大多数文件名与通配符为纯 ASCII，走零堆分配字节双指针快路径。
+    if pattern.is_ascii() && name.is_ascii() {
+        let p = pattern.as_bytes();
+        let s = name.as_bytes();
+        let (mut pi, mut si) = (0usize, 0usize);
+        let (mut star_idx, mut match_idx) = (None, 0usize);
+
+        while si < s.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&s[si])) {
+                pi += 1;
+                si += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_idx = Some(pi);
+                match_idx = si;
+                pi += 1;
+            } else if let Some(star) = star_idx {
+                pi = star + 1;
+                match_idx += 1;
+                si = match_idx;
+            } else {
+                return false;
+            }
+        }
+
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+
+        return pi == p.len();
+    }
+
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let s: Vec<char> = name.to_ascii_lowercase().chars().collect();
     let (mut pi, mut si) = (0usize, 0usize);
@@ -565,6 +604,12 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     }
 
     pi == p.len()
+}
+
+/// 零分配判断 `norm` 是否严格等于 `env_norm + suffix`（`suffix` 必须以 `/` 开头）。
+fn matches_env_subpath(norm: &str, env_norm: &str, suffix: &str) -> bool {
+    norm.strip_prefix(env_norm)
+        .is_some_and(|rest| rest == suffix)
 }
 
 /// 将路径统一词法规范化为小写正斜杠形式（消解 `.`/`..` 与冗余斜杠），用于安全根与共享目录匹配。
@@ -616,6 +661,21 @@ fn is_protected_root_template(template: &str) -> bool {
 fn is_protected_root_normalized(norm: &str) -> bool {
     if norm == "/" {
         return true;
+    }
+    // 拦截 Win32 设备命名空间（`\\.\...` / `\\?\...` 规范化后为 `//./...` / `//?/...`）及裸 UNC 共享根（`//server`、`//server/share`）。
+    if let Some(unc_rest) = norm.strip_prefix("//") {
+        if unc_rest.is_empty()
+            || unc_rest == "."
+            || unc_rest.starts_with("./")
+            || unc_rest == "?"
+            || unc_rest.starts_with("?/")
+        {
+            return true;
+        }
+        let non_empty_segments = unc_rest.split('/').filter(|s| !s.is_empty()).count();
+        if non_empty_segments <= 2 {
+            return true;
+        }
     }
     // Windows 盘符根（例如 `c:`）。
     let bytes = norm.as_bytes();

@@ -909,45 +909,45 @@ impl<'a> InstallEngine<'a> {
             .map(|c| (c.id.as_str(), c))
             .collect();
 
-        let mut selected: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = Vec::new();
+        let mut selected: HashSet<&str> = HashSet::with_capacity(manifest.components.len());
+        let mut queue: Vec<&str> = Vec::with_capacity(manifest.components.len());
 
         // 必选组件始终自动纳入。
         for comp in &manifest.components {
-            if comp.required && selected.insert(comp.id.clone()) {
-                queue.push(comp.id.clone());
+            if comp.required && selected.insert(comp.id.as_str()) {
+                queue.push(comp.id.as_str());
             }
         }
 
         if requested.is_empty() {
             for comp in &manifest.components {
-                if comp.default_selected && selected.insert(comp.id.clone()) {
-                    queue.push(comp.id.clone());
+                if comp.default_selected && selected.insert(comp.id.as_str()) {
+                    queue.push(comp.id.as_str());
                 }
             }
         } else {
             for id in requested {
-                if !comp_map.contains_key(id.as_str()) {
+                let Some(spec) = comp_map.get(id.as_str()) else {
                     return Err(InstallerError::ComponentNotFound(id.clone()));
-                }
-                if selected.insert(id.clone()) {
-                    queue.push(id.clone());
+                };
+                if selected.insert(spec.id.as_str()) {
+                    queue.push(spec.id.as_str());
                 }
             }
         }
 
-        // BFS 展开所有传递依赖。
+        // BFS 展开所有传递依赖（全程零 String 克隆）。
         let mut cursor = 0;
         while cursor < queue.len() {
-            let current_id = queue[cursor].clone();
+            let current_id = queue[cursor];
             cursor += 1;
-            if let Some(spec) = comp_map.get(current_id.as_str()) {
+            if let Some(spec) = comp_map.get(current_id) {
                 for dep in &spec.depends_on {
-                    if !comp_map.contains_key(dep.as_str()) {
+                    let Some(dep_spec) = comp_map.get(dep.as_str()) else {
                         return Err(InstallerError::ComponentNotFound(dep.clone()));
-                    }
-                    if selected.insert(dep.clone()) {
-                        queue.push(dep.clone());
+                    };
+                    if selected.insert(dep_spec.id.as_str()) {
+                        queue.push(dep_spec.id.as_str());
                     }
                 }
             }
@@ -957,7 +957,7 @@ impl<'a> InstallEngine<'a> {
         let ordered = manifest
             .components
             .iter()
-            .filter(|c| selected.contains(&c.id))
+            .filter(|c| selected.contains(c.id.as_str()))
             .map(|c| c.id.clone())
             .collect();
 
@@ -1008,9 +1008,10 @@ impl<'a> InstallEngine<'a> {
             &request.elevation_args,
         )?;
 
-        // 2. 计算目标目录并探测已有安装状态。
+        // 2. 计算目标目录、执行强制安装路径安全边界校验并探测已有安装状态。
         let install_dir =
             self.resolve_install_dir(manifest, request.scope, request.install_dir.as_deref());
+        self.enforce_install_dir_safety(&install_dir)?;
         let existing = self.detect_existing_install(manifest, request.scope, Some(&install_dir))?;
         let existing_receipt = match (&request.action, existing) {
             (InstallAction::Install, ExistingInstallState::SameVersion { version, receipt }) => {
@@ -1316,9 +1317,14 @@ impl<'a> InstallEngine<'a> {
         }
 
         // 阶段 3：按组件解压载荷并逐文件登记到事务日志，同时上报字节级进度遥测。
+        let comp_map: HashMap<&str, &ComponentSpec> = manifest
+            .components
+            .iter()
+            .map(|c| (c.id.as_str(), c))
+            .collect();
         let total_extract_bytes: u64 = resolved_components
             .iter()
-            .filter_map(|comp_id| manifest.components.iter().find(|c| c.id == *comp_id))
+            .filter_map(|comp_id| comp_map.get(comp_id.as_str()))
             .map(|spec| spec.size_bytes)
             .fold(0u64, u64::saturating_add);
         let extract_started = Instant::now();
@@ -1336,12 +1342,13 @@ impl<'a> InstallEngine<'a> {
             ),
         );
         let mut installed_files: Vec<PathBuf> = Vec::new();
+        let mut installed_files_seen: HashSet<PathBuf> = HashSet::new();
         let mut recorded_created_dirs: HashSet<PathBuf> = HashSet::new();
         let total_components = resolved_components.len().max(1);
 
         for (idx, comp_id) in resolved_components.iter().enumerate() {
             cancel.check()?;
-            let Some(spec) = manifest.components.iter().find(|c| c.id == *comp_id) else {
+            let Some(spec) = comp_map.get(comp_id.as_str()).copied() else {
                 return Err(InstallerError::ComponentNotFound(comp_id.clone()));
             };
 
@@ -1379,6 +1386,7 @@ impl<'a> InstallEngine<'a> {
 
             let component_stage_percent =
                 u8::try_from((idx * 100) / total_components).unwrap_or(100);
+            let component_extract_msg = format!("Extracted component {comp_id}");
             let mut on_file = |file_path: &Path, bytes: u64| -> Result<()> {
                 let owned = file_path.to_path_buf();
                 if !backed_up_originals.contains(&owned) {
@@ -1397,7 +1405,7 @@ impl<'a> InstallEngine<'a> {
                         InstallProgress::new(
                             InstallStage::Extracting,
                             overall_percent,
-                            format!("Extracted component {comp_id}"),
+                            component_extract_msg.as_str(),
                             Some(owned.display().to_string()),
                         )
                         .with_stage_percent(sub_percent),
@@ -1415,7 +1423,7 @@ impl<'a> InstallEngine<'a> {
             )?;
 
             for path in extracted {
-                if !installed_files.contains(&path) {
+                if installed_files_seen.insert(path.clone()) {
                     installed_files.push(path);
                 }
             }
@@ -1683,7 +1691,7 @@ impl<'a> InstallEngine<'a> {
                 }
                 let args = assoc.command_args.as_deref().unwrap_or("\"%1\"");
                 let expanded_args = expand_template(args, &var_ctx, self.sys);
-                let command = format!("\"{}\" {expanded_args}", exe_path.display());
+                let command = format!("{} {expanded_args}", quote_command_path(&exe_path));
                 let icon_path = assoc.icon.as_ref().map(|rel| install_dir.join(rel));
                 let req = FileAssociationRequest {
                     extension: assoc.extension.clone(),
@@ -1864,12 +1872,7 @@ impl<'a> InstallEngine<'a> {
             }
 
             // 通过 PathOwnershipBudget 去重计算安装目录（排除临时备份目录）+ 全部存储路径与指针路径的总占用字节。
-            let declared_bytes: u64 = manifest
-                .components
-                .iter()
-                .filter(|c| selected_set.contains(c.id.as_str()))
-                .map(|c| c.size_bytes)
-                .fold(0u64, u64::saturating_add);
+            let declared_bytes = total_extract_bytes;
             let merged_arp_storage = if let Some(ptr_path) = &expanded_pointer_file {
                 let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
                 warnings.extend(loaded.warnings);
@@ -1888,9 +1891,9 @@ impl<'a> InstallEngine<'a> {
             let estimated_size_kb = arp_summary.total_bytes().max(declared_bytes).div_ceil(1024);
 
             let uninstall_cmd = format!(
-                "\"{}\" --uninstall --dir \"{}\"",
-                target_uninstaller.display(),
-                install_dir.display()
+                "{} --uninstall --dir {}",
+                quote_command_path(&target_uninstaller),
+                quote_command_path(install_dir)
             );
             let quiet_uninstall_cmd = format!("{uninstall_cmd} --silent");
             let display_icon = manifest
@@ -1927,9 +1930,9 @@ impl<'a> InstallEngine<'a> {
                         .join(uninstaller_filename_for(manifest))
                 });
                 let old_uninstall_cmd = format!(
-                    "\"{}\" --uninstall --dir \"{}\"",
-                    old_uninstaller.display(),
-                    old_receipt.install_dir.display()
+                    "{} --uninstall --dir {}",
+                    quote_command_path(&old_uninstaller),
+                    quote_command_path(&old_receipt.install_dir)
                 );
                 let old_quiet_cmd = format!("{old_uninstall_cmd} --silent");
                 let previous_arp = ArpEntry {
@@ -2865,6 +2868,115 @@ impl<'a> InstallEngine<'a> {
         }
         Ok(())
     }
+
+    /// 强制执行安装目标目录安全边界校验（供静默 CLI、程序化调用与 GUI 共享最后一道防线）。
+    ///
+    /// 拦截空路径、非法字符/控制字符、Win32 设备命名空间（`\\.\` / `//./`）、相对路径、受保护系统根目录，
+    /// 以及安装目标自身或非系统级既有祖先目录为符号链接/Windows Reparse Point (Junction) 的劫持路径。
+    fn enforce_install_dir_safety(&self, install_dir: &Path) -> Result<()> {
+        let raw = install_dir.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(InstallerError::InvalidArguments(
+                "install directory must not be empty".to_owned(),
+            ));
+        }
+        if has_invalid_install_path_chars(trimmed)
+            || trimmed.starts_with(r"\\.\")
+            || trimmed.starts_with("//./")
+        {
+            return Err(InstallerError::InvalidArguments(format!(
+                "install directory '{trimmed}' contains invalid characters or forbidden device prefix"
+            )));
+        }
+        if !is_absolute_install_path(trimmed) {
+            return Err(InstallerError::InvalidArguments(format!(
+                "install directory '{trimmed}' must be an absolute path"
+            )));
+        }
+        if is_protected_system_path(install_dir, self.sys) {
+            return Err(InstallerError::InvalidArguments(format!(
+                "install directory '{trimmed}' targets a protected system directory"
+            )));
+        }
+
+        // 校验安装目标自身及既有非系统祖先目录均非符号链接或 Windows Junction，阻断目录劫持。
+        for ancestor in install_dir.ancestors() {
+            if !should_check_install_ancestor(ancestor) {
+                break;
+            }
+            if self.sys.is_symlink_or_reparse_point(ancestor)? {
+                return Err(InstallerError::InvalidArguments(format!(
+                    "install directory '{}' traverses or targets forbidden symlink or junction '{}'",
+                    install_dir.display(),
+                    ancestor.display()
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// 判断安装目标祖先目录是否应纳入符号链接/Junction 检查（跳过系统根与 macOS/Unix 已知临时符号链接根）。
+fn should_check_install_ancestor(path: &Path) -> bool {
+    let norm = normalize_path_ci(path);
+    if norm.is_empty() || norm == "/" {
+        return false;
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    // macOS 上 `/tmp` -> `/private/tmp`、`/var` -> `/private/var` 为系统自带软链，跳过这些已知系统根。
+    !matches!(
+        norm.as_str(),
+        "/tmp" | "/var" | "/private" | "/private/tmp" | "/private/var"
+    )
+}
+
+/// 将路径按 Windows `CommandLineToArgvW` 规则安全包裹在双引号中，剥离控制字符并转义闭合引号前与内部引号前的反斜杠。
+fn quote_command_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// 零分配判断规范化路径 `candidate` 是否等于 `prefix` 或位于 `prefix/` 之下。
+fn path_eq_or_under(candidate: &str, prefix: &str) -> bool {
+    candidate
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// 校验请求作用域是否满足清单的作用域策略。
@@ -2890,6 +3002,21 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     if trimmed == "/" || trimmed.is_empty() {
         return true;
     }
+    // 拦截 Win32 设备命名空间（`\\.\...` / `\\?\...` 规范化后为 `//./...` / `//?/...`）及裸 UNC 共享根（`//server`、`//server/share`）。
+    if let Some(unc_rest) = trimmed.strip_prefix("//") {
+        if unc_rest.is_empty()
+            || unc_rest == "."
+            || unc_rest.starts_with("./")
+            || unc_rest == "?"
+            || unc_rest.starts_with("?/")
+        {
+            return true;
+        }
+        let non_empty_segments = unc_rest.split('/').filter(|s| !s.is_empty()).count();
+        if non_empty_segments <= 2 {
+            return true;
+        }
+    }
     const POSIX_EXACT_PROTECTED: &[&str] = &[
         "/bin",
         "/sbin",
@@ -2910,7 +3037,7 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     }
     if POSIX_SUBTREE_PROTECTED
         .iter()
-        .any(|prefix| trimmed == *prefix || trimmed.starts_with(&format!("{prefix}/")))
+        .any(|prefix| path_eq_or_under(trimmed, prefix))
     {
         return true;
     }
@@ -2925,9 +3052,7 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     for env_key in ["SYSTEMROOT", "WINDIR"] {
         if let Some(val) = sys.env_var(env_key) {
             let env_norm = crate::traits::normalize_lexical_path_str(&val, true);
-            if !env_norm.is_empty()
-                && (trimmed == env_norm || trimmed.starts_with(&format!("{env_norm}/")))
-            {
+            if !env_norm.is_empty() && path_eq_or_under(trimmed, &env_norm) {
                 return true;
             }
         }
@@ -2940,7 +3065,7 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
             &["/windows", "/$recycle.bin", "/system volume information"];
         if WIN_SUBTREE_PROTECTED
             .iter()
-            .any(|prefix| after_drive == *prefix || after_drive.starts_with(&format!("{prefix}/")))
+            .any(|prefix| path_eq_or_under(after_drive, prefix))
         {
             return true;
         }
@@ -3114,7 +3239,7 @@ fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
     if r == "/" {
         return c.starts_with('/') && !c.starts_with("//");
     }
-    c.starts_with(&format!("{r}/"))
+    c.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// 借助 `SystemAdapter::start_menu_roots` 判断目录是否为开始菜单根目录下的应用专属子目录（废除英文路径硬编码）。

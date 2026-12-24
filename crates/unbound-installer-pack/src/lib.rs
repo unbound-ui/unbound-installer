@@ -23,6 +23,6 @@ pub use crate::packer::{
 };
 pub use crate::reader::{UpkgInspection, UpkgPayloadSource, UpkgReader, has_embedded_payload};
 pub use crate::security::{
-    DEFAULT_MAX_EXTRACT_BYTES, ExtractionQuota, ensure_entry_type_allowed, normalize_prefix,
-    sanitize_archive_path, strip_component_prefix,
+    DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES, ExtractionQuota,
+    ensure_entry_type_allowed, normalize_prefix, sanitize_archive_path, strip_component_prefix,
 };

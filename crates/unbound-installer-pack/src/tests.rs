@@ -807,3 +807,124 @@ fn packer_writes_atomically_and_preserves_existing_output_on_failure() {
         "no temporary pack files should remain on failure: {leftover_temps:?}"
     );
 }
+
+#[test]
+fn preview_and_extract_enforce_max_entry_count_quota() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(src_dir.join("core")).expect("create core dir");
+    std::fs::write(src_dir.join("core/a.txt"), b"a").expect("write a");
+    std::fs::write(src_dir.join("core/b.txt"), b"b").expect("write b");
+    std::fs::write(src_dir.join("core/c.txt"), b"c").expect("write c");
+
+    let pkg_path = tmp.path().join("entry_quota.upkg");
+    let manifest = sample_manifest();
+    UpkgPacker::new()
+        .pack_with_stub_bytes(&[], &manifest, &src_dir, &pkg_path)
+        .expect("pack archive");
+
+    let reader = UpkgReader::open(&pkg_path)
+        .expect("open reader")
+        .with_max_extract_entries(2);
+
+    let err_preview = reader
+        .preview_component_entries("core", "core")
+        .expect_err("preview must reject archive exceeding entry count quota");
+    assert!(
+        err_preview.to_string().contains("entry count limit"),
+        "expected entry count limit error, got: {err_preview}"
+    );
+
+    let dest_dir = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).expect("create dest");
+    let mut noop = |_p: &std::path::Path, _n: u64| Ok(());
+    let err_extract = reader
+        .extract_component(
+            "core",
+            "core",
+            &dest_dir,
+            &CancellationToken::new(),
+            &mut noop,
+        )
+        .expect_err("extract must reject archive exceeding entry count quota");
+    assert!(
+        err_extract.to_string().contains("entry count limit"),
+        "expected entry count limit error, got: {err_extract}"
+    );
+    // 失败后应自动回滚本次已新建的文件，避免部分落盘残留。
+    assert!(
+        !dest_dir.join("a.txt").exists() && !dest_dir.join("b.txt").exists(),
+        "partial extracted files must be rolled back on failure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_rejects_symlink_dest_dir_and_rolls_back_partial_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(src_dir.join("core/sub")).expect("create core/sub");
+    std::fs::write(src_dir.join("core/sub/one.txt"), b"one").expect("write one");
+    std::fs::write(src_dir.join("core/sub/two.txt"), b"two").expect("write two");
+
+    let pkg_path = tmp.path().join("rollback.upkg");
+    let manifest = sample_manifest();
+    UpkgPacker::new()
+        .pack_with_stub_bytes(&[], &manifest, &src_dir, &pkg_path)
+        .expect("pack archive");
+
+    let real_outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&real_outside).expect("create outside");
+    let symlink_dest = tmp.path().join("symlink_dest");
+    symlink(&real_outside, &symlink_dest).expect("create symlink dest");
+
+    let reader = UpkgReader::open(&pkg_path).expect("open reader");
+    let mut noop = |_p: &std::path::Path, _n: u64| Ok(());
+    let err = reader
+        .extract_component(
+            "core",
+            "core",
+            &symlink_dest,
+            &CancellationToken::new(),
+            &mut noop,
+        )
+        .expect_err("symlink dest_dir must be rejected");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink error, got: {err}"
+    );
+    assert!(
+        !real_outside.join("sub").exists(),
+        "outside target must remain untouched"
+    );
+
+    // 验证中途取消时，已落盘的新建文件与空子目录均被完整回滚。
+    let dest_dir = tmp.path().join("dest_cancel");
+    std::fs::create_dir_all(&dest_dir).expect("create dest_cancel");
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+    let mut count = 0usize;
+    let mut cancel_after_first = |_p: &std::path::Path, _n: u64| {
+        count += 1;
+        if count == 1 {
+            cancel_clone.cancel();
+        }
+        Ok(())
+    };
+    let cancel_err = reader
+        .extract_component("core", "core", &dest_dir, &cancel, &mut cancel_after_first)
+        .expect_err("extract must abort after cancel");
+    assert!(
+        matches!(
+            cancel_err,
+            unbound_installer_core::InstallerError::Cancelled
+        ),
+        "expected Cancelled, got: {cancel_err}"
+    );
+    assert!(
+        !dest_dir.join("sub/one.txt").exists() && !dest_dir.join("sub").exists(),
+        "created file and empty directory should be rolled back on cancellation"
+    );
+}

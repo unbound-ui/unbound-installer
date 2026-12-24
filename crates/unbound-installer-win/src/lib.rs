@@ -72,9 +72,13 @@ pub fn format_windows_command_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// 按 Windows CRT 规则转义单个命令行参数。
+/// 按 Windows CRT 规则转义单个命令行参数，并剥离非法 NUL 字节。
 fn escape_windows_command_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    let needs_quoting = arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '"' || ch.is_control());
+    if !needs_quoting {
         return arg.to_owned();
     }
 
@@ -82,6 +86,9 @@ fn escape_windows_command_arg(arg: &str) -> String {
     out.push('"');
     let mut backslashes = 0usize;
     for ch in arg.chars() {
+        if ch == '\0' {
+            continue;
+        }
         match ch {
             '\\' => {
                 backslashes += 1;
@@ -128,5 +135,16 @@ mod tests {
             formatted,
             r#"--silent --dir "C:\Program Files\My App\\" "say \"hi\" \\\"there\\" """#
         );
+    }
+
+    #[test]
+    fn format_windows_command_args_quotes_control_whitespace_and_strips_nul() {
+        let args = vec![
+            "line1\nline2".to_owned(),
+            "has\0nul".to_owned(),
+            "plain-flag".to_owned(),
+        ];
+        let formatted = format_windows_command_args(&args);
+        assert_eq!(formatted, "\"line1\nline2\" \"hasnul\" plain-flag");
     }
 }

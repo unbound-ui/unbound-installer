@@ -14,7 +14,8 @@ use unbound_installer_core::{
 
 use crate::format::{UPKG_FOOTER_SIZE, UpkgFooter, UpkgLayout};
 use crate::security::{
-    DEFAULT_MAX_EXTRACT_BYTES, ExtractionQuota, ensure_entry_type_allowed, normalize_prefix,
+    DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES, ExtractionQuota,
+    ensure_entry_type_allowed, metadata_is_symlink_or_reparse_point, normalize_prefix,
     sanitize_archive_path, strip_component_prefix,
 };
 
@@ -78,6 +79,7 @@ pub struct UpkgReader {
     layout: UpkgLayout,
     manifest: InstallerManifest,
     max_extract_bytes: u64,
+    max_extract_entries: u64,
 }
 
 impl UpkgReader {
@@ -107,6 +109,7 @@ impl UpkgReader {
             layout,
             manifest,
             max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+            max_extract_entries: DEFAULT_MAX_EXTRACT_ENTRIES,
         })
     }
 
@@ -143,6 +146,7 @@ impl UpkgReader {
             layout,
             manifest,
             max_extract_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+            max_extract_entries: DEFAULT_MAX_EXTRACT_ENTRIES,
         }))
     }
 
@@ -150,6 +154,13 @@ impl UpkgReader {
     #[must_use]
     pub fn with_max_extract_bytes(mut self, max_bytes: u64) -> Self {
         self.max_extract_bytes = max_bytes;
+        self
+    }
+
+    /// 配置允许解压的最大归档条目数上限（默认 `DEFAULT_MAX_EXTRACT_ENTRIES`）。
+    #[must_use]
+    pub fn with_max_extract_entries(mut self, max_entries: u64) -> Self {
+        self.max_extract_entries = max_entries;
         self
     }
 
@@ -284,13 +295,15 @@ impl UpkgReader {
             ))
         })?;
 
-        let mut preview_quota = ExtractionQuota::new(self.max_extract_bytes);
+        let mut preview_quota =
+            ExtractionQuota::new(self.max_extract_bytes).with_max_entries(self.max_extract_entries);
         let mut files = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut dirs = Vec::new();
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
         for entry_res in entries {
+            preview_quota.consume_entry()?;
             let entry = entry_res.map_err(|err| {
                 InstallerError::PayloadError(format!(
                     "failed to decode tar entry for component '{component_id}': {err}"
@@ -342,7 +355,7 @@ impl UpkgReader {
     /// 按 `payload_prefix` 过滤并安全解压对应组件文件至 `dest_dir`。
     ///
     /// 每个文件先写入同目录 `.unbound-part-<idx>` 临时文件并由 RAII 守卫兜底清理，
-    /// 写完并关闭句柄后再原子重命名到目标路径；若解压中途失败则由内向外清理本次新建的空子目录。
+    /// 写完并关闭句柄后再原子重命名到目标路径；若解压中途失败则逆序回滚本次新建文件并由内向外清理新建空子目录。
     pub fn extract_component(
         &self,
         component_id: &str,
@@ -351,6 +364,7 @@ impl UpkgReader {
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,
     ) -> Result<Vec<PathBuf>> {
+        let mut created_files = Vec::new();
         let mut created_dirs = Vec::new();
         let result = self.extract_component_inner(
             component_id,
@@ -358,10 +372,14 @@ impl UpkgReader {
             dest_dir,
             cancel,
             on_file,
+            &mut created_files,
             &mut created_dirs,
         );
         if result.is_err() {
-            // 解压中途失败或取消时，由内向外清理本次新建的空子目录，避免目录残留。
+            // 解压中途失败或取消时，先逆序回滚本次新建的文件，再由内向外清理本次新建的空子目录，避免部分落盘残留。
+            for file_path in created_files.iter().rev() {
+                let _ = fs::remove_file(file_path);
+            }
             for dir in created_dirs.iter().rev() {
                 let _ = fs::remove_dir(dir);
             }
@@ -369,7 +387,8 @@ impl UpkgReader {
         result
     }
 
-    /// 组件安全解压内部执行体，配合外层目录回滚清理守卫使用。
+    /// 组件安全解压内部执行体，配合外层文件与目录回滚清理守卫使用。
+    #[allow(clippy::too_many_arguments)]
     fn extract_component_inner(
         &self,
         component_id: &str,
@@ -377,10 +396,31 @@ impl UpkgReader {
         dest_dir: &Path,
         cancel: &CancellationToken,
         on_file: &mut FileExtractCallback<'_>,
+        created_files: &mut Vec<PathBuf>,
         created_dirs: &mut Vec<PathBuf>,
     ) -> Result<Vec<PathBuf>> {
         cancel.check()?;
         let normalized_prefix = normalize_prefix(payload_prefix)?;
+
+        // 校验解压根目录自身非符号链接或 Windows Reparse Point / Junction，阻断根级目录劫持。
+        match fs::symlink_metadata(dest_dir) {
+            Ok(meta) => {
+                if metadata_is_symlink_or_reparse_point(&meta) {
+                    return Err(InstallerError::PayloadError(format!(
+                        "extraction destination '{}' must not be a symlink or reparse point",
+                        dest_dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(InstallerError::PayloadError(format!(
+                        "extraction destination '{}' is not a directory",
+                        dest_dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
 
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(self.layout.payload_offset))?;
@@ -395,7 +435,8 @@ impl UpkgReader {
             LimitedDecompressReader::new(decoder, stream_limit_for_quota(self.max_extract_bytes));
 
         let mut archive = tar::Archive::new(limited_decoder);
-        let mut quota = ExtractionQuota::new(self.max_extract_bytes);
+        let mut quota =
+            ExtractionQuota::new(self.max_extract_bytes).with_max_entries(self.max_extract_entries);
         let mut extracted_files = Vec::new();
         let mut copy_buf = vec![0u8; STREAM_BUFFER_SIZE];
         let mut part_idx: u64 = 0;
@@ -408,6 +449,7 @@ impl UpkgReader {
 
         for entry_res in entries {
             cancel.check()?;
+            quota.consume_entry()?;
             let mut entry = entry_res.map_err(|err| {
                 InstallerError::PayloadError(format!(
                     "failed to decode tar entry for component '{component_id}': {err}"
@@ -476,8 +518,14 @@ impl UpkgReader {
             }
 
             cancel.check()?;
+            // 原子重命名前执行二次软链与 Reparse Point 校验，收窄写入期间的 TOCTOU 窗口。
+            ensure_no_symlink_components(dest_dir, &rel_dest, false)?;
+            let target_existed_before = fs::symlink_metadata(&target_path).is_ok();
             fs::rename(&part_path, &target_path)?;
             part_guard.commit();
+            if !target_existed_before {
+                created_files.push(target_path.clone());
+            }
 
             on_file(&target_path, file_bytes)?;
             extracted_files.push(target_path);
@@ -559,21 +607,6 @@ impl<R: Read> Read for LimitedDecompressReader<R> {
         }
         self.bytes_read = next;
         Ok(n)
-    }
-}
-
-/// 判断文件元数据是否代表符号链接或 Windows Reparse Point / Junction。
-fn metadata_is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
     }
 }
 
