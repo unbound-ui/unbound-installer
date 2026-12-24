@@ -248,8 +248,15 @@ jobs:
         shell: bash
         run: cargo build --release -p unbound-installer --target "$RUST_TARGET"
 
+      - name: 构建通用外部更新器与双轨薄启动器（unbound-updater-helper.exe / unbound-launcher.exe）
+        shell: bash
+        run: cargo build --release -p unbound-updater-helper -p unbound-launcher --target "$RUST_TARGET"
+
       - name: 归集产物、执行冒烟校验并生成 SHA256SUMS.txt
         shell: bash
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
           REL_DIR="target/${RUST_TARGET}/release"
@@ -259,9 +266,13 @@ jobs:
 
           cp "${REL_DIR}/unbound-installer-cli.exe" "${DIST_DIR}/unbound-installer-cli.exe"
           cp "${REL_DIR}/unbound-installer.exe" "${DIST_DIR}/unbound-installer.exe"
+          cp "${REL_DIR}/unbound-updater-helper.exe" "${DIST_DIR}/unbound-updater-helper.exe"
+          cp "${REL_DIR}/unbound-launcher.exe" "${DIST_DIR}/unbound-launcher.exe"
 
           # 基础可执行与打包/验签闭环冒烟校验
           "${DIST_DIR}/unbound-installer-cli.exe" --version
+          "${DIST_DIR}/unbound-launcher.exe" --version
+          "${DIST_DIR}/unbound-updater-helper.exe" --version || true
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           mkdir -p "${SMOKE_DIR}/payload/bin"
@@ -280,8 +291,47 @@ jobs:
           "${DIST_DIR}/unbound-installer-cli.exe" inspect "${SMOKE_DIR}/smoke-setup.exe" --json
           "${DIST_DIR}/unbound-installer-cli.exe" verify "${SMOKE_DIR}/smoke-setup.exe"
 
-          # 同步生成便携组合压缩包，便于一次性下载 CLI 与 Default Stub（使用 Windows Runner 原生 pwsh Compress-Archive）
-          pwsh -NoProfile -Command "Compress-Archive -Path '${DIST_DIR}/unbound-installer-cli.exe','${DIST_DIR}/unbound-installer.exe' -DestinationPath '${DIST_DIR}/unbound-installer-windows-x64.zip' -Force"
+          # 生成薄启动器独立更新轨道清单（Schema v1：update-manifest-launcher-windows-x64.json）
+          python3 - << 'PYEOF'
+          import datetime, hashlib, json, os
+          from pathlib import Path
+
+          dist = Path("release-dist")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          files = []
+          for name in ["unbound-launcher.exe", "unbound-updater-helper.exe"]:
+              data = (dist / name).read_bytes()
+              files.append({
+                  "path": name,
+                  "component": "core",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "executable": True,
+                  "url": f"{base_url}/{name}",
+              })
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "channel": "preview" if "-" in version else "stable",
+              "platform": "launcher-windows-x64",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "components": {"core": {"mutable": True}},
+              "files": files,
+              "deltas": [],
+              "removed_files": [],
+          }
+          (dist / "update-manifest-launcher-windows-x64.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PYEOF
+
+          # 同步生成便携组合压缩包，便于一次性下载 CLI、Default Stub、薄启动器与外部更新器
+          pwsh -NoProfile -Command "Compress-Archive -Path '${DIST_DIR}/unbound-installer-cli.exe','${DIST_DIR}/unbound-installer.exe','${DIST_DIR}/unbound-launcher.exe','${DIST_DIR}/unbound-updater-helper.exe' -DestinationPath '${DIST_DIR}/unbound-installer-windows-x64.zip' -Force"
 
           # 生成标准 GNU sha256sum 格式清单（LF 换行、按文件名稳定排序）并回读校验
           (
@@ -290,6 +340,9 @@ jobs:
               unbound-installer-cli.exe \
               unbound-installer-windows-x64.zip \
               unbound-installer.exe \
+              unbound-launcher.exe \
+              unbound-updater-helper.exe \
+              update-manifest-launcher-windows-x64.json \
               | LC_ALL=C sort -k2 > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
@@ -317,6 +370,9 @@ jobs:
           gh release upload "$TAG" \
             release-dist/unbound-installer-cli.exe \
             release-dist/unbound-installer.exe \
+            release-dist/unbound-launcher.exe \
+            release-dist/unbound-updater-helper.exe \
+            release-dist/update-manifest-launcher-windows-x64.json \
             release-dist/unbound-installer-windows-x64.zip \
             release-dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
