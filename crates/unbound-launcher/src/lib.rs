@@ -47,10 +47,10 @@ impl CliArgs {
                 "--config" => {
                     let val = args
                         .next()
-                        .ok_or_else(|| "`--config` 需要指定配置文件路径".to_owned())?;
+                        .ok_or_else(|| "`--config` requires a file path".to_owned())?;
                     out.config_path = Some(PathBuf::from(val));
                 }
-                other => return Err(format!("未知参数: {other}")),
+                other => return Err(format!("unknown argument: {other}")),
             }
         }
         Ok(out)
@@ -74,7 +74,7 @@ pub fn run_from_env() -> ExitCode {
     let current_exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
-            eprintln!("unbound-launcher: 无法定位当前可执行文件: {err}");
+            eprintln!("unbound-launcher: failed to locate current executable: {err}");
             return ExitCode::FAILURE;
         }
     };

@@ -112,7 +112,7 @@ impl LauncherUiApp {
         }
         state.worker_busy = true;
         state.progress = 0.0;
-        state.status_line = "正在下载并校验游戏更新…".to_owned();
+        state.status_line = "Downloading and verifying game update...".to_owned();
         let install_dir = self.install_dir.clone();
         let config = self.config.clone();
         let queue = Arc::clone(&self.queue);
@@ -124,12 +124,12 @@ impl LauncherUiApp {
             let sink = Arc::new(move |snap: unbound_updater::UpdateProgressSnapshot| {
                 let detail = if let Some(total) = snap.total_bytes {
                     format!(
-                        "已下载 {} / {}",
+                        "Downloaded {} / {}",
                         format_bytes(snap.downloaded_bytes),
                         format_bytes(total)
                     )
                 } else {
-                    format!("已下载 {}", format_bytes(snap.downloaded_bytes))
+                    format!("Downloaded {}", format_bytes(snap.downloaded_bytes))
                 };
                 q_prog
                     .lock()
@@ -163,8 +163,9 @@ impl LauncherUiApp {
         state.worker_busy = true;
         state.phase = LauncherUiPhase::UpdatingLauncher;
         state.progress = 0.0;
-        state.status_line = "正在下载新版启动器…".to_owned();
-        state.detail_line = "更新完成后将自动重启并继续更新游戏".to_owned();
+        state.status_line = "Downloading launcher update...".to_owned();
+        state.detail_line =
+            "The launcher will restart automatically to continue updating.".to_owned();
 
         let install_dir = self.install_dir.clone();
         let current_exe = self.current_exe.clone();
@@ -178,12 +179,12 @@ impl LauncherUiApp {
             let sink = Arc::new(move |snap: unbound_updater::UpdateProgressSnapshot| {
                 let detail = if let Some(total) = snap.total_bytes {
                     format!(
-                        "已下载 {} / {}",
+                        "Downloaded {} / {}",
                         format_bytes(snap.downloaded_bytes),
                         format_bytes(total)
                     )
                 } else {
-                    format!("已下载 {}", format_bytes(snap.downloaded_bytes))
+                    format!("Downloaded {}", format_bytes(snap.downloaded_bytes))
                 };
                 q_prog
                     .lock()
@@ -248,11 +249,11 @@ impl Application for LauncherUiApp {
                 },
                 progress: 0.0,
                 status_line: format!(
-                    "游戏 v{} 需要启动器 v{} 及以上版本",
+                    "Game v{} requires launcher v{} or newer",
                     game_summary.target_version, required_launcher_version
                 ),
                 detail_line: format!(
-                    "当前启动器版本 v{current_launcher_version}，建议先更新启动器再继续更新游戏。"
+                    "Current launcher is v{current_launcher_version}. Update the launcher to continue."
                 ),
                 worker_busy: false,
             },
@@ -266,20 +267,20 @@ impl Application for LauncherUiApp {
                 },
                 progress: 0.0,
                 status_line: format!(
-                    "发现新版本 v{}（预计下载 {}）",
+                    "Update v{} available ({})",
                     summary.target_version,
                     format_bytes(summary.delta.download_bytes)
                 ),
-                detail_line: "正在准备增量更新…".to_owned(),
+                detail_line: "Preparing incremental update...".to_owned(),
                 worker_busy: false,
             },
             _ => LauncherUiState {
                 phase: LauncherUiPhase::Error {
                     for_launcher: false,
-                    message: "未检测到待应用的更新".to_owned(),
+                    message: "No pending update detected".to_owned(),
                 },
                 progress: 0.0,
-                status_line: "准备启动游戏".to_owned(),
+                status_line: "Ready to launch".to_owned(),
                 detail_line: String::new(),
                 worker_busy: false,
             },
@@ -315,7 +316,7 @@ impl Application for LauncherUiApp {
                         WorkerMessage::GameUpdateSucceeded => {
                             state.worker_busy = false;
                             state.progress = 1.0;
-                            state.status_line = "更新完成，正在启动游戏…".to_owned();
+                            state.status_line = "Update complete. Launching game...".to_owned();
                             *self
                                 .should_launch_game
                                 .lock()
@@ -325,7 +326,7 @@ impl Application for LauncherUiApp {
                         WorkerMessage::LauncherHandoffReady => {
                             state.worker_busy = false;
                             state.progress = 1.0;
-                            state.status_line = "正在交接外部更新器并重启…".to_owned();
+                            state.status_line = "Handing off to external updater...".to_owned();
                             *self
                                 .should_launch_game
                                 .lock()
@@ -340,7 +341,8 @@ impl Application for LauncherUiApp {
                                 for_launcher,
                                 message: err,
                             };
-                            state.status_line = "更新未能完成（当前版本未受影响）".to_owned();
+                            state.status_line =
+                                "Update failed (current version untouched)".to_owned();
                         }
                     }
                 }
@@ -401,13 +403,13 @@ impl Application for LauncherUiApp {
         let badge_text = match &state.phase {
             LauncherUiPhase::LauncherUpdatePrompt {
                 required_launcher, ..
-            } => format!("启动器 v{required_launcher}"),
-            LauncherUiPhase::UpdatingLauncher => "启动器自更新".to_owned(),
+            } => format!("Launcher v{required_launcher}"),
+            LauncherUiPhase::UpdatingLauncher => "Launcher Update".to_owned(),
             LauncherUiPhase::UpdatingGame {
                 current_game,
                 target_game,
-            } => format!("v{current_game} → v{target_game}"),
-            LauncherUiPhase::Error { .. } => "更新异常".to_owned(),
+            } => format!("v{current_game} -> v{target_game}"),
+            LauncherUiPhase::Error { .. } => "Update Error".to_owned(),
         };
 
         let mut root_desc = RawNodeDesc::container()
@@ -475,7 +477,7 @@ impl Application for LauncherUiApp {
             v.row_center(keys::FOOTER, 10.0, |fv| {
                 fv.button(
                     keys::BTN_SECONDARY,
-                    ButtonDesc::new(Rect::ZERO, "跳过并启动当前版本")
+                    ButtonDesc::new(Rect::ZERO, "Skip & Launch")
                         .with_variant(ButtonVariant::Secondary)
                         .with_size(ButtonSize::Md),
                 );
@@ -483,7 +485,7 @@ impl Application for LauncherUiApp {
                     LauncherUiPhase::LauncherUpdatePrompt { .. } => {
                         fv.button(
                             keys::BTN_PRIMARY,
-                            ButtonDesc::new(Rect::ZERO, "更新启动器并继续")
+                            ButtonDesc::new(Rect::ZERO, "Update Launcher")
                                 .with_variant(ButtonVariant::Primary)
                                 .with_size(ButtonSize::Md),
                         );
@@ -491,7 +493,7 @@ impl Application for LauncherUiApp {
                     LauncherUiPhase::Error { .. } => {
                         fv.button(
                             keys::BTN_PRIMARY,
-                            ButtonDesc::new(Rect::ZERO, "重试更新")
+                            ButtonDesc::new(Rect::ZERO, "Retry Update")
                                 .with_variant(ButtonVariant::Primary)
                                 .with_size(ButtonSize::Md),
                         );
@@ -521,7 +523,7 @@ pub fn run_update_dialog(
     };
 
     let window_config = WindowConfig {
-        title: format!("{} - 更新", config.app.name),
+        title: format!("{} - Updater", config.app.name),
         width: WINDOW_WIDTH,
         height: WINDOW_HEIGHT,
         min_width: WINDOW_WIDTH,
@@ -538,9 +540,9 @@ pub fn run_update_dialog(
 
     let runner = WindowedRunner::new(app, &window_config);
     let win = PlatformWindow::new(&window_config)
-        .map_err(|err| LauncherError::Update(format!("创建更新窗口失败: {err}")))?;
+        .map_err(|err| LauncherError::Update(format!("failed to create updater window: {err}")))?;
     win.run(runner)
-        .map_err(|err| LauncherError::Update(format!("运行更新窗口失败: {err}")))?;
+        .map_err(|err| LauncherError::Update(format!("updater window exited with error: {err}")))?;
 
     let launch_now = *should_launch_game
         .lock()

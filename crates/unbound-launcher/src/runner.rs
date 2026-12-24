@@ -32,17 +32,17 @@ pub enum LauncherError {
     #[error(transparent)]
     Config(#[from] crate::config::ConfigError),
     /// 更新引擎错误。
-    #[error("更新操作失败: {0}")]
+    #[error("update failed: {0}")]
     Update(String),
     /// 进程拉起错误。
-    #[error("启动目标程序 `{path}` 失败: {source}")]
+    #[error("failed to launch target executable `{path}`: {source}")]
     Spawn {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
     /// 文件系统错误。
-    #[error("文件系统操作失败: {0}")]
+    #[error("filesystem I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -177,7 +177,7 @@ fn build_verifier(
         return Ok(None);
     }
     let verifier = Ed25519ManifestVerifier::from_public_key_hex(Some(trimmed))
-        .ok_or_else(|| LauncherError::Update("无效的 Ed25519 公钥配置".to_owned()))?;
+        .ok_or_else(|| LauncherError::Update("invalid Ed25519 public key".to_owned()))?;
     Ok(Some(Arc::new(verifier)))
 }
 
@@ -186,7 +186,7 @@ fn build_fetcher() -> Result<MirrorArtifactFetcher, LauncherError> {
     let profile = SharedNetworkProfile::default();
     let ua = format!("unbound-launcher/{LAUNCHER_VERSION}");
     let client = MirrorHttpClient::new(profile, ua)
-        .map_err(|err| LauncherError::Update(format!("初始化网络客户端失败: {err}")))?;
+        .map_err(|err| LauncherError::Update(format!("failed to initialize HTTP client: {err}")))?;
     Ok(MirrorArtifactFetcher::new(client))
 }
 
@@ -367,7 +367,10 @@ pub fn fast_check_game_update(
             reason: err.to_string(),
         },
         Err(_) => FastCheckOutcome::TimedOutOrOffline {
-            reason: format!("更新检查超过 {}ms 超时，已跳过", timeout.as_millis()),
+            reason: format!(
+                "update check timed out after {}ms; skipped",
+                timeout.as_millis()
+            ),
         },
     }
 }
@@ -403,7 +406,7 @@ pub fn apply_staged_game_update_in_place(
 
     let raw_manifest = fs::read_to_string(&report.handoff.staged_manifest_path)?;
     let staged = parse_staged_manifest(&raw_manifest)
-        .map_err(|err| LauncherError::Update(format!("解析暂存事务清单失败: {err}")))?;
+        .map_err(|err| LauncherError::Update(format!("failed to parse staged manifest: {err}")))?;
 
     let mut replacements = Vec::with_capacity(staged.entries.len());
     for entry in &staged.entries {
@@ -435,8 +438,9 @@ pub fn apply_staged_game_update_in_place(
         ..FileTransactionOptions::default()
     };
 
-    apply_file_transaction_with_options(&replacements, &removals, &tx_opts)
-        .map_err(|err| LauncherError::Update(format!("应用游戏文件事务失败（已回滚）: {err}")))?;
+    apply_file_transaction_with_options(&replacements, &removals, &tx_opts).map_err(|err| {
+        LauncherError::Update(format!("game file transaction failed (rolled back): {err}"))
+    })?;
 
     // 同步安装回执与 Windows ARP 版本号：传入替换/移除的绝对路径，自动保留根目录启动器文件并刷新游戏版本。
     let replaced_paths: Vec<PathBuf> = replacements.iter().map(|r| r.dest.clone()).collect();
@@ -460,7 +464,7 @@ pub fn download_and_handoff_launcher_update(
 ) -> Result<(), LauncherError> {
     if !config.launcher_update.enabled {
         return Err(LauncherError::Update(
-            "launcher_update 未启用，无法自动更新启动器".to_owned(),
+            "launcher_update is disabled; cannot self-update launcher".to_owned(),
         ));
     }
     let req = build_launcher_update_request(install_dir, config, current_exe)?;
@@ -480,8 +484,9 @@ pub fn download_and_handoff_launcher_update(
         .map_err(|err| LauncherError::Update(err.to_string()))?;
 
     let launcher = SystemProcessLauncher;
-    commit_and_launch_updater(&report.handoff, &req.updates_dir, &launcher, None)
-        .map_err(|err| LauncherError::Update(format!("拉起外部更新器失败: {err}")))?;
+    commit_and_launch_updater(&report.handoff, &req.updates_dir, &launcher, None).map_err(
+        |err| LauncherError::Update(format!("failed to launch external updater helper: {err}")),
+    )?;
 
     Ok(())
 }

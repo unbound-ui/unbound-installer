@@ -20,21 +20,21 @@ pub const DEFAULT_UPDATER_HELPER: &str = "unbound-updater-helper.exe";
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// 读取配置文件失败。
-    #[error("无法读取启动器配置 `{path}`: {source}")]
+    #[error("failed to read launcher config `{path}`: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
     /// TOML 语法或字段反序列化失败。
-    #[error("解析启动器配置 `{path}` 失败: {source}")]
+    #[error("failed to parse launcher config `{path}`: {source}")]
     Parse {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
     },
     /// 语义校验失败。
-    #[error("启动器配置无效: {0}")]
+    #[error("invalid launcher config: {0}")]
     Invalid(String),
 }
 
@@ -219,12 +219,12 @@ fn default_theme() -> String {
 fn validate_safe_relative(field: &str, value: &str) -> Result<(), ConfigError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(ConfigError::Invalid(format!("`{field}` 不能为空")));
+        return Err(ConfigError::Invalid(format!("`{field}` cannot be empty")));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
         return Err(ConfigError::Invalid(format!(
-            "`{field}` 必须为相对路径，不能是绝对路径: `{trimmed}`"
+            "`{field}` must be a relative path, not absolute: `{trimmed}`"
         )));
     }
     for comp in path.components() {
@@ -233,7 +233,7 @@ fn validate_safe_relative(field: &str, value: &str) -> Result<(), ConfigError> {
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         ) {
             return Err(ConfigError::Invalid(format!(
-                "`{field}` 包含非法路径成分: `{trimmed}`"
+                "`{field}` contains illegal path component: `{trimmed}`"
             )));
         }
     }
@@ -268,15 +268,17 @@ impl LauncherConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != LAUNCHER_CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::Invalid(format!(
-                "不支持的 schema_version: {}（仅支持 {}）",
+                "unsupported schema_version: {} (expected {})",
                 self.schema_version, LAUNCHER_CONFIG_SCHEMA_VERSION
             )));
         }
         if self.app.id.trim().is_empty() {
-            return Err(ConfigError::Invalid("`app.id` 不能为空".to_owned()));
+            return Err(ConfigError::Invalid("`app.id` cannot be empty".to_owned()));
         }
         if self.app.name.trim().is_empty() {
-            return Err(ConfigError::Invalid("`app.name` 不能为空".to_owned()));
+            return Err(ConfigError::Invalid(
+                "`app.name` cannot be empty".to_owned(),
+            ));
         }
         validate_safe_relative("app.executable", &self.app.executable)?;
         validate_safe_relative("app.game_dir", &self.app.game_dir)?;
