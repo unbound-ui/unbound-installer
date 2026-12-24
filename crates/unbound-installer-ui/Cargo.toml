@@ -8,21 +8,21 @@ license.workspace = true
 unbound-installer-core.workspace = true
 unbound-installer-win.workspace = true
 semver.workspace = true
-unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-asset = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-icons = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
-unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
+unbound-abi = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-app = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-asset = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-icons = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-widgets = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-theme = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-platform = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-math = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
+unbound-i18n = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
 
 [build-dependencies]
-unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
+unbound-i18n-codegen = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
 
 [dev-dependencies]
-unbound-headless = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "c0ad44ca54b4ca90780bb1f29eb6ab671fbfd066" }
+unbound-headless = { git = "https://github.com/unbound-ui/unbound-ui.git", rev = "f0a130e6abe642505699ee2f239ed0f1ef6a695f" }
 
 [lints]
 workspace = true

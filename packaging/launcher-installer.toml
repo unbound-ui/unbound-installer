@@ -1,0 +1,67 @@
+schema_version = 2
+
+[app]
+id = "dev.unbound.launcher"
+name = "Unbound Launcher"
+version = "0.1.0"
+publisher = "Unbound UI"
+description = "Standalone Unbound Game Launcher for online game delivery, incremental updates, and settings"
+executable = "unbound-launcher.exe"
+version_probe_args = ["--version"]
+
+[install]
+scope = "per_user"
+default_scope = "per_user"
+default_dir_user = "{local_app_data}\\Unbound\\Launcher"
+allow_dir_change = true
+allow_scope_change = false
+register_uninstaller = true
+running_processes = ["unbound-launcher.exe", "unbound-updater-helper.exe"]
+install_dir_cleanup_globs = ["*.old", "*.bak", "*.new", "*.tmp"]
+
+[[components]]
+id = "core"
+name = "Unbound Launcher"
+description = "Standalone launcher application and external updater helper (games are downloaded online on demand)"
+required = true
+default_selected = true
+size_bytes = 0
+payload_prefix = ""
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%\\Unbound\\Launcher"
+category = "user_data"
+cleanup_policy = "keep_by_default"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%\\Unbound\\Games"
+category = "user_data"
+cleanup_policy = "keep_by_default"
+
+[[storage_paths]]
+path = "%LOCALAPPDATA%\\dev.unbound.launcher\\updates"
+category = "cache"
+cleanup_policy = "remove_by_default"
+prune_empty_parent = true
+
+[[shortcuts]]
+name = "Unbound Launcher"
+target = "unbound-launcher.exe"
+description = "Open Unbound Launcher"
+icon = "unbound-launcher.exe"
+working_dir = "{install_dir}"
+location = "start_menu_program_folder"
+component = "core"
+default_enabled = true
+optional = true
+
+[[shortcuts]]
+name = "Unbound Launcher"
+target = "unbound-launcher.exe"
+description = "Open Unbound Launcher"
+icon = "unbound-launcher.exe"
+working_dir = "{install_dir}"
+location = "desktop"
+component = "core"
+default_enabled = true
+optional = true
