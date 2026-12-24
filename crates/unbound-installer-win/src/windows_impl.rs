@@ -12,6 +12,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -31,11 +32,12 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
-    FileDispositionInfo, FileRenameInfo, GetDiskFreeSpaceExW, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-    OPEN_EXISTING, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW, SetFileInformationByHandle,
+    CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo, GetDiskFreeSpaceExW,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW, SYNCHRONIZE,
+    SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -94,6 +96,9 @@ const MAX_REGISTRY_READ_RETRIES: usize = 8;
 
 /// 快捷方式写入/删除遇 OneDrive 同步锁或杀软短暂占用时的指数退避重试间隔（毫秒）。
 const SHORTCUT_IO_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 400, 800];
+
+/// 快捷方式原子写入临时文件的进程内单调递增序号。
+static SHORTCUT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Windows 平台原生 [`SystemAdapter`] 实现，直接集成真实 Win32 API。
 #[derive(Debug, Default, Clone, Copy)]
@@ -336,9 +341,7 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
+        // 直接基于 symlink_metadata 判定，避免 Path::exists() 跟随链接导致悬空符号链接或失效 Junction 被静默跳过。
         remove_dir_all_clearing_readonly(path)?;
         Ok(())
     }
@@ -817,7 +820,7 @@ impl SystemAdapter for WindowsSystemAdapter {
         fs::create_dir_all(&dir)?;
 
         let lnk_path = dir.join(format!("{}.lnk", req.name));
-        let existed_before = lnk_path.exists();
+        let existed_before = fs::symlink_metadata(&lnk_path).is_ok();
         let target_wide = path_to_wide_null(&req.target);
         let working_dir_wide = path_to_wide_null(&req.working_dir);
         let lnk_wide = path_to_wide_null(&lnk_path);
@@ -906,21 +909,37 @@ impl SystemAdapter for WindowsSystemAdapter {
             )
         })?;
 
-        // 保存 `.lnk` 前清除只读位并实施短退避重试，抵抗 OneDrive 同步与杀毒软件瞬时占用。
-        let mut last_err = None;
-        for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
-            if lnk_path.exists() {
-                clear_readonly_attribute(&lnk_path);
+        // 校验目标路径不是普通目录，并在落盘前移除已有符号链接/重解析点，避免覆写时跟随链接。
+        if let Ok(meta) = fs::symlink_metadata(&lnk_path) {
+            if is_reparse_or_symlink(&meta) {
+                remove_reparse_point_no_follow(&lnk_path, &meta)?;
+            } else if meta.file_type().is_dir() {
+                return Err(sys_err(
+                    "create_shortcut",
+                    format!(
+                        "refusing to overwrite directory '{}' with a shortcut",
+                        lnk_path.display()
+                    ),
+                ));
             }
-            // SAFETY: `lnk_wide` 为以 NUL 结尾的有效目标文件路径。
-            match unsafe { persist_file.Save(PCWSTR(lnk_wide.as_ptr()), true) } {
+        }
+
+        // 先将 `.lnk` 写入同目录唯一临时文件，再经 MoveFileExW 原子替换目标文件，兼具崩溃安全与防符号链接跟随。
+        let seq = SHORTCUT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_lnk_path = dir.join(format!(".unbound-lnk-{}-{seq}.tmp.lnk", std::process::id()));
+        let tmp_lnk_wide = path_to_wide_null(&tmp_lnk_path);
+
+        let mut last_save_err = None;
+        for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
+            // SAFETY: `tmp_lnk_wide` 为以 NUL 结尾的同目录唯一临时文件路径。
+            match unsafe { persist_file.Save(PCWSTR(tmp_lnk_wide.as_ptr()), true) } {
                 Ok(()) => {
-                    last_err = None;
+                    last_save_err = None;
                     break;
                 }
                 Err(err) => {
                     let retryable = is_retryable_hresult(err.code());
-                    last_err = Some(err);
+                    last_save_err = Some(err);
                     if retryable && let Some(&delay_ms) = SHORTCUT_IO_RETRY_DELAYS_MS.get(attempt) {
                         thread::sleep(Duration::from_millis(delay_ms));
                         continue;
@@ -929,11 +948,60 @@ impl SystemAdapter for WindowsSystemAdapter {
                 }
             }
         }
-        if let Some(err) = last_err {
+        if let Some(err) = last_save_err {
+            let _ = fs::remove_file(&tmp_lnk_path);
             return Err(sys_err(
                 "create_shortcut",
                 format!(
                     "IPersistFile::Save failed for '{}': {err}",
+                    lnk_path.display()
+                ),
+            ));
+        }
+
+        // 释放 COM 持久化句柄后再原子移动，确保 Windows 上无共享锁残留。
+        drop(persist_file);
+        drop(shell_link);
+
+        let mut last_move_err: Option<windows::core::Error> = None;
+        for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
+            if let Ok(meta) = fs::symlink_metadata(&lnk_path) {
+                if is_reparse_or_symlink(&meta) {
+                    let _ = remove_reparse_point_no_follow(&lnk_path, &meta);
+                } else {
+                    clear_readonly_attribute(&lnk_path);
+                }
+            }
+            // SAFETY: `tmp_lnk_wide` 与 `lnk_wide` 均为以 NUL 结尾的有效同卷 UTF-16 路径。
+            let move_res = unsafe {
+                MoveFileExW(
+                    PCWSTR(tmp_lnk_wide.as_ptr()),
+                    PCWSTR(lnk_wide.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING,
+                )
+            };
+            match move_res {
+                Ok(()) => {
+                    last_move_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = is_retryable_hresult(err.code());
+                    last_move_err = Some(err);
+                    if retryable && let Some(&delay_ms) = SHORTCUT_IO_RETRY_DELAYS_MS.get(attempt) {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_move_err {
+            let _ = fs::remove_file(&tmp_lnk_path);
+            return Err(sys_err(
+                "create_shortcut",
+                format!(
+                    "MoveFileExW atomic replace failed for '{}': {err}",
                     lnk_path.display()
                 ),
             ));
@@ -950,14 +1018,24 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn remove_shortcut(&self, path: &Path) -> Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
+        let initial_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let remove_as_dir_reparse = is_reparse_or_symlink(&initial_meta)
+            && ((initial_meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                || initial_meta.file_type().is_dir());
 
         let mut last_err = None;
         for attempt in 0..=SHORTCUT_IO_RETRY_DELAYS_MS.len() {
             clear_readonly_attribute(path);
-            match fs::remove_file(path) {
+            let remove_res = if remove_as_dir_reparse {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+            match remove_res {
                 Ok(()) => {
                     notify_shortcut_shell_change(path, SHCNE_DELETE);
                     return Ok(());
@@ -2097,6 +2175,21 @@ fn clear_readonly_attribute(path: &Path) {
     }
 }
 
+/// 判断 `symlink_metadata` 对应的路径条目是否为符号链接或 NTFS 重解析点（含 Junction）。
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+/// 仅解除符号链接或 NTFS 重解析点本身而不跟随目标（Windows 目录符号链接/Junction 必须用 `remove_dir`）。
+fn remove_reparse_point_no_follow(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    clear_readonly_attribute(path);
+    if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0 || meta.file_type().is_dir() {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// 递归清除只读属性并删除目录树（遇重解析点/符号链接仅移除链接本身，不递归进入目标目录）。
 fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
@@ -2104,14 +2197,10 @@ fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    clear_readonly_attribute(path);
-    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-    if meta.file_type().is_symlink() || is_reparse {
-        if meta.file_type().is_dir() {
-            return fs::remove_dir(path);
-        }
-        return fs::remove_file(path);
+    if is_reparse_or_symlink(&meta) {
+        return remove_reparse_point_no_follow(path, &meta);
     }
+    clear_readonly_attribute(path);
     if !meta.file_type().is_dir() {
         return fs::remove_file(path);
     }
@@ -2691,6 +2780,151 @@ mod tests {
         assert_eq!(
             adapter.probe_shortcut(&req).expect("probe drifted"),
             ProbeStatus::Drifted
+        );
+    }
+
+    /// 创建无需管理员权限的 NTFS 目录 Junction（用于验证重解析点边界行为）。
+    fn create_test_junction(link: &Path, target: &Path) {
+        let link_win = link.to_string_lossy().replace('/', "\\");
+        let target_win = target.to_string_lossy().replace('/', "\\");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link_win, &target_win])
+            .output()
+            .expect("cmd mklink /J should execute");
+        assert!(
+            output.status.success(),
+            "cmd mklink /J should succeed for '{}' -> '{}': stdout={}, stderr={}",
+            link_win,
+            target_win,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn windows_remove_dir_all_unlinks_junction_and_dangling_junction_without_following() {
+        let adapter = WindowsSystemAdapter::new();
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+
+        // 1. 指向外部目录的顶层 Junction：应仅解除 Junction 本身，绝不删除外部目录内容。
+        let external_dir = temp_dir.path().join("external_keep");
+        fs::create_dir_all(&external_dir).expect("create external_dir");
+        let sentinel = external_dir.join("sentinel.txt");
+        fs::write(&sentinel, b"KEEP_WIN").expect("write sentinel");
+
+        let top_junction = temp_dir.path().join("top_junction");
+        create_test_junction(&top_junction, &external_dir);
+        assert!(
+            adapter
+                .is_symlink_or_reparse_point(&top_junction)
+                .expect("junction should be detected as reparse point")
+        );
+        adapter
+            .remove_dir_all(&top_junction)
+            .expect("remove_dir_all should unlink top-level junction");
+        assert!(fs::symlink_metadata(&top_junction).is_err());
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel must survive"),
+            b"KEEP_WIN"
+        );
+
+        // 2. 悬空 Junction（目标已被删）：不应因 Path::exists() == false 而被静默跳过。
+        let transient_target = temp_dir.path().join("transient_target");
+        fs::create_dir_all(&transient_target).expect("create transient_target");
+        let dangling_junction = temp_dir.path().join("dangling_junction");
+        create_test_junction(&dangling_junction, &transient_target);
+        fs::remove_dir(&transient_target).expect("remove transient_target");
+        assert!(!dangling_junction.exists());
+        assert!(fs::symlink_metadata(&dangling_junction).is_ok());
+
+        adapter
+            .remove_dir_all(&dangling_junction)
+            .expect("remove_dir_all should unlink dangling junction");
+        assert!(fs::symlink_metadata(&dangling_junction).is_err());
+
+        // 3. 嵌套在目录树内的 Junction（含悬空嵌套 Junction）：仅解除 Junction 本身，绝不递归外部目标。
+        let tree = temp_dir.path().join("install_tree");
+        let sub_dir = tree.join("sub");
+        fs::create_dir_all(&sub_dir).expect("create tree");
+        create_test_junction(&sub_dir.join("nested_junction"), &external_dir);
+        let nested_transient_target = temp_dir.path().join("nested_transient_target");
+        fs::create_dir_all(&nested_transient_target).expect("create nested_transient_target");
+        let nested_dangling = sub_dir.join("nested_dangling_junction");
+        create_test_junction(&nested_dangling, &nested_transient_target);
+        fs::remove_dir(&nested_transient_target).expect("remove nested_transient_target");
+        assert!(!nested_dangling.exists());
+        assert!(fs::symlink_metadata(&nested_dangling).is_ok());
+        adapter
+            .remove_dir_all(&tree)
+            .expect("remove_dir_all should remove tree with nested junction");
+        assert!(fs::symlink_metadata(&tree).is_err());
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel must survive nested junction removal"),
+            b"KEEP_WIN"
+        );
+    }
+
+    #[test]
+    fn windows_create_and_remove_shortcut_replace_reparse_point_without_following() {
+        use unbound_installer_core::ProbeStatus;
+
+        let adapter = WindowsSystemAdapter::new();
+        let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
+        let target_exe = temp_dir.path().join("reparse_demo.exe");
+        fs::write(&target_exe, b"MZ_STUB").expect("write target exe");
+        let external_dir = temp_dir.path().join("external_target");
+        fs::create_dir_all(&external_dir).expect("create external_dir");
+        let sentinel = external_dir.join("guard.txt");
+        fs::write(&sentinel, b"UNTOUCHED").expect("write sentinel");
+
+        let unique_name = format!("UnboundReparseTest-{}", std::process::id());
+        let req = ShortcutRequest {
+            app_id: "com.unbound.winreparse".to_owned(),
+            name: unique_name,
+            target: target_exe,
+            arguments: None,
+            working_dir: temp_dir.path().to_path_buf(),
+            description: None,
+            icon: None,
+            icon_index: 0,
+            app_user_model_id: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            terminal: false,
+            location: ShortcutLocation::Desktop,
+            scope: InstallScope::PerUser,
+            program_folder: None,
+        };
+
+        let lnk_path = adapter.expected_shortcut_paths(&req)[0].clone();
+        create_test_junction(&lnk_path, &external_dir);
+        let _guard = TempShortcutGuard(lnk_path.clone());
+
+        assert_eq!(
+            adapter
+                .probe_shortcut(&req)
+                .expect("probe junction shortcut"),
+            ProbeStatus::Drifted
+        );
+
+        let created = adapter
+            .create_shortcut(&req)
+            .expect("create_shortcut should safely replace reparse point");
+        assert_eq!(created, lnk_path);
+        assert!(
+            !adapter
+                .is_symlink_or_reparse_point(&lnk_path)
+                .expect("replaced shortcut must be a regular file")
+        );
+        assert_eq!(
+            adapter
+                .probe_shortcut(&req)
+                .expect("probe repaired shortcut"),
+            ProbeStatus::Present
+        );
+        assert_eq!(
+            fs::read(&sentinel).expect("external target must remain untouched"),
+            b"UNTOUCHED"
         );
     }
 }

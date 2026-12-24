@@ -1232,33 +1232,75 @@ impl WizardViewModel {
 
     /// 消费一条来自安装引擎的进度事件并更新进度条、遥测指标与最近日志（BG-05）。
     pub fn apply_progress(&mut self, event: InstallProgress) {
-        self.current_stage = Some(event.stage);
-        self.progress_percent = event.percent.min(100);
-        self.stage_label = event.message.clone();
+        let _ = self.apply_progress_batch(std::iter::once(event));
+    }
 
-        if event.bytes_processed > self.bytes_processed {
-            self.last_byte_progress_ms = event.elapsed_ms;
+    /// 批量消费连续的进度事件，单次获取 `ConsoleBuffer` 可写引用以消除高频回调下的重复深拷贝。
+    ///
+    /// 当批次中发生阶段切换或进度首次达到 100% 时返回 `true`，提示 UI 层立即触发重绘而非等待节流窗口。
+    pub fn apply_progress_batch<I>(&mut self, events: I) -> bool
+    where
+        I: IntoIterator<Item = InstallProgress>,
+    {
+        let mut iter = events.into_iter().peekable();
+        if iter.peek().is_none() {
+            return false;
         }
-        if event.bytes_processed > 0 || event.total_bytes > 0 {
-            self.bytes_processed = event.bytes_processed;
-            self.total_bytes = event.total_bytes;
+        let (lower_bound, _) = iter.size_hint();
+        if lower_bound > 0 {
+            self.recent_logs.reserve(lower_bound);
         }
-        if event.bytes_per_second.is_some() {
-            self.bytes_per_second = event.bytes_per_second;
-        }
-        if event.eta_seconds.is_some() {
-            self.eta_seconds = event.eta_seconds;
-        }
-        if event.elapsed_ms > 0 {
-            self.elapsed_ms = event.elapsed_ms;
-        }
-        self.stage_percent = event.stage_percent.map(|p| p.min(100));
 
-        let log_line = match event.detail {
-            Some(detail) if !detail.is_empty() => format!("{} - {}", event.message, detail),
-            _ => event.message,
-        };
-        self.push_log(log_line);
+        // 每批次仅触发至多一次 Arc::make_mut，避免上一帧渲染树持有 Arc 时逐条事件深拷贝整份日志缓冲。
+        let console = Arc::make_mut(&mut self.console_buffer);
+        let mut urgent_repaint = false;
+
+        for event in iter {
+            let clamped_percent = event.percent.min(100);
+            if self.current_stage != Some(event.stage)
+                || (clamped_percent >= 100 && self.progress_percent < 100)
+            {
+                urgent_repaint = true;
+            }
+            self.current_stage = Some(event.stage);
+            self.progress_percent = clamped_percent;
+            if self.stage_label != event.message {
+                self.stage_label.clone_from(&event.message);
+            }
+
+            if event.bytes_processed > self.bytes_processed {
+                self.last_byte_progress_ms = event.elapsed_ms;
+            }
+            if event.bytes_processed > 0 || event.total_bytes > 0 {
+                self.bytes_processed = event.bytes_processed;
+                self.total_bytes = event.total_bytes;
+            }
+            if event.bytes_per_second.is_some() {
+                self.bytes_per_second = event.bytes_per_second;
+            }
+            if event.eta_seconds.is_some() {
+                self.eta_seconds = event.eta_seconds;
+            }
+            if event.elapsed_ms > 0 {
+                self.elapsed_ms = event.elapsed_ms;
+            }
+            self.stage_percent = event.stage_percent.map(|p| p.min(100));
+
+            let log_line = match event.detail {
+                Some(detail) if !detail.is_empty() => {
+                    let mut line = String::with_capacity(event.message.len() + 3 + detail.len());
+                    line.push_str(&event.message);
+                    line.push_str(" - ");
+                    line.push_str(&detail);
+                    line
+                }
+                _ => event.message,
+            };
+            console.push_line(LogStream::Stdout, LogLevel::Info, &log_line);
+            self.recent_logs.push(log_line);
+        }
+
+        urgent_repaint
     }
 
     /// 标记安装成功并跳转到 `Complete` 页。
@@ -1445,11 +1487,6 @@ impl WizardViewModel {
             InstallAction::Upgrade => "Preparing upgrade...".to_owned(),
             InstallAction::Install => "Preparing installation...".to_owned(),
         };
-    }
-
-    /// 追加一条常规标准输出日志（BG-06：不再静默截断）。
-    fn push_log(&mut self, line: String) {
-        self.push_log_with(LogStream::Stdout, LogLevel::Info, line);
     }
 
     /// 按指定流与日志级别追加一条日志，同步写入共享 `ConsoleBuffer` 与完整日志列表（BG-06）。
@@ -3099,5 +3136,67 @@ mod tests {
         assert_eq!(repair_vm.page(), WizardPage::Error);
         assert!(repair_vm.restart_from_error());
         assert_eq!(repair_vm.page(), WizardPage::Installing);
+    }
+
+    #[test]
+    fn apply_progress_batch_reuses_console_buffer_and_detects_urgent_transitions() {
+        let mut vm = WizardViewModel::new(
+            sample_manifest(false),
+            ExistingInstallState::NotInstalled,
+            r"C:\Apps\Demo",
+        );
+
+        // 模拟上一帧 TerminalView 持有 Arc<ConsoleBuffer> 引用。
+        let prev_frame_buf = Arc::clone(vm.console_buffer());
+        assert_eq!(Arc::strong_count(vm.console_buffer()), 2);
+
+        // 首批包含阶段切换，应返回 urgent = true，且仅发生一次写时复制后整批原地写入。
+        let first_batch: Vec<InstallProgress> = (0..100)
+            .map(|i| {
+                InstallProgress::new(
+                    InstallStage::Extracting,
+                    (i / 2) as u8,
+                    "Extracting files...",
+                    Some(format!("file_{i}.bin")),
+                )
+            })
+            .collect();
+        assert!(vm.apply_progress_batch(first_batch));
+        assert_eq!(prev_frame_buf.len(), 0);
+        assert_eq!(vm.console_buffer().len(), 100);
+        assert_eq!(vm.recent_logs().len(), 100);
+        assert_eq!(vm.stage_label(), "Extracting files...");
+        assert_eq!(vm.progress_percent(), 49);
+
+        // 同阶段中段批次（未切阶段、未达 100%）应返回 urgent = false。
+        let mid_batch: Vec<InstallProgress> = (100..150)
+            .map(|i| {
+                InstallProgress::new(
+                    InstallStage::Extracting,
+                    60,
+                    "Extracting files...",
+                    Some(format!("file_{i}.bin")),
+                )
+            })
+            .collect();
+        assert!(!vm.apply_progress_batch(mid_batch));
+        assert_eq!(vm.console_buffer().len(), 150);
+        assert_eq!(vm.recent_logs().len(), 150);
+
+        // 到达 100% 或切入新阶段应返回 urgent = true。
+        assert!(vm.apply_progress_batch(vec![InstallProgress::new(
+            InstallStage::Extracting,
+            100,
+            "Extracting files...",
+            None,
+        )]));
+        assert!(vm.apply_progress_batch(vec![InstallProgress::new(
+            InstallStage::CreatingShortcuts,
+            100,
+            "Configuring shortcuts...",
+            None,
+        )]));
+        assert_eq!(vm.stage_label(), "Configuring shortcuts...");
+        assert_eq!(vm.console_buffer().len(), 152);
     }
 }
