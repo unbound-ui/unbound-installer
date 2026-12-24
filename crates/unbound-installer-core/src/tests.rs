@@ -3663,3 +3663,117 @@ fn uninstall_blocks_receipt_files_and_uninstaller_outside_install_dir() {
         uninstall_outcome.warnings
     );
 }
+
+#[test]
+fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_hints() {
+    use crate::vars::{
+        TemplateScope, expand_path_checked, find_all_unexpanded_placeholders, preview_default_dirs,
+        validate_template,
+    };
+
+    // 1. 复现真实事故：{local_app_data}\Unbound\EngineHub 必须在 manifest.validate() 阶段被直接拒绝并给出修复建议。
+    let mut manifest = sample_manifest("1.0.0");
+    manifest.install.default_dir_user = "{local_app_data}\\Unbound\\EngineHub".to_owned();
+    let err = manifest
+        .validate()
+        .expect_err("illegal {local_app_data} placeholder must fail manifest.validate()");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("{local_app_data}") && msg.contains("%LOCALAPPDATA%"),
+        "error should cite the bad placeholder and suggest %LOCALAPPDATA%, got: {msg}"
+    );
+
+    // 2. PreInstall 作用域不允许引用 {install_dir}（安装目录尚未确定）。
+    let mut manifest_pre = sample_manifest("1.0.0");
+    manifest_pre.install.default_dir_user = "{install_dir}\\SubDir".to_owned();
+    let err = manifest_pre
+        .validate()
+        .expect_err("{install_dir} must be rejected in default_dir_user (PreInstall scope)");
+    assert!(
+        err.to_string().contains("{install_dir}"),
+        "expected {{install_dir}} error, got: {}",
+        err
+    );
+
+    // 3. 未知 Unix 风格 $VAR / ${VAR} 占位符必须被拒绝。
+    let mut manifest_unix = sample_manifest("1.0.0");
+    manifest_unix.install.default_dir_user = "$UNKNOWN_ROOT/Unbound/EngineHub".to_owned();
+    let err = manifest_unix
+        .validate()
+        .expect_err("unknown $UNKNOWN_ROOT must fail manifest.validate()");
+    assert!(
+        err.to_string().contains("$UNKNOWN_ROOT"),
+        "expected $UNKNOWN_ROOT error, got: {}",
+        err
+    );
+
+    // 4. 相对默认安装路径必须被预展开门禁拒绝。
+    let mut manifest_rel = sample_manifest("1.0.0");
+    manifest_rel.install.default_dir_user = "Unbound\\EngineHub".to_owned();
+    let err = manifest_rel
+        .validate()
+        .expect_err("relative default_dir_user must fail dry-run validation");
+    assert!(
+        err.to_string().contains("absolute"),
+        "expected absolute path error, got: {}",
+        err
+    );
+
+    // 5. 不成对花括号必须被 validate_template 与 expand_path_checked 拒绝。
+    assert!(
+        validate_template(
+            "%LOCALAPPDATA%\\Unbound\\{broken",
+            "install.default_dir_user",
+            TemplateScope::PreInstall
+        )
+        .is_err()
+    );
+    let valid_manifest = sample_manifest("1.0.0");
+    let sys = StubSystem::new();
+    let ctx = VarContext::from_manifest(&valid_manifest, None);
+    assert!(expand_path_checked("C:\\Apps\\{unknown_var}\\Hub", &ctx, &sys).is_err());
+    assert!(expand_path_checked("C:\\Apps\\$UNKNOWN_ENV\\Hub", &ctx, &sys).is_err());
+    assert!(expand_path_checked("C:\\Apps\\{unclosed", &ctx, &sys).is_err());
+
+    // 6. Windows GUID（如注册表 CLSID）不被误报为非法花括号占位符。
+    let guid_subkey = "Software\\Classes\\CLSID\\{12345678-1234-1234-1234-1234567890AB}";
+    assert!(
+        find_all_unexpanded_placeholders(guid_subkey).is_empty(),
+        "Windows GUID must not be treated as unexpanded placeholder"
+    );
+    assert!(
+        validate_template(
+            guid_subkey,
+            "registry_entries[0].subkey",
+            TemplateScope::PostInstall
+        )
+        .is_ok()
+    );
+
+    // 7. PostInstall 作用域（如 storage_paths、shortcuts、hooks）对未知花括号占位符同样拒绝。
+    let mut manifest_post = sample_manifest("1.0.0");
+    manifest_post.storage_paths.push(StoragePathSpec {
+        path: "{local_app_data}\\MyApp\\Cache".to_owned(),
+        category: StorageCategory::Cache,
+        cleanup_policy: CleanupPolicy::RemoveByDefault,
+        prune_empty_parent: false,
+        match_glob: None,
+    });
+    assert!(
+        manifest_post.validate().is_err(),
+        "storage_paths with {{local_app_data}} must be rejected"
+    );
+
+    // 8. 合法清单应通过 preview_default_dirs 并产出无占位符的绝对路径预览。
+    let preview = preview_default_dirs(&valid_manifest).expect("valid manifest preview succeeds");
+    let user_str = preview.user.to_string_lossy();
+    let machine_str = preview.machine.to_string_lossy();
+    assert!(
+        !user_str.contains('%') && !user_str.contains('{'),
+        "unexpected user preview: {user_str}"
+    );
+    assert!(
+        !machine_str.contains('%') && !machine_str.contains('{'),
+        "unexpected machine preview: {machine_str}"
+    );
+}

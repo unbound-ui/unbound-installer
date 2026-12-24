@@ -67,6 +67,8 @@ pub use crate::traits::{
     ProgressSink, ProgressTelemetry, ShortcutRequest, SystemAdapter,
 };
 pub use crate::vars::{
-    VarContext, expand_path, expand_path_checked, expand_template, find_unexpanded_env_vars,
-    validate_template_env_vars,
+    ResolvedDefaultDirs, TemplateScope, VarContext, expand_path, expand_path_checked,
+    expand_template, find_all_unexpanded_placeholders, find_unexpanded_brace_vars,
+    find_unexpanded_env_vars, find_unexpanded_unix_env_vars, preview_default_dirs,
+    validate_template, validate_template_env_vars,
 };

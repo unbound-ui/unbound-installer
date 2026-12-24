@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Args, Parser, Subcommand};
-use unbound_installer_core::{InstallerError, InstallerManifest, Result};
+use unbound_installer_core::{InstallerError, InstallerManifest, Result, preview_default_dirs};
 use unbound_installer_pack::{
     DEFAULT_COMPRESSION_LEVEL, PackSummary, UpkgInspection, UpkgPacker, UpkgReader,
 };
@@ -141,12 +141,15 @@ pub fn run_cli(cli: Cli) -> Result<String> {
         }
         CliCommand::Validate(args) => {
             let manifest = cmd_validate(&args.manifest)?;
+            let preview = preview_default_dirs(&manifest)?;
             Ok(format!(
-                "Manifest valid: {} ({}) v{} with {} component(s)",
+                "Manifest valid: {} ({}) v{} with {} component(s)\n  default_dir_user preview:    {}\n  default_dir_machine preview: {}",
                 manifest.app.name,
                 manifest.app.id,
                 manifest.app.version,
-                manifest.components.len()
+                manifest.components.len(),
+                preview.user.display(),
+                preview.machine.display()
             ))
         }
         CliCommand::Pack(args) => {
@@ -194,6 +197,12 @@ executable = "{exe_slug}.exe"
 [install]
 scope = "per_user"
 default_scope = "per_user"
+# Supported placeholders:
+#   Env vars (Windows/Unix): %LOCALAPPDATA%, %APPDATA%, %PROGRAMFILES%, %USERPROFILE%, $HOME
+#   Built-in braces:         {{app_id}}, {{app_name}}, {{app_version}}, {{publisher}}
+#   Post-install only:       {{install_dir}} (not allowed in default_dir_user / default_dir_machine)
+default_dir_user = "%LOCALAPPDATA%\\Programs\\{{app_name}}"
+default_dir_machine = "%PROGRAMFILES%\\{{app_name}}"
 allow_dir_change = true
 allow_scope_change = false
 register_uninstaller = true
