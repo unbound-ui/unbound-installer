@@ -305,13 +305,18 @@ jobs:
           files = []
           for name in ["unbound-launcher.exe", "unbound-updater-helper.exe"]:
               data = (dist / name).read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              size = len(data)
               files.append({
                   "path": name,
                   "component": "core",
-                  "size": len(data),
-                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": size,
+                  "sha256": sha,
                   "executable": True,
-                  "url": f"{base_url}/{name}",
+                  "archive_url": f"{base_url}/{name}",
+                  "archive_sha256": sha,
+                  "archive_size": size,
+                  "compression": "none",
               })
 
           manifest = {
@@ -320,7 +325,7 @@ jobs:
               "channel": "preview" if "-" in version else "stable",
               "platform": "launcher-windows-x64",
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "components": {"core": {"mutable": True}},
+              "components": [{"id": "core", "immutable": False}],
               "files": files,
               "deltas": [],
               "removed_files": [],
