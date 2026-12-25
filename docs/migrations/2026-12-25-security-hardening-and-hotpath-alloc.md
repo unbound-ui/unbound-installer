@@ -1,6 +1,6 @@
 ---
 id: 2026-12-25-security-hardening-and-hotpath-alloc
-kind: non-breaking
+kind: new-system
 crates:
   - unbound-installer-cli
   - unbound-installer-pack
