@@ -10,7 +10,6 @@ use unbound_installer_pack::{
     DEFAULT_COMPRESSION_LEVEL, PackSummary, UpkgInspection, UpkgPacker, UpkgReader,
 };
 
-/// 开发者打包与包检视命令行顶层参数。
 #[derive(Debug, Parser)]
 #[command(
     name = "unbound-installer-cli",
@@ -18,117 +17,147 @@ use unbound_installer_pack::{
     about = "Developer CLI for creating, validating, inspecting, and verifying UPKG installers"
 )]
 pub struct Cli {
-    /// 需要执行的子命令。
     #[command(subcommand)]
     pub command: CliCommand,
 }
 
-/// 支持的 CLI 子命令集合。
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
-    /// 生成规范的模板 `installer.toml` 清单文件。
     #[command(about = "Generate a starter installer.toml manifest template")]
     Init(InitArgs),
 
-    /// 解析并校验 `installer.toml` 清单文件。
     #[command(about = "Parse and validate an installer.toml manifest")]
     Validate(ValidateArgs),
 
-    /// 将清单、源目录与可选 Stub 打包为单文件 `UPKG` 安装程序。
     #[command(about = "Pack a manifest, source directory, and optional stub into a UPKG package")]
     Pack(PackArgs),
 
-    /// 零解压读取并展示 `UPKG` 安装包元数据与组件列表。
     #[command(about = "Inspect UPKG metadata and components without decompressing payload")]
     Inspect(InspectArgs),
 
-    /// 全量流式校验 `UPKG` 安装包的 SHA-256 完整性。
     #[command(about = "Verify the SHA-256 integrity of a UPKG package")]
     Verify(VerifyArgs),
 }
 
-/// `init` 子命令参数。
 #[derive(Debug, Clone, Args)]
 pub struct InitArgs {
-    /// 输出清单文件路径。
-    #[arg(long, value_name = "FILE", default_value = "installer.toml")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "installer.toml",
+        help = "输出清单文件路径。" // lang-ok: clap CLI help text
+    )]
     pub output: PathBuf,
 
-    /// 应用唯一标识符（反向域名或 slug）。
-    #[arg(long, value_name = "ID", default_value = "com.example.myapp")]
+    #[arg(
+        long,
+        value_name = "ID",
+        default_value = "com.example.myapp",
+        help = "应用唯一标识符（反向域名或 slug）。" // lang-ok: clap CLI help text
+    )]
     pub app_id: String,
 
-    /// 应用展示名称。
-    #[arg(long, value_name = "NAME", default_value = "My Application")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "My Application",
+        help = "应用展示名称。" // lang-ok: clap CLI help text
+    )]
     pub name: String,
 
-    /// 应用 SemVer 版本号。
-    #[arg(long, value_name = "VER", default_value = "0.1.0")]
+    #[arg(
+        long,
+        value_name = "VER",
+        default_value = "0.1.0",
+        help = "应用 SemVer 版本号。" // lang-ok: clap CLI help text
+    )]
     pub version: String,
 }
 
-/// `validate` 子命令参数。
 #[derive(Debug, Clone, Args)]
 pub struct ValidateArgs {
-    /// 待校验的 `installer.toml` 文件路径。
-    #[arg(value_name = "MANIFEST")]
+    #[arg(
+        value_name = "MANIFEST",
+        help = "待校验的 `installer.toml` 文件路径。" // lang-ok: clap CLI help text
+    )]
     pub manifest: PathBuf,
 }
 
-/// `pack` 子命令参数。
 #[derive(Debug, Clone, Args)]
 pub struct PackArgs {
-    /// 清单文件路径。
-    #[arg(long, value_name = "MANIFEST")]
+    #[arg(
+        long,
+        value_name = "MANIFEST",
+        help = "清单文件路径。" // lang-ok: clap CLI help text
+    )]
     pub manifest: PathBuf,
 
-    /// 载荷文件源目录路径。
-    #[arg(long, value_name = "DIR")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "载荷文件源目录路径。" // lang-ok: clap CLI help text
+    )]
     pub source: PathBuf,
 
-    /// 输出安装包文件路径。
-    #[arg(long, value_name = "OUT")]
+    #[arg(
+        long,
+        value_name = "OUT",
+        help = "输出安装包文件路径。" // lang-ok: clap CLI help text
+    )]
     pub output: PathBuf,
 
-    /// 可选前置自解压 Stub 可执行文件路径（省略时输出纯包）。
-    #[arg(long, value_name = "STUB_EXE")]
+    #[arg(
+        long,
+        value_name = "STUB_EXE",
+        help = "可选前置自解压 Stub 可执行文件路径（省略时输出纯包）。" // lang-ok: clap CLI help text
+    )]
     pub stub: Option<PathBuf>,
 
-    /// 可选应用图标文件路径（支持 `.png` 或 `.ico`；Windows 上同时注入 PE Stub 图标资源）。
-    #[arg(long, value_name = "ICON")]
+    #[arg(
+        long,
+        value_name = "ICON",
+        help = "可选应用图标文件路径（支持 `.png` 或 `.ico`；Windows 上同时注入 PE Stub 图标资源）。" // lang-ok: clap CLI help text
+    )]
     pub icon: Option<PathBuf>,
 
-    /// Zstd 压缩级别（1..=22）。
     #[arg(
         long,
         value_name = "LEVEL",
         default_value_t = DEFAULT_COMPRESSION_LEVEL,
-        value_parser = clap::value_parser!(i32).range(1..=22)
+        value_parser = clap::value_parser!(i32).range(1..=22),
+        help = "Zstd 压缩级别（1..=22）。" // lang-ok: clap CLI help text
     )]
     pub level: i32,
 
-    /// 打包完成后调用的外部签名钩子命令（会将输出路径作为最后一个参数传入）。
-    #[arg(long, value_name = "CMD")]
+    #[arg(
+        long,
+        value_name = "CMD",
+        help = "打包完成后调用的外部签名钩子命令（会将输出路径作为最后一个参数传入）。" // lang-ok: clap CLI help text
+    )]
     pub sign_hook: Option<String>,
 }
 
-/// `inspect` 子命令参数。
 #[derive(Debug, Clone, Args)]
 pub struct InspectArgs {
-    /// 待检视的 `UPKG` 文件路径。
-    #[arg(value_name = "PACKAGE")]
+    #[arg(
+        value_name = "PACKAGE",
+        help = "待检视的 `UPKG` 文件路径。" // lang-ok: clap CLI help text
+    )]
     pub package: PathBuf,
 
-    /// 以格式化 JSON 输出检视结果。
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "以格式化 JSON 输出检视结果。" // lang-ok: clap CLI help text
+    )]
     pub json: bool,
 }
 
-/// `verify` 子命令参数。
 #[derive(Debug, Clone, Args)]
 pub struct VerifyArgs {
-    /// 待校验完整性的 `UPKG` 文件路径。
-    #[arg(value_name = "PACKAGE")]
+    #[arg(
+        value_name = "PACKAGE",
+        help = "待校验完整性的 `UPKG` 文件路径。" // lang-ok: clap CLI help text
+    )]
     pub package: PathBuf,
 }
 
