@@ -1995,14 +1995,14 @@ mod tests {
     fn deterministic_desktop_filename_avoids_non_ascii_and_multi_entry_collisions() {
         let mut primary = sample_shortcut_request();
         primary.app_id = "com.example.zh".to_owned();
-        primary.name = "中文应用".to_owned(); // lang-ok: test localized desktop/app name
-        primary.program_folder = Some("中文应用".to_owned()); // lang-ok: test localized desktop/app name
+        primary.name = "中文应用".to_owned();
+        primary.program_folder = Some("中文应用".to_owned());
 
         let mut secondary_a = primary.clone();
-        secondary_a.name = "中文配置工具".to_owned(); // lang-ok: test localized desktop/app name
+        secondary_a.name = "中文配置工具".to_owned();
 
         let mut secondary_b = primary.clone();
-        secondary_b.name = "中文日志查看器".to_owned(); // lang-ok: test localized desktop/app name
+        secondary_b.name = "中文日志查看器".to_owned();
 
         let mut other_app = primary.clone();
         other_app.app_id = "com.other.zh".to_owned();
@@ -2031,7 +2031,7 @@ mod tests {
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&cfg).expect("create config dir");
 
-        let jp_desktop = home.join("デスクトップ"); // lang-ok: test localized desktop/app name
+        let jp_desktop = home.join("デスクトップ");
         write_executable_script(
             &bin_dir,
             "xdg-user-dir",
@@ -2057,10 +2057,10 @@ mod tests {
                 .contains(&jp_desktop)
         );
 
-        let zh_desktop = home.join("桌面"); // lang-ok: test localized desktop/app name
+        let zh_desktop = home.join("桌面");
         fs::write(
             cfg.join("user-dirs.dirs"),
-            "# comment\nXDG_DESKTOP_DIR=\"$HOME/桌面\"\n", // lang-ok: test localized desktop/app name
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/桌面\"\n",
         )
         .expect("write user-dirs.dirs");
         let adapter_l2 = NativeSystemAdapter::with_state_dir(tmp.path().join("state2"))
@@ -2110,7 +2110,7 @@ mod tests {
         fs::create_dir_all(&bob_desktop).expect("create bob desktop");
         fs::write(
             alice_home.join(".config").join("user-dirs.dirs"),
-            "XDG_DESKTOP_DIR=\"$HOME/桌面\"\n", // lang-ok: test localized desktop/app name
+            "XDG_DESKTOP_DIR=\"$HOME/桌面\"\n",
         )
         .expect("write alice user-dirs");
 
@@ -2140,7 +2140,7 @@ mod tests {
             .create_shortcuts(&req)
             .expect("create PerMachine desktop shortcuts with SUDO_USER");
         let expected_skel = skel_desktop.join("com.dunting.app.desktop");
-        let expected_alice = alice_home.join("桌面").join("com.dunting.app.desktop"); // lang-ok: test localized desktop/app name
+        let expected_alice = alice_home.join("桌面").join("com.dunting.app.desktop");
         assert_eq!(
             created_sudo,
             vec![expected_skel.clone(), expected_alice.clone()]

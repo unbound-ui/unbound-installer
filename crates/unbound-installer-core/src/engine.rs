@@ -198,7 +198,7 @@ pub(crate) fn classify_receipt_shortcut_is_desktop(
     }
 
     let norm = normalize_path_ci(path);
-    const DESKTOP_SEGMENT_ZH: &str = "桌面"; // lang-ok: localized Chinese desktop folder name fallback
+    const DESKTOP_SEGMENT_ZH: &str = "桌面";
     if norm
         .split('/')
         .any(|seg| seg == "desktop" || seg == DESKTOP_SEGMENT_ZH)

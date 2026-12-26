@@ -518,13 +518,10 @@ impl ArtifactProvider for PathEntryProvider {
             mandatory: false,
             requires_elevation: ctx.receipt.scope == InstallScope::PerMachine,
             builtin_i18n_key: Some("artifact.integration.path".to_owned()),
-            label: localized_pair(
-                "Add to PATH",
-                "添加到 PATH 环境变量", // lang-ok: localized Chinese fallback label for artifacts protocol
-            ),
+            label: localized_pair("Add to PATH", "添加到 PATH 环境变量"),
             description: localized_pair(
                 "Add the application command-line directory to PATH",
-                "将应用命令行目录添加到 PATH 环境变量", // lang-ok: localized Chinese fallback description for artifacts protocol
+                "将应用命令行目录添加到 PATH 环境变量",
             ),
         }))
     }
@@ -649,13 +646,10 @@ impl ArtifactProvider for FileAssociationProvider {
             mandatory: false,
             requires_elevation: ctx.receipt.scope == InstallScope::PerMachine,
             builtin_i18n_key: Some("artifact.integration.file_associations".to_owned()),
-            label: localized_pair(
-                "File associations",
-                "文件关联", // lang-ok: localized Chinese fallback label for artifacts protocol
-            ),
+            label: localized_pair("File associations", "文件关联"),
             description: localized_pair(
                 "Associate supported file extensions with this application",
-                "将支持的文件扩展名关联到此应用", // lang-ok: localized Chinese fallback description for artifacts protocol
+                "将支持的文件扩展名关联到此应用",
             ),
         }))
     }
@@ -769,26 +763,17 @@ fn query_shortcut_group(
         (
             ARTIFACT_ID_DESKTOP_SHORTCUT,
             "artifact.shortcut.desktop",
-            localized_pair(
-                "Desktop shortcut",
-                "桌面快捷方式", // lang-ok: localized Chinese fallback label for artifacts protocol
-            ),
-            localized_pair(
-                "Create a shortcut on the desktop",
-                "在桌面创建应用快捷方式", // lang-ok: localized Chinese fallback description for artifacts protocol
-            ),
+            localized_pair("Desktop shortcut", "桌面快捷方式"),
+            localized_pair("Create a shortcut on the desktop", "在桌面创建应用快捷方式"),
         )
     } else {
         (
             ARTIFACT_ID_START_MENU_SHORTCUT,
             "artifact.shortcut.start_menu",
-            localized_pair(
-                "Start Menu shortcut",
-                "开始菜单快捷方式", // lang-ok: localized Chinese fallback label for artifacts protocol
-            ),
+            localized_pair("Start Menu shortcut", "开始菜单快捷方式"),
             localized_pair(
                 "Create a shortcut in the Start Menu or application launcher",
-                "在开始菜单或应用启动器中创建应用快捷方式", // lang-ok: localized Chinese fallback description for artifacts protocol
+                "在开始菜单或应用启动器中创建应用快捷方式",
             ),
         )
     };
@@ -1249,19 +1234,13 @@ mod tests {
     fn protocol_query_plan_and_result_json_roundtrip_matches_v1_schema() {
         let mut label = BTreeMap::new();
         label.insert("en".to_owned(), "Desktop shortcut".to_owned());
-        label.insert(
-            "zh-CN".to_owned(),
-            "桌面快捷方式".to_owned(), // lang-ok: protocol v1 schema test literal
-        );
+        label.insert("zh-CN".to_owned(), "桌面快捷方式".to_owned());
         let mut description = BTreeMap::new();
         description.insert(
             "en".to_owned(),
             "Create a shortcut on the desktop".to_owned(),
         );
-        description.insert(
-            "zh-CN".to_owned(),
-            "在桌面创建应用快捷方式".to_owned(), // lang-ok: protocol v1 schema test literal
-        );
+        description.insert("zh-CN".to_owned(), "在桌面创建应用快捷方式".to_owned());
 
         let query = ArtifactsQueryResponse {
             protocol_version: ARTIFACTS_PROTOCOL_VERSION,
