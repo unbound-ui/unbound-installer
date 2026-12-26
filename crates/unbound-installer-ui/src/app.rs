@@ -21,7 +21,8 @@ use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
     AlertDialogAction, AlertDialogCheckbox, AlertDialogSeverity, AppContext, AppEvent,
     AppEventSender, AppKey, Application, ConfirmTone, DevToolsPolicy, DirtyFlags, EventOutcome,
-    ScrollViewConfig, StandardAlertDialog, TimerToken, TitleBarSlots, ViewBuilder, WindowCommand,
+    HostCapabilities, HostProfile, ScrollViewConfig, StandardAlertDialog, TimerToken,
+    TitleBarSlots, ViewBuilder, WindowCommand,
 };
 use unbound_asset::AssetId;
 use unbound_icons::FluentIcon;
@@ -3795,7 +3796,11 @@ fn create_runner_with_icon(
     window_config: &WindowConfig,
     window_icon: Option<AppIcon>,
 ) -> Box<WindowedRunner<InstallerApp>> {
-    let runner = WindowedRunner::new(app, window_config);
+    let runner = WindowedRunner::with_host_capabilities(
+        app,
+        window_config,
+        HostCapabilities::from_profile(HostProfile::DesktopApp),
+    );
     Box::new(if let Some(icon) = window_icon {
         runner.with_app_icon(icon)
     } else {
