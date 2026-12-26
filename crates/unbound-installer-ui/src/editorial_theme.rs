@@ -1,81 +1,43 @@
-//! 静谧剧场（Editorial Noir / Ivory）三层自定义主题与组件样式表。
-//!
-//! 基于 `unbound-ui` ADR-0169 自定义主题能力，以纯数据形式成对注入 Light（Ivory 象牙纸）
-//! 与 Dark（Noir 静谧炭黑）双套调色板、应用级自定义令牌（`Token::custom(0..)`）与
-//! `WidgetStyleDefaults`，彻底褪去默认 Fluent 卡片与强调色痕迹，实现高对比、克制且随系统
-//! 浅深主题自动切换的编辑感视觉体系。
-
 use std::sync::Arc;
 
 use unbound_app::{CustomPaletteSet, StylePatch, WidgetStyleDefaults};
 use unbound_math::Color;
 use unbound_theme::{ThemeKind, Token};
 
-/// 1px 极细分割线与表格线（Light `#EAEBEF` / Dark `#212329`）。
 pub(crate) const TOKEN_HAIRLINE: Token = Token::custom(1);
-/// 较强描边与输入框边框（Light `#DCDDE2` / Dark `#2E313A`）。
 pub(crate) const TOKEN_HAIRLINE_STRONG: Token = Token::custom(2);
-/// 轻量下沉平面（许可正文框、日志框底色：Light `#F5F5F3` / Dark `#15171C`）。
 pub(crate) const TOKEN_SUBTLE_PLANE: Token = Token::custom(3);
-/// 克制信号强调色（进度条填充、已完成导轨段：Light `#4F46E5` / Dark `#818CF8`）。
 pub(crate) const TOKEN_SIGNAL: Token = Token::custom(4);
-/// 单色高对比主按钮底色（Light `#0F1115` / Dark `#F5F5F7`）。
 pub(crate) const TOKEN_MONO_CTA_BG: Token = Token::custom(5);
-/// 单色高对比主按钮悬停底色（Light `#272B34` / Dark `#FFFFFF`）。
 pub(crate) const TOKEN_MONO_CTA_HOVER: Token = Token::custom(6);
-/// 单色高对比主按钮前景色（Light `#FCFCFB` / Dark `#0E0F12`）。
 pub(crate) const TOKEN_MONO_CTA_FG: Token = Token::custom(7);
-/// 主墨色正文（Light `#0F1115` / Dark `#F5F5F7`）。
 pub(crate) const TOKEN_INK_1: Token = Token::custom(8);
 
-/// 静谧剧场在当前浅/深主题下的直接 RGBA8 色板（供自定义容器与左侧舞台使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EditorialSurfaceColors {
-    /// 主工作区画布底色。
     pub window_bg: [u8; 4],
-    /// 左侧建筑感导轨底色。
     pub rail_bg: [u8; 4],
-    /// 轻量下沉平面底色（如许可协议框、状态提示带）。
     pub subtle_plane: [u8; 4],
-    /// 1px 极细分割线色。
     pub hairline: [u8; 4],
-    /// 较强 1px 描边色。
     pub hairline_strong: [u8; 4],
-    /// 主墨色文字。
     pub ink_1: [u8; 4],
-    /// 次级正文文字。
     pub ink_2: [u8; 4],
-    /// 弱化元信息文字。
     pub ink_3: [u8; 4],
-    /// 左侧导轨单色几何徽章底色。
     pub monogram_bg: [u8; 4],
-    /// 左侧导轨单色几何徽章前景色。
     pub monogram_fg: [u8; 4],
-    /// 左侧导轨左上角微弱大气径向辉光中心色。
     pub rail_glow_center: [u8; 4],
-    /// 左侧导轨左上角微弱大气径向辉光外缘透明色。
     pub rail_glow_edge: [u8; 4],
-    /// 进度导轨已完成段颜色（信号强调色）。
     pub rail_done: [u8; 4],
-    /// 进度导轨当前段颜色（高对比主墨色）。
     pub rail_current: [u8; 4],
-    /// 进度导轨未到达段颜色。
     pub rail_idle: [u8; 4],
-    /// 成功状态指示色。
     pub ok: [u8; 4],
-    /// 成功状态柔底色。
     pub ok_soft: [u8; 4],
-    /// 警示状态指示色。
     pub warn: [u8; 4],
-    /// 错误/危险状态指示色。
     pub danger: [u8; 4],
-    /// 错误/危险状态柔底色。
     pub danger_soft: [u8; 4],
-    /// 信号强调色（用于进度数值、空间统计等少量聚焦点）。
     pub signal: [u8; 4],
 }
 
-/// 根据当前生效的 `ThemeKind` 与可选清单强调色解析静谧剧场直接 RGBA8 色板。
 #[must_use]
 pub(crate) fn editorial_surface_colors(
     theme: ThemeKind,
@@ -146,9 +108,6 @@ pub(crate) fn editorial_surface_colors(
     }
 }
 
-/// 构造静谧剧场（Editorial Noir / Ivory）成对 Light / Dark 自定义调色板。
-///
-/// `high_contrast` 保持缺省回落，确保系统高对比度辅助模式下自动使用框架高对比度色板。
 #[must_use]
 pub(crate) fn build_editorial_palettes(accent_hex: Option<&str>) -> CustomPaletteSet {
     let custom_rgb = accent_hex.and_then(parse_hex_rgb);
@@ -278,7 +237,6 @@ pub(crate) fn build_editorial_palettes(accent_hex: Option<&str>) -> CustomPalett
     CustomPaletteSet::new(light, dark)
 }
 
-/// 构造应用级静谧剧场组件默认样式表（锐利 4px 按钮、3px 复选框、3px 纤细进度条、平直细线输入框）。
 #[must_use]
 pub(crate) fn build_editorial_style_defaults() -> Arc<WidgetStyleDefaults> {
     Arc::new(
@@ -313,7 +271,6 @@ pub(crate) fn build_editorial_style_defaults() -> Arc<WidgetStyleDefaults> {
     )
 }
 
-/// 主操作按钮的单色高对比样式补丁（Light 炭黑底象牙字 / Dark 象牙底炭黑字）。
 #[must_use]
 pub(crate) const fn primary_cta_patch() -> StylePatch {
     StylePatch::new()
@@ -324,7 +281,6 @@ pub(crate) const fn primary_cta_patch() -> StylePatch {
         .with_radius(4.0)
 }
 
-/// 危险主操作按钮样式补丁（用于卸载确认等不可逆操作）。
 #[must_use]
 pub(crate) const fn danger_cta_patch() -> StylePatch {
     StylePatch::new()
@@ -334,7 +290,6 @@ pub(crate) const fn danger_cta_patch() -> StylePatch {
         .with_radius(4.0)
 }
 
-/// 解析 `#RRGGBB` 十六进制颜色为 sRGB 8-bit 三元组。
 pub(crate) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let raw = hex.trim().strip_prefix('#')?;
     if raw.len() != 6 {
@@ -346,7 +301,6 @@ pub(crate) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// 线性混合两个 8-bit 颜色通道（`t = 0.0` 取 `a`，`t = 1.0` 取 `b`）。
 fn blend_u8(a: u8, b: u8, t: f32) -> u8 {
     let mixed = f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0);
     mixed.round().clamp(0.0, 255.0) as u8

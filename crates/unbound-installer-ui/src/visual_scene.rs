@@ -1,9 +1,3 @@
-//! 确定性无副作用视觉预览场景构造器与窗口启动器。
-//!
-//! 供自动化实况视觉采集流水线（`--visual-scene <page>`）直接渲染全部 8 个
-//! [`WizardPage`] 页面的真实 Variant B（顶部极简步骤条 + 居中单栏 + 折叠详情抽屉）界面，
-//! 不读写磁盘或注册表，并禁用启动画面淡出延迟以便首帧稳定截取。
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,7 +23,6 @@ use crate::app::{
 use crate::i18n::{Locale, UiStrings, from_locale_tag};
 use crate::view_model::{WizardPage, WizardViewModel};
 
-/// 解析命令行 `--visual-scene` 名称为对应的 [`WizardPage`] 变体。
 #[must_use]
 pub fn parse_visual_scene(raw: &str) -> Option<WizardPage> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -47,13 +40,11 @@ pub fn parse_visual_scene(raw: &str) -> Option<WizardPage> {
     }
 }
 
-/// 解析命令行 `--visual-lang` 语言代码为 [`Locale`]（缺省回落至简体中文）。
 #[must_use]
 pub fn parse_visual_language(raw: Option<&str>) -> Locale {
     raw.and_then(from_locale_tag).unwrap_or(Locale::ZhCn)
 }
 
-/// 解析命令行 `--visual-theme` 或环境变量 `UNBOUND_THEME` 为 [`ThemePreference`]（缺省回落至浅色）。
 #[must_use]
 pub fn parse_visual_theme(raw: Option<&str>) -> ThemePreference {
     let env_val = std::env::var("UNBOUND_THEME").ok();
@@ -66,7 +57,6 @@ pub fn parse_visual_theme(raw: Option<&str>) -> ThemePreference {
     }
 }
 
-/// 构造用于视觉采图的丰富示例安装清单（含许可协议、快捷方式与多级组件树）。
 fn demo_visual_manifest(theme_mode: ThemePreference) -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -199,7 +189,6 @@ fn demo_visual_manifest(theme_mode: ThemePreference) -> InstallerManifest {
     }
 }
 
-/// 构造指定视觉预览场景的 [`InstallerApp`] 与目标语言。
 pub fn build_visual_scene_app(
     scene: &str,
     lang_code: Option<&str>,
@@ -368,7 +357,6 @@ pub fn build_visual_scene_app(
     Ok((app, exit_code, lang, title))
 }
 
-/// 启动无副作用的视觉回归预览窗口（禁用启动画面淡出与 Mica 透明材质以确保软光栅首帧清晰）。
 pub fn run_visual_scene_gui(
     scene: &str,
     lang_code: Option<&str>,
@@ -441,7 +429,6 @@ mod tests {
                     expected_page,
                     "scene {name} ({theme_arg}) should start on {expected_page:?}"
                 );
-                // 核验 Variant B 公共壳层节点存在。
                 assert!(
                     harness.runtime().widget_rect(keys::WIZARD_STEPS).is_some(),
                     "scene {name} ({theme_arg}) should render WIZARD_STEPS"
@@ -458,7 +445,6 @@ mod tests {
                     );
                 }
 
-                // 核验各场景对应的 Slice 1+2+3 新契约夹具数据完整。
                 match expected_page {
                     WizardPage::Options => {
                         assert!(

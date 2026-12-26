@@ -1,14 +1,3 @@
-//! 安装产物维护协议（`protocol_version = 1`）与可扩展 `ArtifactProvider` 注册表。
-//!
-//! 本模块为无载荷纯 Stub 维护模式提供版本化的声明式查询/变更协议，以及首批 4 类一等内置提供者：
-//! - [`DesktopShortcutProvider`]（桌面快捷方式）
-//! - [`StartMenuShortcutProvider`]（开始菜单 / 应用子文件夹快捷方式）
-//! - [`PathEntryProvider`]（PATH 环境变量条目）
-//! - [`FileAssociationProvider`]（一等文件扩展名关联）
-//!
-//! 所有产物仅按 `InstallReceipt::manifest_snapshot` 中的实际声明动态投影；
-//! 原始底层注册表条目（`registry_entries`）严禁自动暴露为可切换产物。
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -31,51 +20,35 @@ use crate::storage::{is_safe_cleanup_path, is_shared_namespace_path};
 use crate::traits::{FileAssociationRequest, ProbeStatus, ShortcutRequest, SystemAdapter};
 use crate::vars::{VarContext, expand_path, expand_template};
 
-/// 内置桌面快捷方式产物的稳定标识符。
 pub const ARTIFACT_ID_DESKTOP_SHORTCUT: &str = "shortcut.desktop";
 
-/// 内置开始菜单快捷方式产物的稳定标识符。
 pub const ARTIFACT_ID_START_MENU_SHORTCUT: &str = "shortcut.start_menu";
 
-/// 内置 PATH 环境变量产物的稳定标识符。
 pub const ARTIFACT_ID_PATH_ENTRY: &str = "integration.path";
 
-/// 内置文件扩展名关联产物的稳定标识符。
 pub const ARTIFACT_ID_FILE_ASSOCIATIONS: &str = "integration.file_associations";
 
-/// 安装产物所属功能分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactCategory {
-    /// 快捷方式类产物（桌面、开始菜单等）。
     Shortcuts,
-    /// 系统集成类产物（PATH 环境变量、文件关联等）。
     SystemIntegration,
-    /// 维护动作类产物（预留扩展）。
     Maintenance,
 }
 
-/// 安装产物的交互形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
-    /// 可开启、关闭或修复的开关型产物。
     Toggle,
-    /// 单次触发型维护动作（预留扩展）。
     Action,
 }
 
-/// 安装产物的实时状态诊断结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactState {
-    /// 产物已存在且关键目标、参数或命令与清单声明一致。
     Present,
-    /// 产物当前缺失或处于关闭状态。
     Missing,
-    /// 产物存在但目标、参数、命令已漂移，或组合条目仅部分存在。
     Drifted,
-    /// 产物在当前平台、作用域或收据快照下不可用。
     Unavailable,
 }
 
@@ -89,173 +62,107 @@ impl From<ProbeStatus> for ArtifactState {
     }
 }
 
-/// 维护协议中单类安装产物的完整描述符（含多语言兜底文案）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactDescriptor {
-    /// 产物稳定唯一标识符（如 `"shortcut.desktop"`）。
     pub id: String,
-    /// 产物功能分类。
     pub category: ArtifactCategory,
-    /// 产物交互形态。
     pub kind: ArtifactKind,
-    /// 产物当前实时探测状态。
     pub state: ArtifactState,
-    /// 是否为必选产物（`true` 时严禁执行 `disable`，仅在 `missing`/`drifted` 时允许 `repair`）。
     pub mandatory: bool,
-    /// 修改该产物是否需要管理员权限。
     pub requires_elevation: bool,
-    /// 可选的内置多语言词条键（供下游界面框架优先映射原生多语种翻译）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_i18n_key: Option<String>,
-    /// 多语种标题兜底映射（键为 BCP-47 语言标签，例如 `"en"`、`"zh-CN"`）。
     #[serde(default)]
     pub label: BTreeMap<String, String>,
-    /// 多语种说明文本兜底映射（键为 BCP-47 语言标签，例如 `"en"`、`"zh-CN"`）。
     #[serde(default)]
     pub description: BTreeMap<String, String>,
 }
 
-/// `artifacts query --json` 的版本化协议响应结构（`protocol_version = 1`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactsQueryResponse {
-    /// 协议版本号（当前固定为 [`ARTIFACTS_PROTOCOL_VERSION`]，即 `1`）。
     pub protocol_version: u32,
-    /// 应用唯一标识符。
     pub app_id: String,
-    /// 当前安装作用域（`"per_user"` 或 `"per_machine"`）。
     pub scope: InstallScope,
-    /// 当前进程执行变更前是否需要提权（`scope == PerMachine && !sys.is_elevated()`）。
     pub elevation_required: bool,
-    /// 当前平台是否支持交互式弹窗自提权。
     pub elevation_supported: bool,
-    /// 按当前安装清单快照动态投影出的产物描述符列表。
     pub artifacts: Vec<ArtifactDescriptor>,
 }
 
-/// 针对单个安装产物的维护动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactAction {
-    /// 启用（创建或注册）该产物。
     Enable,
-    /// 禁用（移除或注销）该产物。
     Disable,
-    /// 修复缺失或漂移的产物。
     Repair,
 }
 
-/// 批量维护计划中的单条产物操作指令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactOperation {
-    /// 目标产物稳定 ID。
     pub id: String,
-    /// 期望执行的维护动作。
     pub action: ArtifactAction,
 }
 
-/// `artifacts apply` 的版本化批量变更计划（`protocol_version = 1`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactsApplyPlan {
-    /// 协议版本号（必须为 [`ARTIFACTS_PROTOCOL_VERSION`]，即 `1`）。
     pub protocol_version: u32,
-    /// 按顺序执行的产物变更操作列表。
     #[serde(default)]
     pub operations: Vec<ArtifactOperation>,
 }
 
-/// 单条产物变更操作的执行结果状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactOperationOutcome {
-    /// 已实际执行系统状态或收据变更。
     Applied,
-    /// 目标状态已满足，幂等跳过。
     Unchanged,
-    /// 单条操作被拒绝或执行失败（已回滚该条操作的局部副作用）。
     Failed,
 }
 
-/// 批量维护执行结果中的单条操作回执。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactOperationResult {
-    /// 目标产物稳定 ID。
     pub id: String,
-    /// 单条操作执行结果。
     pub outcome: ArtifactOperationOutcome,
-    /// 操作结束后（或失败回滚后）探测到的最新状态。
     pub new_state: ArtifactState,
-    /// 失败时的英文错误诊断信息；成功或未变更时为 `None`（序列化为 `null`）。
     #[serde(default)]
     pub error: Option<String>,
 }
 
-/// 批量维护计划的整体执行状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyOverallStatus {
-    /// 全部操作均成功应用或幂等无变更。
     Ok,
-    /// 批量操作中部分成功/未变更、部分失败。
     Partial,
-    /// 用户取消了交互式提权（例如 UAC 取消）。
     ElevationCancelled,
-    /// 所有操作均失败或整体执行失败。
     Failed,
 }
 
-/// `artifacts apply` 的版本化批量执行结果（`protocol_version = 1`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactsApplyResult {
-    /// 协议版本号（当前固定为 [`ARTIFACTS_PROTOCOL_VERSION`]，即 `1`）。
     pub protocol_version: u32,
-    /// 批量执行整体状态。
     pub status: ApplyOverallStatus,
-    /// 逐条操作的执行结果（与输入计划顺序一致）。
     pub results: Vec<ArtifactOperationResult>,
-    /// 批量执行结束后的最新产物状态快照。
     pub snapshot: ArtifactsQueryResponse,
 }
 
-/// 产物查询阶段传递给 [`ArtifactProvider::query`] 的只读上下文。
 pub struct ArtifactQueryContext<'a> {
-    /// 操作系统适配器。
     pub sys: &'a dyn SystemAdapter,
-    /// 当前安装目录的已加载收据。
     pub receipt: &'a InstallReceipt,
-    /// 模板变量展开上下文。
     pub var_ctx: VarContext,
 }
 
-/// 产物变更阶段传递给 [`ArtifactProvider::apply`] 的可变上下文。
 pub struct ArtifactApplyContext<'a> {
-    /// 操作系统适配器。
     pub sys: &'a dyn SystemAdapter,
-    /// 当前待同步更新的候选收据（仅当单条操作成功时提交，失败则整体丢弃）。
     pub receipt: &'a mut InstallReceipt,
-    /// 模板变量展开上下文。
     pub var_ctx: VarContext,
-    /// 当前操作的事务日志（用于记录可逆副作用并在失败时 LIFO 回滚）。
     pub journal: &'a TransactionJournal,
-    /// 是否触发了 PATH 或文件关联变更（批量结束后需要广播环境变更通知）。
     pub env_changed: bool,
-    /// 是否触发了快捷方式变更（批量结束后需要刷新快捷方式缓存）。
     pub shortcuts_changed: bool,
 }
 
-/// 可扩展安装产物维护提供者抽象。
-///
-/// 每个实现负责一类安装产物的清单声明投影、实时状态探测与维护变更执行。
-/// 未在安装收据清单快照中声明的产物必须返回 `Ok(None)`，禁止暴露未声明条目。
 pub trait ArtifactProvider: Send + Sync {
-    /// 返回该提供者管理的产物稳定唯一标识符（例如 `"shortcut.desktop"`）。
     fn id(&self) -> &str;
 
-    /// 按当前安装收据中的清单快照动态投影产物描述符并探测实时状态。
-    ///
-    /// 若当前清单快照未声明该类产物或对应组件未安装，应返回 `Ok(None)`。
     fn query(&self, ctx: &ArtifactQueryContext<'_>) -> Result<Option<ArtifactDescriptor>>;
 
-    /// 执行指定的产物维护动作，并同步更新 `ctx.receipt` 与 `ctx.journal`。
     fn apply(
         &self,
         action: ArtifactAction,
@@ -263,7 +170,6 @@ pub trait ArtifactProvider: Send + Sync {
     ) -> Result<ArtifactOperationOutcome>;
 }
 
-/// 安装产物提供者注册表，负责按注册顺序编排查询、强制约束校验、事务回滚与收据原子同步。
 pub struct ArtifactRegistry {
     providers: Vec<Box<dyn ArtifactProvider>>,
 }
@@ -283,7 +189,6 @@ impl fmt::Debug for ArtifactRegistry {
 }
 
 impl ArtifactRegistry {
-    /// 创建一个空的产物注册表（不含内置提供者，便于定制或单测）。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -291,7 +196,6 @@ impl ArtifactRegistry {
         }
     }
 
-    /// 创建包含首批 4 类一等内置提供者的默认产物注册表。
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
@@ -303,7 +207,6 @@ impl ArtifactRegistry {
         registry
     }
 
-    /// 注册一个产物提供者；若已存在相同 ID 的提供者则原位替换，否则按顺序追加。
     pub fn register(&mut self, provider: impl ArtifactProvider + 'static) -> &mut Self {
         if let Some(slot) = self
             .providers
@@ -317,13 +220,11 @@ impl ArtifactRegistry {
         self
     }
 
-    /// 返回当前已注册的全部产物提供者 ID 列表（按注册顺序）。
     #[must_use]
     pub fn provider_ids(&self) -> Vec<&str> {
         self.providers.iter().map(|p| p.id()).collect()
     }
 
-    /// 从指定安装目录读取收据并执行产物查询。
     pub fn query_install_dir(
         &self,
         sys: &dyn SystemAdapter,
@@ -334,7 +235,6 @@ impl ArtifactRegistry {
         self.query(sys, &receipt)
     }
 
-    /// 从指定安装目录读取收据并执行批量产物变更计划。
     pub fn apply_install_dir(
         &self,
         sys: &dyn SystemAdapter,
@@ -346,7 +246,6 @@ impl ArtifactRegistry {
         self.apply(sys, &mut receipt, plan)
     }
 
-    /// 按收据中的清单快照动态投影并探测所有已声明安装产物的实时状态。
     pub fn query(
         &self,
         sys: &dyn SystemAdapter,
@@ -373,12 +272,6 @@ impl ArtifactRegistry {
         })
     }
 
-    /// 按计划顺序批量执行产物维护操作，经由 `TransactionJournal` 保障单条失败局部回滚与收据原子同步。
-    ///
-    /// - 协议版本号与 [`ARTIFACTS_PROTOCOL_VERSION`] 不一致时返回 `InvalidArguments`；
-    /// - `PerMachine` 作用域且当前进程未提权时（存在非空操作列表）返回 `ElevationRequired`；
-    /// - `mandatory = true` 产物一律拒绝 `ArtifactAction::Disable`，仅在 `missing`/`drifted` 时允许 `repair`；
-    /// - 全部操作完成后若收据发生变化则原子写回磁盘；若写回收据失败则按 LIFO 逆序回滚本次批量中所有已提交操作。
     pub fn apply(
         &self,
         sys: &dyn SystemAdapter,
@@ -446,7 +339,6 @@ impl ArtifactRegistry {
                 }
             };
 
-            // 强制约束：mandatory 产物禁止 disable，仅在 missing 或 drifted 时允许 repair/enable。
             if current_descriptor.mandatory {
                 if op.action == ArtifactAction::Disable {
                     results.push(ArtifactOperationResult {
@@ -525,7 +417,6 @@ impl ArtifactRegistry {
             }
         }
 
-        // 若有已提交变更或收据发生变化，则原子持久化收据；写回失败时按 LIFO 逆序回滚全部已提交操作。
         if !committed_journals.is_empty() || *receipt != original_receipt {
             if let Err(save_err) = receipt.save_to_adapter(sys) {
                 for journal in committed_journals.into_iter().rev() {
@@ -553,7 +444,6 @@ impl ArtifactRegistry {
     }
 }
 
-/// 桌面快捷方式内置提供者（`shortcut.desktop`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DesktopShortcutProvider;
 
@@ -575,7 +465,6 @@ impl ArtifactProvider for DesktopShortcutProvider {
     }
 }
 
-/// 开始菜单 / 应用子文件夹快捷方式内置提供者（`shortcut.start_menu`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StartMenuShortcutProvider;
 
@@ -597,7 +486,6 @@ impl ArtifactProvider for StartMenuShortcutProvider {
     }
 }
 
-/// PATH 环境变量条目内置提供者（`integration.path`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PathEntryProvider;
 
@@ -734,7 +622,6 @@ impl ArtifactProvider for PathEntryProvider {
     }
 }
 
-/// 文件扩展名关联内置提供者（`integration.file_associations`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FileAssociationProvider;
 
@@ -859,7 +746,6 @@ impl ArtifactProvider for FileAssociationProvider {
     }
 }
 
-/// 统一查询桌面或开始菜单快捷方式组并构造描述符。
 fn query_shortcut_group(
     is_desktop: bool,
     ctx: &ArtifactQueryContext<'_>,
@@ -920,7 +806,6 @@ fn query_shortcut_group(
     }))
 }
 
-/// 统一执行桌面或开始菜单快捷方式组的启用、禁用与修复，并严格同步收据与 ADR-0004 不复活契约。
 fn apply_shortcut_group(
     is_desktop: bool,
     action: ArtifactAction,
@@ -1040,7 +925,6 @@ fn apply_shortcut_group(
                 .cloned()
                 .collect();
 
-            // 若磁盘存在快捷方式但收据遗漏了对应路径，合并平台预期落盘路径兜底清理，避免禁用后残留。
             for ((spec, req), prior) in requests.iter().zip(prior_statuses.iter().copied()) {
                 if spec.optional && prior != ProbeStatus::Missing {
                     for expected_path in ctx.sys.expected_shortcut_paths(req) {
@@ -1087,7 +971,6 @@ fn apply_shortcut_group(
                 }
             }
 
-            // 记录已移除的快捷方式请求以便后续步骤失败时 LIFO 重建恢复。
             for ((spec, req), prior) in requests.iter().zip(prior_statuses.iter().copied()) {
                 if spec.optional && prior == ProbeStatus::Present {
                     ctx.journal
@@ -1095,8 +978,6 @@ fn apply_shortcut_group(
                 }
             }
 
-            // 同步更新收据：移除对应快捷方式路径，并确保 shortcut_locations_offered 包含该位置，
-            // 保证后续 InstallAction::Upgrade 严格遵守 ADR-0004 不复活契约。
             ctx.receipt.shortcuts.retain(|existing| {
                 !matching_paths
                     .iter()
@@ -1117,7 +998,6 @@ fn apply_shortcut_group(
     }
 }
 
-/// 从安装收据构造模板变量展开上下文。
 fn build_var_context(receipt: &InstallReceipt) -> VarContext {
     let publisher = receipt
         .manifest_snapshot
@@ -1133,7 +1013,6 @@ fn build_var_context(receipt: &InstallReceipt) -> VarContext {
     }
 }
 
-/// 判断可选组件绑定在当前收据已安装组件集合中是否处于激活状态。
 fn receipt_component_is_active(component: &Option<String>, receipt: &InstallReceipt) -> bool {
     match component {
         Some(id) => receipt.installed_components.iter().any(|c| c == id),
@@ -1141,7 +1020,6 @@ fn receipt_component_is_active(component: &Option<String>, receipt: &InstallRece
     }
 }
 
-/// 过滤清单快照中属于指定位置（桌面或开始菜单）且组件已激活的快捷方式声明。
 fn active_shortcut_specs<'a>(
     snapshot: &'a ReceiptManifestSnapshot,
     receipt: &InstallReceipt,
@@ -1163,7 +1041,6 @@ fn active_shortcut_specs<'a>(
         .collect()
 }
 
-/// 按与 `InstallEngine` 完全一致的规则从 `ShortcutSpec` 与收据快照构造 `ShortcutRequest`。
 fn build_shortcut_request(
     spec: &ShortcutSpec,
     snapshot: &ReceiptManifestSnapshot,
@@ -1217,7 +1094,6 @@ fn build_shortcut_request(
     }
 }
 
-/// 解析收据清单快照中所有组件已激活的 PATH 目录绝对路径（去重保序）。
 fn resolve_active_path_dirs(receipt: &InstallReceipt) -> Vec<PathBuf> {
     let Some(entries) = receipt
         .manifest_snapshot
@@ -1243,7 +1119,6 @@ fn resolve_active_path_dirs(receipt: &InstallReceipt) -> Vec<PathBuf> {
     dirs
 }
 
-/// 将单条 `PathEntrySpec` 解析为安装目录下的完整路径。
 fn resolve_path_entry_dir(install_dir: &Path, entry: &PathEntrySpec) -> PathBuf {
     if entry.relative_dir.is_empty() || entry.relative_dir == "." {
         install_dir.to_path_buf()
@@ -1252,7 +1127,6 @@ fn resolve_path_entry_dir(install_dir: &Path, entry: &PathEntrySpec) -> PathBuf 
     }
 }
 
-/// 解析收据清单快照中所有组件已激活的文件关联请求。
 fn resolve_active_file_association_requests(
     receipt: &InstallReceipt,
     var_ctx: &VarContext,
@@ -1273,7 +1147,6 @@ fn resolve_active_file_association_requests(
         .collect()
 }
 
-/// 按与 `InstallEngine` 完全一致的规则从 `FileAssociationSpec` 构造 `FileAssociationRequest`。
 fn build_file_association_request(
     assoc: &FileAssociationSpec,
     exe_path: &Path,
@@ -1296,7 +1169,6 @@ fn build_file_association_request(
     }
 }
 
-/// 将同一产物组内多条底层探测状态聚合为单个协议级 [`ArtifactState`]。
 fn aggregate_probe_statuses(statuses: &[ProbeStatus]) -> ArtifactState {
     if statuses.is_empty() {
         return ArtifactState::Unavailable;
@@ -1316,7 +1188,6 @@ fn aggregate_probe_statuses(statuses: &[ProbeStatus]) -> ArtifactState {
     ArtifactState::Drifted
 }
 
-/// 将逐条操作结果聚合为批量整体执行状态。
 fn aggregate_overall_status(results: &[ArtifactOperationResult]) -> ApplyOverallStatus {
     if results.is_empty() {
         return ApplyOverallStatus::Ok;
@@ -1334,7 +1205,6 @@ fn aggregate_overall_status(results: &[ArtifactOperationResult]) -> ApplyOverall
     }
 }
 
-/// 操作完成或失败回滚后重新探测单个提供者的最新状态。
 fn probe_provider_state(
     provider: &dyn ArtifactProvider,
     sys: &dyn SystemAdapter,
@@ -1351,7 +1221,6 @@ fn probe_provider_state(
     }
 }
 
-/// 构造包含英文与简体中文兜底文案的多语种映射表。
 fn localized_pair(en: &str, zh_cn: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("en".to_owned(), en.to_owned());

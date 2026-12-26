@@ -1,8 +1,3 @@
-//! 非 Windows 平台的本地文件系统系统适配器（`NativeSystemAdapter`）。
-//!
-//! 文件系统与外部命令直接操作真实本地环境，Windows 专属系统状态（注册表、ARP、PATH、
-//! 快捷方式与文件关联）持久化在本地状态目录的 JSON 文件中，用于 Linux/macOS 端到端静默测试。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -17,16 +12,12 @@ use unbound_installer_core::{
     RegistryHive, RegistryValue, Result, ShortcutLocation, ShortcutRequest, SystemAdapter,
 };
 
-/// 非 Windows 平台默认回报的可用磁盘空间（100 GiB）。
 const DEFAULT_UNIX_DISK_SPACE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
-/// 本地状态持久化文件名。
 const STATE_FILENAME: &str = "state.json";
 
-/// 原子写入临时文件的进程内单调递增序号（避免并发或同毫秒冲突）。
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 可序列化的 ARP 条目持久化结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredArpEntry {
     app_id: String,
@@ -62,7 +53,6 @@ impl From<&ArpEntry> for StoredArpEntry {
     }
 }
 
-/// 可序列化的文件关联持久化结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredFileAssociation {
     extension: String,
@@ -86,7 +76,6 @@ impl From<&FileAssociationRequest> for StoredFileAssociation {
     }
 }
 
-/// 本地 JSON 持久化的系统集成状态快照。
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalSystemState {
     registry: BTreeMap<String, RegistryValue>,
@@ -99,7 +88,6 @@ struct LocalSystemState {
     broadcast_count: usize,
 }
 
-/// 非 Windows 平台真实文件系统适配器，支持 Linux 原生 XDG 桌面集成与隔离态端到端测试。
 pub struct NativeSystemAdapter {
     state_dir: PathBuf,
     desktop_integration: bool,
@@ -119,7 +107,6 @@ impl Default for NativeSystemAdapter {
 }
 
 impl NativeSystemAdapter {
-    /// 使用用户默认状态目录构造本地适配器，并启用真实 Linux XDG 桌面与 PATH 软链集成。
     #[must_use]
     pub fn new() -> Self {
         let state_dir = resolve_default_state_dir();
@@ -136,7 +123,6 @@ impl NativeSystemAdapter {
         }
     }
 
-    /// 使用指定的状态目录构造隔离态本地适配器（禁用宿主桌面写入，专供自动化测试使用）。
     #[must_use]
     pub fn with_state_dir(state_dir: PathBuf) -> Self {
         Self {
@@ -152,7 +138,6 @@ impl NativeSystemAdapter {
         }
     }
 
-    /// 配置是否启用真实 Linux XDG 桌面集成（测试辅助）。
     #[cfg(test)]
     #[must_use]
     fn with_desktop_integration(mut self, enabled: bool) -> Self {
@@ -160,7 +145,6 @@ impl NativeSystemAdapter {
         self
     }
 
-    /// 注入或屏蔽单个环境变量（测试辅助，避免修改进程全局环境）。
     #[cfg(test)]
     #[must_use]
     fn with_env_override(mut self, name: impl Into<String>, value: Option<String>) -> Self {
@@ -168,7 +152,6 @@ impl NativeSystemAdapter {
         self
     }
 
-    /// 覆写系统级应用目录、模板桌面目录与 passwd 文件路径（测试辅助）。
     #[cfg(test)]
     #[must_use]
     fn with_system_paths(
@@ -183,27 +166,23 @@ impl NativeSystemAdapter {
         self
     }
 
-    /// 配置模拟的管理员提权状态（链式构造）。
     #[must_use]
     pub fn with_elevated(mut self, elevated: bool) -> Self {
         self.elevated_override = Some(elevated);
         self
     }
 
-    /// 配置回报的可用磁盘空间字节数（链式构造）。
     #[must_use]
     pub fn with_available_disk_space(mut self, bytes: u64) -> Self {
         self.available_disk_space = bytes;
         self
     }
 
-    /// 返回当前适配器使用的本地状态目录路径。
     #[must_use]
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
 
-    /// 读取本地持久化状态文件；不存在时返回默认空状态，拒绝跟随符号链接。
     fn load_state(&self) -> Result<LocalSystemState> {
         let state_path = self.state_dir.join(STATE_FILENAME);
         let meta = match fs::symlink_metadata(&state_path) {
@@ -238,7 +217,6 @@ impl NativeSystemAdapter {
         })
     }
 
-    /// 将本地系统集成状态通过临时文件落盘并原子重命名写入状态目录（拒绝覆写符号链接）。
     fn save_state(&self, state: &LocalSystemState) -> Result<()> {
         let state_path = self.state_dir.join(STATE_FILENAME);
         let bytes = serde_json::to_vec_pretty(state).map_err(|err| InstallerError::System {
@@ -248,7 +226,6 @@ impl NativeSystemAdapter {
         write_file_atomic_no_follow(&state_path, &bytes, None, true, "save_local_state")
     }
 
-    /// 在互斥锁保护下读写并回存本地状态。
     fn with_state_mut<T>(&self, f: impl FnOnce(&mut LocalSystemState) -> Result<T>) -> Result<T> {
         let _guard = self
             .state_lock
@@ -1052,7 +1029,6 @@ impl SystemAdapter for NativeSystemAdapter {
     }
 }
 
-/// 解析非 Windows 平台的默认状态存储目录。
 fn resolve_default_state_dir() -> PathBuf {
     if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME")
         && !xdg_state.is_empty()
@@ -1070,7 +1046,6 @@ fn resolve_default_state_dir() -> PathBuf {
     std::env::temp_dir().join("unbound-installer-state")
 }
 
-/// 构造作用域与标识符的复合存储键。
 fn format_scope_key(scope: InstallScope, id: &str) -> String {
     let prefix = match scope {
         InstallScope::PerUser => "user",
@@ -1079,7 +1054,6 @@ fn format_scope_key(scope: InstallScope, id: &str) -> String {
     format!("{prefix}::{id}")
 }
 
-/// 构造注册表子键前缀键。
 fn format_registry_subkey_prefix(hive: RegistryHive, scope: InstallScope, subkey: &str) -> String {
     let hive_label = match hive.resolve(scope) {
         RegistryHive::CurrentUser | RegistryHive::AutoScope => "HKCU",
@@ -1089,7 +1063,6 @@ fn format_registry_subkey_prefix(hive: RegistryHive, scope: InstallScope, subkey
     format!("{hive_label}\\{normalized}")
 }
 
-/// 将 Unix 模拟注册表子键前缀拆分为所有祖先键（不含根键本身）。
 fn collect_unix_registry_key_chain(prefix: &str) -> Vec<String> {
     let mut parts = prefix.split('\\');
     let Some(hive) = parts.next() else {
@@ -1108,7 +1081,6 @@ fn collect_unix_registry_key_chain(prefix: &str) -> Vec<String> {
     out
 }
 
-/// 构造注册表键值的扁平存储键。
 fn format_registry_key(
     hive: RegistryHive,
     scope: InstallScope,
@@ -1119,7 +1091,6 @@ fn format_registry_key(
     format!("{prefix}::{value_name}")
 }
 
-/// 检测当前 Unix 进程是否以 root（effective UID = 0）运行。
 fn detect_unix_root() -> bool {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -1135,7 +1106,6 @@ fn detect_unix_root() -> bool {
     false
 }
 
-/// `PerMachine` 提权安装时解析出的非 root 发起用户信息（来自 `SUDO_USER` / `PKEXEC_UID`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InvokingUser {
     username: String,
@@ -1145,14 +1115,12 @@ struct InvokingUser {
 }
 
 impl NativeSystemAdapter {
-    /// 读取当前适配器的 `HOME` 目录。
     fn resolve_home_dir(&self) -> Option<PathBuf> {
         self.env_var("HOME")
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
     }
 
-    /// 解析当前用户的 XDG 应用菜单目录（`$XDG_DATA_HOME/applications` 或 `$HOME/.local/share/applications`）。
     fn resolve_user_applications_dir(&self) -> PathBuf {
         let data_home = self
             .env_var("XDG_DATA_HOME")
@@ -1167,7 +1135,6 @@ impl NativeSystemAdapter {
         data_home.join("applications")
     }
 
-    /// 在当前有效 `PATH` 中查找可执行命令的绝对路径。
     fn resolve_program_in_path(&self, program: &str) -> Option<PathBuf> {
         let path_env = self.env_var("PATH")?;
         for dir in std::env::split_paths(&path_env) {
@@ -1182,7 +1149,6 @@ impl NativeSystemAdapter {
         None
     }
 
-    /// 按三级顺序解析当前用户的 XDG 桌面目录。
     fn resolve_current_user_desktop_dir(&self) -> PathBuf {
         let home = self
             .resolve_home_dir()
@@ -1194,16 +1160,11 @@ impl NativeSystemAdapter {
         self.resolve_xdg_desktop_dir_for_user(&home, xdg_config_home.as_deref())
     }
 
-    /// 为指定用户按三级顺序解析 XDG 桌面目录：
-    /// 1. `xdg-user-dir DESKTOP`
-    /// 2. 解析 `<config_home>/user-dirs.dirs` 并展开 `$HOME`
-    /// 3. 回退 `<home>/Desktop`
     fn resolve_xdg_desktop_dir_for_user(
         &self,
         home: &Path,
         xdg_config_home: Option<&Path>,
     ) -> PathBuf {
-        // 第 1 级：优先调用 `xdg-user-dir DESKTOP`。
         if let Some(xdg_bin) = self.resolve_program_in_path("xdg-user-dir") {
             let mut cmd = Command::new(xdg_bin);
             cmd.arg("DESKTOP").env("HOME", home);
@@ -1226,7 +1187,6 @@ impl NativeSystemAdapter {
             }
         }
 
-        // 第 2 级：解析 `$XDG_CONFIG_HOME/user-dirs.dirs`（缺省 `$HOME/.config/user-dirs.dirs`）。
         let config_home = xdg_config_home
             .map(Path::to_path_buf)
             .unwrap_or_else(|| home.join(".config"));
@@ -1235,11 +1195,9 @@ impl NativeSystemAdapter {
             return parsed;
         }
 
-        // 第 3 级：回退 `$HOME/Desktop`。
         home.join("Desktop")
     }
 
-    /// 解析 `PerMachine` 提权安装时的有效非 root 发起用户（`SUDO_USER` 优先，其次 `PKEXEC_UID`）；严禁扫描 `/home/*`。
     fn resolve_invoking_non_root_user(&self) -> Option<InvokingUser> {
         let passwd_content = fs::read_to_string(&self.passwd_file).ok()?;
 
@@ -1268,7 +1226,6 @@ impl NativeSystemAdapter {
         None
     }
 
-    /// 在真实 Linux 环境下创建 XDG `.desktop` 启动器条目并返回所有实际落盘路径。
     fn create_xdg_desktop_entries(&self, req: &ShortcutRequest) -> Result<Vec<PathBuf>> {
         let filename = build_desktop_filename(req);
         let content = render_desktop_entry(req);
@@ -1326,7 +1283,6 @@ impl NativeSystemAdapter {
         }
     }
 
-    /// 以 best-effort 方式调用 `gio set <path> metadata::trusted true` 为桌面 `.desktop` 添加 GNOME 信任标记。
     fn mark_desktop_file_trusted(&self, path: &Path, invoker: Option<&InvokingUser>) {
         let Some(gio_bin) = self.resolve_program_in_path("gio") else {
             return;
@@ -1364,7 +1320,6 @@ impl NativeSystemAdapter {
         }
     }
 
-    /// 按安装作用域静默调用 `update-desktop-database` 刷新 Linux 桌面启动器缓存。
     fn refresh_xdg_desktop_database(&self, scope: InstallScope) {
         let apps_dir = match scope {
             InstallScope::PerUser => self.resolve_user_applications_dir(),
@@ -1380,14 +1335,12 @@ impl NativeSystemAdapter {
     }
 }
 
-/// 向路径列表追加不重复路径。
 fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
     if !list.iter().any(|existing| existing == &path) {
         list.push(path);
     }
 }
 
-/// 检查路径是否为可执行普通文件。
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -1406,10 +1359,6 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// 通过同目录独占临时文件（`create_new`）+ `sync_all` + `rename` 原子写入文件，绝不跟随目标符号链接。
-///
-/// - `reject_existing_symlink = true`：若目标已是符号链接则直接拒绝并返回错误（适用于内部状态持久化文件）；
-/// - `reject_existing_symlink = false`：由 `rename` 原子替换符号链接条目本身而不触碰其指向目标（适用于快捷方式修复覆写）。
 fn write_file_atomic_no_follow(
     path: &Path,
     content: &[u8],
@@ -1493,7 +1442,6 @@ fn write_file_atomic_no_follow(
     Ok(())
 }
 
-/// 递归删除文件或目录树（基于 `symlink_metadata`，遇符号链接含悬空链接与目录链接仅解除链接本身，绝不跟随进入外部目标）。
 fn remove_path_tree_no_follow(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -1510,7 +1458,6 @@ fn remove_path_tree_no_follow(path: &Path) -> std::io::Result<()> {
     fs::remove_dir(path)
 }
 
-/// 原子写入 `.desktop` 文件并在句柄上设置目标 Unix 权限位（绝不跟随已有符号链接）。
 fn write_desktop_entry_file(
     dir: &Path,
     filename: &str,
@@ -1528,7 +1475,6 @@ fn write_desktop_entry_file(
     Ok(path)
 }
 
-/// 将文件或目录属主修正为发起用户（使用 `lchown` 不跟随符号链接；best-effort，非 root 权限不足时仅记录警告）。
 fn chown_for_invoking_user(path: &Path, user: &InvokingUser) {
     #[cfg(unix)]
     {
@@ -1548,13 +1494,11 @@ fn chown_for_invoking_user(path: &Path, user: &InvokingUser) {
     }
 }
 
-/// 从 `user-dirs.dirs` 文件中解析 `XDG_DESKTOP_DIR` 并展开 `$HOME`。
 fn parse_xdg_desktop_dir_from_file(path: &Path, home: &Path) -> Option<PathBuf> {
     let content = fs::read_to_string(path).ok()?;
     parse_xdg_desktop_dir_content(&content, home)
 }
 
-/// 解析 `user-dirs.dirs` 文本中的最后一条有效 `XDG_DESKTOP_DIR=` 定义。
 fn parse_xdg_desktop_dir_content(content: &str, home: &Path) -> Option<PathBuf> {
     let mut resolved = None;
     for line in content.lines() {
@@ -1580,7 +1524,6 @@ fn parse_xdg_desktop_dir_content(content: &str, home: &Path) -> Option<PathBuf> 
     resolved
 }
 
-/// 去除 `user-dirs.dirs` 值外层引号并反转义双引号内的 `\"` / `\\`。
 fn unquote_xdg_value(raw: &str) -> String {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         let inner = &raw[1..raw.len() - 1];
@@ -1609,7 +1552,6 @@ fn unquote_xdg_value(raw: &str) -> String {
     raw.to_owned()
 }
 
-/// 展开 `XDG_DESKTOP_DIR` 中的 `$HOME` / `${HOME}` 前缀。
 fn expand_xdg_home(raw: &str, home: &Path) -> PathBuf {
     if raw == "$HOME" || raw == "${HOME}" {
         return home.to_path_buf();
@@ -1627,7 +1569,6 @@ fn expand_xdg_home(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// 按用户名从 `/etc/passwd` 文本中查找记录。
 fn lookup_passwd_by_name(passwd_content: &str, username: &str) -> Option<InvokingUser> {
     passwd_content
         .lines()
@@ -1635,7 +1576,6 @@ fn lookup_passwd_by_name(passwd_content: &str, username: &str) -> Option<Invokin
         .find(|user| user.username == username)
 }
 
-/// 按 UID 从 `/etc/passwd` 文本中查找记录。
 fn lookup_passwd_by_uid(passwd_content: &str, uid: u32) -> Option<InvokingUser> {
     passwd_content
         .lines()
@@ -1643,7 +1583,6 @@ fn lookup_passwd_by_uid(passwd_content: &str, uid: u32) -> Option<InvokingUser> 
         .find(|user| user.uid == uid)
 }
 
-/// 解析单行 `/etc/passwd` 记录（`name:passwd:uid:gid:gecos:home:shell`）。
 fn parse_passwd_line(line: &str) -> Option<InvokingUser> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1667,7 +1606,6 @@ fn parse_passwd_line(line: &str) -> Option<InvokingUser> {
     })
 }
 
-/// 提取字符串中的 ASCII 安全文件名片段；纯非 ASCII 时返回 `None`。
 fn sanitize_ascii_slug_opt(value: &str) -> Option<String> {
     let mut slug = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1688,12 +1626,10 @@ fn sanitize_ascii_slug_opt(value: &str) -> Option<String> {
     }
 }
 
-/// 将 `manifest.app.id` 规范化为合法的 `.desktop` 文件名前缀。
 fn sanitize_desktop_id(app_id: &str) -> String {
     sanitize_ascii_slug_opt(app_id).unwrap_or_else(|| "application".to_owned())
 }
 
-/// 计算 64 位 FNV-1a 确定性哈希（用于同位置多条目无碰撞后缀）。
 fn fnv1a_64(input: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in input.as_bytes() {
@@ -1703,7 +1639,6 @@ fn fnv1a_64(input: &str) -> u64 {
     hash
 }
 
-/// 基于 `manifest.app.id` 确定性生成 `.desktop` 文件名；同位置多条目或非主快捷方式追加确定性后缀，彻底消除非 ASCII 碰撞。
 fn build_desktop_filename(req: &ShortcutRequest) -> String {
     let base_id = sanitize_desktop_id(&req.app_id);
     let is_primary = req
@@ -1730,7 +1665,6 @@ fn build_desktop_filename(req: &ShortcutRequest) -> String {
     }
 }
 
-/// 清洗 `.desktop` 单行字段中的换行与控制字符，防止条目注入。
 fn sanitize_desktop_single_line(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut prev_newline = false;
@@ -1750,7 +1684,6 @@ fn sanitize_desktop_single_line(value: &str) -> String {
     out.trim().to_owned()
 }
 
-/// 按 Freedesktop Desktop Entry Spec 对 `Exec=` 双引号内字符串执行转义（`%` → `%%` 及 `\`、`"`、`$`、`` ` ``）。
 fn escape_exec_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1767,12 +1700,10 @@ fn escape_exec_quoted(value: &str) -> String {
     out
 }
 
-/// 判断独立参数令牌是否为标准 Freedesktop `Exec=` 字段码。
 fn is_freedesktop_field_code(token: &str) -> bool {
     matches!(token, "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k")
 }
 
-/// 判断 `Exec=` 参数令牌是否包含需要双引号包裹的 Freedesktop 保留字符。
 fn exec_token_needs_quoting(token: &str) -> bool {
     token.is_empty()
         || token.chars().any(|ch| {
@@ -1799,7 +1730,6 @@ fn exec_token_needs_quoting(token: &str) -> bool {
         })
 }
 
-/// 将 `ShortcutRequest.arguments` 拆分为参数令牌（保留字面反斜杠，剥离换行符）。
 fn split_exec_arguments(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = raw.chars().peekable();
@@ -1846,7 +1776,6 @@ fn split_exec_arguments(raw: &str) -> Vec<String> {
     tokens
 }
 
-/// 格式化并转义 `Exec=` 命令行（目标路径强制引号包裹转义，参数逐令牌规范转义）。
 fn format_desktop_exec(target: &Path, arguments: Option<&str>) -> String {
     let target_str = target.to_string_lossy();
     let mut exec = format!("\"{}\"", escape_exec_quoted(&target_str));
@@ -1867,7 +1796,6 @@ fn format_desktop_exec(target: &Path, arguments: Option<&str>) -> String {
     exec
 }
 
-/// 生成标准 Freedesktop `.desktop` 文件内容。
 fn render_desktop_entry(req: &ShortcutRequest) -> String {
     let name = sanitize_desktop_single_line(&req.name);
     let exec = format_desktop_exec(&req.target, req.arguments.as_deref());
@@ -1907,7 +1835,6 @@ fn render_desktop_entry(req: &ShortcutRequest) -> String {
     content
 }
 
-/// 解析当前作用域对应的用户/系统可执行软链目录（`~/.local/bin` 或 `/usr/local/bin`）。
 fn resolve_unix_bin_dir(scope: InstallScope, home_override: Option<&str>) -> PathBuf {
     match scope {
         InstallScope::PerUser => {
@@ -1922,7 +1849,6 @@ fn resolve_unix_bin_dir(scope: InstallScope, home_override: Option<&str>) -> Pat
     }
 }
 
-/// 在 `~/.local/bin` 或 `/usr/local/bin` 中为安装目录下的可执行文件同步创建或清理软链接。
 fn sync_unix_bin_symlinks(
     dir: &Path,
     scope: InstallScope,
@@ -2105,7 +2031,6 @@ mod tests {
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&cfg).expect("create config dir");
 
-        // 第 1 级：xdg-user-dir DESKTOP 返回日文桌面目录。
         let jp_desktop = home.join("デスクトップ"); // lang-ok: test localized desktop/app name
         write_executable_script(
             &bin_dir,
@@ -2132,7 +2057,6 @@ mod tests {
                 .contains(&jp_desktop)
         );
 
-        // 第 2 级：无 xdg-user-dir 时解析 user-dirs.dirs 中的中文桌面目录。
         let zh_desktop = home.join("桌面"); // lang-ok: test localized desktop/app name
         fs::write(
             cfg.join("user-dirs.dirs"),
@@ -2156,7 +2080,6 @@ mod tests {
                 .contains(&zh_desktop)
         );
 
-        // 第 3 级：既无 xdg-user-dir 也无 user-dirs.dirs 时回退 $HOME/Desktop。
         let home_l3 = tmp.path().join("home_fallback");
         let adapter_l3 = NativeSystemAdapter::with_state_dir(tmp.path().join("state3"))
             .with_desktop_integration(true)
@@ -2206,7 +2129,6 @@ mod tests {
         req.location = ShortcutLocation::Desktop;
         req.scope = InstallScope::PerMachine;
 
-        // SUDO_USER=alice 应写入 skel 与 alice 桌面，不污染 bob 桌面。
         let adapter_sudo = NativeSystemAdapter::with_state_dir(tmp.path().join("state_sudo"))
             .with_desktop_integration(true)
             .with_system_paths(sys_apps.clone(), skel_desktop.clone(), passwd_file.clone())
@@ -2233,13 +2155,11 @@ mod tests {
             "other user home directories must never be modified"
         );
 
-        // 卸载清理全部登记路径。
         for p in &created_sudo {
             adapter_sudo.remove_shortcut(p).expect("remove shortcut");
             assert!(!p.exists());
         }
 
-        // PKEXEC_UID=1000 同样应识别 alice。
         let adapter_pkexec = NativeSystemAdapter::with_state_dir(tmp.path().join("state_pkexec"))
             .with_desktop_integration(true)
             .with_system_paths(sys_apps.clone(), skel_desktop.clone(), passwd_file.clone())
@@ -2251,7 +2171,6 @@ mod tests {
             .expect("create PerMachine desktop shortcuts with PKEXEC_UID");
         assert_eq!(created_pkexec, vec![expected_skel.clone(), expected_alice]);
 
-        // SUDO_USER=root / PKEXEC_UID=0 时仅写 skel 模板目录。
         let adapter_root = NativeSystemAdapter::with_state_dir(tmp.path().join("state_root"))
             .with_desktop_integration(true)
             .with_system_paths(sys_apps, skel_desktop, passwd_file)
@@ -2295,7 +2214,6 @@ mod tests {
             created[0].display()
         )));
 
-        // 无 gio 时同样应成功不阻断安装。
         let adapter_no_gio = NativeSystemAdapter::with_state_dir(tmp.path().join("state_no_gio"))
             .with_desktop_integration(true)
             .with_env_override("HOME", Some(home.to_string_lossy().into_owned()))
@@ -2345,7 +2263,6 @@ mod tests {
             vec![sys_apps.clone()]
         );
 
-        // PerUser 安装 + 刷新 + 卸载 + 刷新。
         let mut user_req = sample_shortcut_request();
         user_req.location = ShortcutLocation::StartMenu;
         user_req.scope = InstallScope::PerUser;
@@ -2366,7 +2283,6 @@ mod tests {
             .refresh_shortcut_cache(InstallScope::PerUser)
             .expect("refresh user desktop db on uninstall");
 
-        // PerMachine 安装 + 刷新。
         let mut machine_req = sample_shortcut_request();
         machine_req.location = ShortcutLocation::StartMenuProgramFolder;
         machine_req.scope = InstallScope::PerMachine;
@@ -2442,7 +2358,6 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"));
 
-        // 非 Windows 平台明确声明不支持交互式弹窗提权。
         assert!(!adapter.supports_interactive_elevation());
         let elev_err = adapter
             .run_elevated_and_wait(&["--maintain".to_owned()])
@@ -2452,7 +2367,6 @@ mod tests {
             InstallerError::System { ref operation, .. } if operation == "run_elevated_and_wait"
         ));
 
-        // PATH 探测。
         let bin_dir = tmp.path().join("app_bin");
         assert!(
             !adapter
@@ -2473,7 +2387,6 @@ mod tests {
                 .expect("scope isolation")
         );
 
-        // 文件关联探测：Missing -> Present -> Drifted。
         let mut assoc = FileAssociationRequest {
             extension: ".ubdemo".to_owned(),
             prog_id: "Unbound.Demo.v1".to_owned(),
@@ -2505,7 +2418,6 @@ mod tests {
             ProbeStatus::Drifted
         );
 
-        // 隔离态快捷方式探测：Missing -> Present -> Drifted。
         let mut sc = sample_shortcut_request();
         assert_eq!(
             adapter.probe_shortcut(&sc).expect("probe missing"),
@@ -2584,7 +2496,6 @@ mod tests {
         let state_dir = tmp.path().join("state");
         let adapter = NativeSystemAdapter::with_state_dir(state_dir.clone());
 
-        // 正常持久化应原子落盘且不遗留临时文件。
         adapter
             .write_registry(
                 RegistryHive::CurrentUser,
@@ -2615,7 +2526,6 @@ mod tests {
             "atomic save_state must not leak temporary files: {leftover_tmps:?}"
         );
 
-        // 若 state.json 被替换为指向外部敏感文件的符号链接，读写均须拒绝且不得触碰外部目标。
         let victim = tmp.path().join("victim.txt");
         fs::write(&victim, b"DO_NOT_TOUCH").expect("write victim");
         let symlink_state_dir = tmp.path().join("symlink_state");
@@ -2663,7 +2573,6 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state"));
 
-        // 1. 悬空符号链接应被清理而非因 Path::exists() == false 被静默跳过。
         let dangling = tmp.path().join("dangling_link");
         symlink(tmp.path().join("nonexistent_target"), &dangling).expect("create dangling symlink");
         assert!(fs::symlink_metadata(&dangling).is_ok());
@@ -2672,7 +2581,6 @@ mod tests {
             .expect("remove_dir_all should unlink dangling symlink");
         assert!(fs::symlink_metadata(&dangling).is_err());
 
-        // 2. 顶层目录符号链接应仅解除链接本身，绝不删除目标目录内文件。
         let external_dir = tmp.path().join("external_keep");
         fs::create_dir_all(&external_dir).expect("create external_dir");
         let sentinel = external_dir.join("sentinel.txt");
@@ -2689,7 +2597,6 @@ mod tests {
             b"KEEP_ME"
         );
 
-        // 3. 目录树内部嵌套的目录符号链接同样仅解除链接本身，绝不递归外部目标。
         let tree = tmp.path().join("install_tree");
         fs::create_dir_all(tree.join("sub")).expect("create tree");
         fs::write(tree.join("sub/normal.txt"), b"bye").expect("write normal file");
@@ -2715,7 +2622,6 @@ mod tests {
         fs::write(&victim, b"ORIGINAL_SECRET").expect("write victim");
         fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).expect("chmod victim 0600");
 
-        // 1. XDG 桌面集成模式：.desktop 被替换为符号链接时，probe 报 Drifted，覆写后替换为普通文件且绝不触碰目标内容或权限。
         let home = tmp.path().join("home");
         let desktop_dir = home.join("Desktop");
         fs::create_dir_all(&desktop_dir).expect("create desktop dir");
@@ -2757,7 +2663,6 @@ mod tests {
             ProbeStatus::Present
         );
 
-        // 外部目标文件内容与 0600 权限均完全未被改动。
         assert_eq!(fs::read(&victim).expect("read victim"), b"ORIGINAL_SECRET");
         assert_eq!(
             fs::symlink_metadata(&victim)
@@ -2768,7 +2673,6 @@ mod tests {
             0o600
         );
 
-        // 2. 隔离态模式：.lnk 被替换为符号链接时，同样原子替换为普通文件且绝不触碰目标。
         let iso_adapter = NativeSystemAdapter::with_state_dir(tmp.path().join("state_iso"));
         let iso_req = sample_shortcut_request();
         let expected_lnk = iso_adapter.expected_shortcut_paths(&iso_req)[0].clone();

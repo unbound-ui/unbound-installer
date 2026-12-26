@@ -1,5 +1,3 @@
-//! `unbound-installer-pack`：`UPKG` 单文件自解压打包协议、安全解压与 `PayloadSource` 实现。
-
 pub mod format;
 pub mod icon;
 pub mod packer;

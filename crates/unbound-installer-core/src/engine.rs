@@ -1,5 +1,3 @@
-//! 核心事务安装引擎（InstallEngine），支持安装、升级、修复、修改、卸载与自动 LIFO 回滚。
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,16 +31,12 @@ use crate::vars::{
     has_invalid_install_path_chars, is_absolute_install_path,
 };
 
-/// 升级或修改期间存放覆盖备份文件的内部子目录名。
 const BACKUP_DIR_NAME: &str = ".unbound-backup";
 
-/// Windows 平台自包含卸载器副本的默认文件名。
 const UNINSTALLER_FILENAME_WINDOWS: &str = "uninstall.exe";
 
-/// 类 Unix 平台自包含卸载器副本的默认文件名。
 const UNINSTALLER_FILENAME_UNIX: &str = "uninstall";
 
-/// 根据清单主程序扩展名确定自包含卸载器副本文件名。
 fn uninstaller_filename_for(manifest: &InstallerManifest) -> &'static str {
     if manifest
         .app
@@ -56,46 +50,27 @@ fn uninstaller_filename_for(manifest: &InstallerManifest) -> &'static str {
     }
 }
 
-/// 安装引擎支持的生命周期动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstallAction {
-    /// 全新安装。
     Install,
-    /// 从旧版本升级至当前版本。
     Upgrade,
-    /// 修复当前已安装的组件与系统注册项。
     Repair,
-    /// 修改已安装的组件集合（增删可选组件）。
     Modify,
-    /// 卸载应用并清理所有已记录的系统副作用。
     Uninstall,
 }
 
-/// 快捷方式默认开关推导上下文（区分图形向导交互模式与静默模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShortcutResolveMode {
-    /// 交互式图形向导：存量旧收据首次新增某快捷方式位置时默认勾选（用户可见且可取消）。
     Interactive,
-    /// 静默模式：存量旧收据首次新增某快捷方式位置时保守默认不创建，避免突袭新增图标。
     Silent,
 }
 
-/// 统一推导出的双快捷方式默认启用状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedShortcutDefaults {
-    /// 开始菜单快捷方式默认是否启用。
     pub start_menu: bool,
-    /// 桌面快捷方式默认是否启用。
     pub desktop: bool,
 }
 
-/// 统一推导快捷方式默认启用状态（供静默运行时与图形向导 `WizardViewModel` 共用）。
-///
-/// 在 `Upgrade` / `Repair` / `Modify` 场景下严格落实“磁盘实存不复活”原则：
-/// 1. 若目标位置全部条目为 `optional = false`，强制返回 `true`；
-/// 2. 若旧收据曾记录该位置路径：磁盘上仍有任一文件存在则继承 `true`，全部缺失则判定用户主动删除并返回 `false`（不复活）；
-/// 3. 若旧收据 `shortcut_locations_offered` 已包含该位置但无对应路径，判定上次主动取消并返回 `false`；
-/// 4. 若旧收据未曾提供过该位置（含历史 v1/旧 v2 收据）：`Interactive` 按清单默认值（通常 `true`），`Silent` 保守返回 `false`。
 #[must_use]
 pub fn resolve_shortcut_defaults(
     manifest: &InstallerManifest,
@@ -150,7 +125,6 @@ pub fn resolve_shortcut_defaults(
     }
 }
 
-/// 针对单个快捷方式类别（桌面或开始菜单）执行不复活继承与历史旧收据过渡判定。
 fn resolve_single_location_default(
     manifest_has_location: bool,
     all_required: bool,
@@ -196,7 +170,6 @@ fn resolve_single_location_default(
     }
 }
 
-/// 借助平台根目录将收据中记录的快捷方式路径分类为桌面（`Some(true)`）或开始菜单（`Some(false)`）。
 pub(crate) fn classify_receipt_shortcut_is_desktop(
     path: &Path,
     receipt_scope: InstallScope,
@@ -224,7 +197,6 @@ pub(crate) fn classify_receipt_shortcut_is_desktop(
         }
     }
 
-    // 兜底：若历史收据来自非当前环境变量对应的路径，按路径段做保守识别。
     let norm = normalize_path_ci(path);
     const DESKTOP_SEGMENT_ZH: &str = "桌面"; // lang-ok: localized Chinese desktop folder name fallback
     if norm
@@ -243,40 +215,26 @@ pub(crate) fn classify_receipt_shortcut_is_desktop(
     None
 }
 
-/// 探测目标目录已有安装状态的结果枚举。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExistingInstallState {
-    /// 目标目录尚未安装任何版本。
     NotInstalled,
-    /// 检测到旧版本，可进行升级。
     UpgradeAvailable {
-        /// 当前已安装版本。
         current: Version,
-        /// 清单目标版本。
         target: Version,
-        /// 已有安装收据。
         receipt: Box<InstallReceipt>,
     },
-    /// 检测到完全相同的版本。
     SameVersion {
-        /// 当前已安装版本。
         version: Version,
-        /// 已有安装收据。
         receipt: Box<InstallReceipt>,
     },
-    /// 检测到更高版本（降级风险）。
     DowngradeDetected {
-        /// 当前已安装版本。
         current: Version,
-        /// 清单目标版本。
         target: Version,
-        /// 已有安装收据。
         receipt: Box<InstallReceipt>,
     },
 }
 
 impl ExistingInstallState {
-    /// 若本机已检测到安装记录，返回对应的持久化安装收据引用。
     #[must_use]
     pub fn receipt(&self) -> Option<&InstallReceipt> {
         match self {
@@ -287,70 +245,45 @@ impl ExistingInstallState {
         }
     }
 
-    /// 判断探测结果是否为降级风险状态。
     #[must_use]
     pub const fn is_downgrade(&self) -> bool {
         matches!(self, Self::DowngradeDetected { .. })
     }
 }
 
-/// 前置安装目录校验结果严重级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathValidationSeverity {
-    /// 阻断性错误，必须修复后才能继续。
     Error,
-    /// 非阻断性告警，允许用户在知情下继续。
     Warning,
 }
 
-/// 稳定的前置安装目录校验问题枚举码（供 UI 层 100% i18n 映射，核心层不包含面向用户的文案）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathValidationCode {
-    /// 路径为空或仅包含空白字符。
     Empty,
-    /// 路径不是绝对路径。
     Relative,
-    /// 路径包含当前平台非法字符或控制字符。
     InvalidChars,
-    /// 路径长度超过允许上限。
     TooLong,
-    /// 目标路径已存在且为普通文件而非目录。
     IsFile,
-    /// 目标路径指向受保护的系统根目录或敏感系统目录。
     SystemProtected,
-    /// 目标路径（或最近已存在祖先目录）不可写。
     NotWritable,
-    /// 目标作用域需要管理员权限，当前进程尚未提权。
     ElevationRequired,
-    /// 目标卷可用磁盘空间不足。
     InsufficientDiskSpace,
-    /// 检测到与目标应用冲突的进程正在运行。
     ProcessRunning,
-    /// 无法查询目标卷可用磁盘空间。
     DiskSpaceCheckUnavailable,
-    /// 无法探测目标路径可写性。
     WritabilityCheckUnavailable,
-    /// 无法查询冲突运行中进程。
     ProcessCheckUnavailable,
 }
 
-/// 单条结构化前置校验诊断项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathValidationIssue {
-    /// 稳定诊断枚举码。
     pub code: PathValidationCode,
-    /// 严重级别（错误或告警）。
     pub severity: PathValidationSeverity,
-    /// 所需字节数（仅用于磁盘空间不足场景）。
     pub required_bytes: Option<u64>,
-    /// 可用字节数（仅用于磁盘空间不足场景）。
     pub available_bytes: Option<u64>,
-    /// 冲突进程名列表（仅用于进程占用场景）。
     pub conflicting_processes: Vec<String>,
 }
 
 impl PathValidationIssue {
-    /// 构造一条通用错误诊断项。
     #[must_use]
     pub const fn error(code: PathValidationCode) -> Self {
         Self {
@@ -362,7 +295,6 @@ impl PathValidationIssue {
         }
     }
 
-    /// 构造一条通用告警诊断项。
     #[must_use]
     pub const fn warning(code: PathValidationCode) -> Self {
         Self {
@@ -375,27 +307,20 @@ impl PathValidationIssue {
     }
 }
 
-/// 前置安装目录校验报告。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PathValidationReport {
-    /// 结构化诊断项列表（保留检测顺序）。
     pub issues: Vec<PathValidationIssue>,
-    /// 检测到的目标卷可用磁盘空间（字节）；未检测或查询失败时为 `None`。
     pub available_disk_bytes: Option<u64>,
-    /// 参与校验的所需磁盘空间（字节）。
     pub required_disk_bytes: u64,
-    /// 检测到的冲突运行中进程名列表。
     pub running_processes: Vec<String>,
 }
 
 impl PathValidationReport {
-    /// 无任何阻断性错误时返回 `true`。
     #[must_use]
     pub fn is_valid(&self) -> bool {
         !self.has_errors()
     }
 
-    /// 是否存在任意阻断性错误。
     #[must_use]
     pub fn has_errors(&self) -> bool {
         self.issues
@@ -403,7 +328,6 @@ impl PathValidationReport {
             .any(|issue| issue.severity == PathValidationSeverity::Error)
     }
 
-    /// 是否存在任意非阻断性告警。
     #[must_use]
     pub fn has_warnings(&self) -> bool {
         self.issues
@@ -411,20 +335,17 @@ impl PathValidationReport {
             .any(|issue| issue.severity == PathValidationSeverity::Warning)
     }
 
-    /// 返回第一条阻断性错误（若存在）。
     #[must_use]
     pub fn first_error(&self) -> Option<&PathValidationIssue> {
         self.errors().next()
     }
 
-    /// 遍历全部阻断性错误。
     pub fn errors(&self) -> impl Iterator<Item = &PathValidationIssue> {
         self.issues
             .iter()
             .filter(|issue| issue.severity == PathValidationSeverity::Error)
     }
 
-    /// 遍历全部非阻断性告警。
     pub fn warnings(&self) -> impl Iterator<Item = &PathValidationIssue> {
         self.issues
             .iter()
@@ -432,24 +353,15 @@ impl PathValidationReport {
     }
 }
 
-/// 前置安装目录校验选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathValidationOptions {
-    /// 安装作用域（用于判断是否需要管理员提权）。
     pub scope: InstallScope,
-    /// 预计所需最小可用磁盘空间（字节）。
     pub required_disk_bytes: u64,
-    /// 最大允许路径长度（字符数，默认 `240` 为 Windows `MAX_PATH` 预留子路径余量）。
     pub max_path_len: usize,
-    /// 是否执行管理员权限检查。
     pub check_elevation: bool,
-    /// 是否执行目录可写性探测。
     pub check_writable: bool,
-    /// 是否执行磁盘空间检查。
     pub check_disk_space: bool,
-    /// 是否拦截受保护的系统目录。
     pub check_system_protected: bool,
-    /// 需要检测占用的目标进程名列表；为空时跳过进程检查。
     pub running_process_names: Vec<String>,
 }
 
@@ -468,47 +380,28 @@ impl Default for PathValidationOptions {
     }
 }
 
-/// 单次引擎执行请求的完整参数集合。
 #[derive(Debug, Clone)]
 pub struct InstallRequest {
-    /// 已解析的安装清单。
     pub manifest: InstallerManifest,
-    /// 要执行的生命周期动作。
     pub action: InstallAction,
-    /// 目标安装作用域。
     pub scope: InstallScope,
-    /// 可选的安装目录覆盖路径；为空时使用清单默认模板展开结果。
     pub install_dir: Option<PathBuf>,
-    /// 用户请求的组件 ID 列表；为空时自动选取默认勾选与必选组件。
     pub selected_components: Vec<String>,
-    /// 是否创建清单中声明的开始菜单快捷方式（含应用子文件夹）。
     pub create_start_menu_shortcuts: bool,
-    /// 是否创建清单中声明的桌面快捷方式。
     pub create_desktop_shortcuts: bool,
-    /// 是否将清单中的 PATH 条目写入环境变量。
     pub add_to_path: bool,
-    /// 当需要提权时是否允许自动调用 `relaunch_elevated`。
     pub allow_elevation: bool,
-    /// 是否允许降级安装。
     pub allow_downgrade: bool,
-    /// 演练模式：仅执行校验与计划计算，不产生任何系统副作用。
     pub dry_run: bool,
-    /// 强制模式：忽略运行中进程冲突与同版本拦截。
     pub force: bool,
-    /// 触发提权重启时透传给新进程的命令行参数。
     pub elevation_args: Vec<String>,
-    /// 卸载时是否一并清理可再生资产目录（默认 `true`）。
     pub remove_cache: bool,
-    /// 卸载时是否一并清理用户数据与配置目录（默认 `false`）。
     pub remove_data: bool,
-    /// 卸载时显式指定要清理的存储分类列表；为 `Some` 时按显式分类集合过滤。
     pub remove_categories: Option<Vec<StorageCategory>>,
-    /// 检测到目标应用进程仍在运行时，是否自动终止这些进程后再继续。
     pub close_running_processes: bool,
 }
 
 impl InstallRequest {
-    /// 使用清单默认值构造一个标准安装请求。
     #[must_use]
     pub fn for_manifest(manifest: InstallerManifest, action: InstallAction) -> Self {
         let scope = manifest.install.default_scope;
@@ -535,7 +428,6 @@ impl InstallRequest {
         }
     }
 
-    /// 显式设置是否允许降级安装（默认为 `false`）。
     #[must_use]
     pub const fn with_allow_downgrade(mut self, allow: bool) -> Self {
         self.allow_downgrade = allow;
@@ -543,31 +435,20 @@ impl InstallRequest {
     }
 }
 
-/// 卸载前的分类磁盘体积明细（应用本体 / 可再生资产 / 用户数据与配置 / 8 类明细及局部跳过计数）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UninstallSizeBreakdown {
-    /// 应用安装目录实际占用字节数（与勾选后实际删除口径严格一致）。
     pub app_bytes: u64,
-    /// 可再生资产（缓存/日志/崩溃转储/更新暂存/运行态/临时文件）合计实际占用字节数。
     pub cache_bytes: u64,
-    /// 用户数据与配置合计实际占用字节数。
     pub data_bytes: u64,
-    /// 应用安装根目录路径。
     pub app_dir: PathBuf,
-    /// 已解析的可再生资产目录路径列表。
     pub cache_dirs: Vec<PathBuf>,
-    /// 已解析的用户数据与配置目录路径列表。
     pub data_dirs: Vec<PathBuf>,
-    /// 按 8 类 `StorageCategory` 细分的去重占用字节数。
     pub category_bytes: BTreeMap<StorageCategory, u64>,
-    /// 扫描过程中因权限拒绝或条目消失而跳过的条目数（局部容错，不退化为未知）。
     pub skipped_entries: u64,
-    /// 扫描与指针文件加载过程中产生的非致命诊断警告。
     pub warnings: Vec<String>,
 }
 
 impl UninstallSizeBreakdown {
-    /// 按勾选的缓存与用户数据清理选项计算预计释放总字节数。
     #[must_use]
     pub const fn total_selected_bytes(&self, remove_cache: bool, remove_data: bool) -> u64 {
         let mut total = self.app_bytes;
@@ -581,37 +462,25 @@ impl UninstallSizeBreakdown {
     }
 }
 
-/// 引擎执行成功后的结构化结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
-    /// 实际执行的动作。
     pub action: InstallAction,
-    /// 最终生效的安装目录。
     pub install_dir: PathBuf,
-    /// 最终生效的安装作用域。
     pub scope: InstallScope,
-    /// 是否处于演练模式。
     pub dry_run: bool,
-    /// 最终安装或保留的组件 ID 列表。
     pub installed_components: Vec<String>,
-    /// 本次写入或保留的文件路径列表。
     pub installed_files: Vec<PathBuf>,
-    /// 本次移除的文件路径列表。
     pub removed_files: Vec<PathBuf>,
-    /// 生成的新安装收据（卸载或 dry_run 时为 None）。
     pub receipt: Option<InstallReceipt>,
-    /// 非致命告警信息（如 ignore_failure 钩子失败或清理空目录提示）。
     pub warnings: Vec<String>,
 }
 
-/// 事务式安装引擎，通过 SystemAdapter 与 PayloadSource 实现全流程跨平台可控执行。
 pub struct InstallEngine<'a> {
     sys: &'a dyn SystemAdapter,
     custom_steps: Vec<Arc<dyn CustomStep>>,
 }
 
 impl<'a> InstallEngine<'a> {
-    /// 使用指定的系统适配器构造安装引擎。
     #[must_use]
     pub fn new(sys: &'a dyn SystemAdapter) -> Self {
         Self {
@@ -620,21 +489,18 @@ impl<'a> InstallEngine<'a> {
         }
     }
 
-    /// 注册单个原生 Rust 自定义事务步骤（按注册顺序在对应阶段执行，失败时按 LIFO 逆序回滚）。
     #[must_use]
     pub fn with_custom_step(mut self, step: Arc<dyn CustomStep>) -> Self {
         self.custom_steps.push(step);
         self
     }
 
-    /// 批量追加原生 Rust 自定义事务步骤。
     #[must_use]
     pub fn with_custom_steps(mut self, steps: Vec<Arc<dyn CustomStep>>) -> Self {
         self.custom_steps.extend(steps);
         self
     }
 
-    /// 展开清单声明的默认安装目录模板（不查询系统既有安装记录）。
     fn expand_default_dir(&self, manifest: &InstallerManifest, scope: InstallScope) -> PathBuf {
         let raw_template = manifest.default_dir_for_scope(scope);
         let effective_template = if cfg!(not(windows))
@@ -654,7 +520,6 @@ impl<'a> InstallEngine<'a> {
         expand_path(effective_template, &ctx, self.sys)
     }
 
-    /// 查询指定作用域下本机已存在的安装目录（优先查询 ARP `InstallLocation`，其次检查默认模板目录）。
     #[must_use]
     pub fn find_existing_install_dir(
         &self,
@@ -678,7 +543,6 @@ impl<'a> InstallEngine<'a> {
         None
     }
 
-    /// 计算最终生效的安装目录（优先采用 `dir_override`，其次自动命中本机 ARP 既有自定义路径，否则展开清单默认模板）。
     #[must_use]
     pub fn resolve_install_dir(
         &self,
@@ -695,7 +559,6 @@ impl<'a> InstallEngine<'a> {
         self.expand_default_dir(manifest, scope)
     }
 
-    /// 探测本机是否存在既有安装收据（未指定 `dir_override` 时自动检索 ARP 记录与另一作用域），并与清单 SemVer 版本进行比对。
     pub fn detect_existing_install(
         &self,
         manifest: &InstallerManifest,
@@ -765,8 +628,6 @@ impl<'a> InstallEngine<'a> {
         }
     }
 
-    /// 按“实装二进制 PE 版本资源 -> 显式声明的 CLI 探测 -> Windows ARP DisplayVersion -> 收据回退”
-    /// 优先级解析本机真实已安装版本，避免自更新后因收据陈旧产生误报。
     fn resolve_live_installed_version(
         &self,
         manifest: &InstallerManifest,
@@ -815,7 +676,6 @@ impl<'a> InstallEngine<'a> {
         receipt_version.clone()
     }
 
-    /// 读取目标安装目录的收据并经 `PathOwnershipBudget` 去重统计应用本体与 8 类存储路径的实际磁盘占用。
     pub fn calculate_uninstall_sizes(&self, install_dir: &Path) -> Result<UninstallSizeBreakdown> {
         let Some(receipt) = InstallReceipt::load_from_adapter(self.sys, install_dir)? else {
             return Err(InstallerError::NotInstalled(install_dir.to_path_buf()));
@@ -839,7 +699,6 @@ impl<'a> InstallEngine<'a> {
             install_dir: Some(app_dir.clone()),
         };
 
-        // 合并静态收据存储路径与运行期指针文件声明的自定义路径。
         let mut warnings = Vec::new();
         let merged_storage_paths = if let Some(pointer_path) = &receipt.storage_pointer_file {
             let loaded = load_storage_pointer_file(self.sys, pointer_path, &var_ctx);
@@ -897,7 +756,6 @@ impl<'a> InstallEngine<'a> {
         })
     }
 
-    /// 解析最终组件集合：自动补齐 `required` 组件与全部传递依赖 `depends_on`，并按清单声明顺序返回。
     pub fn resolve_components(
         &self,
         manifest: &InstallerManifest,
@@ -912,7 +770,6 @@ impl<'a> InstallEngine<'a> {
         let mut selected: HashSet<&str> = HashSet::with_capacity(manifest.components.len());
         let mut queue: Vec<&str> = Vec::with_capacity(manifest.components.len());
 
-        // 必选组件始终自动纳入。
         for comp in &manifest.components {
             if comp.required && selected.insert(comp.id.as_str()) {
                 queue.push(comp.id.as_str());
@@ -936,7 +793,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // BFS 展开所有传递依赖（全程零 String 克隆）。
         let mut cursor = 0;
         while cursor < queue.len() {
             let current_id = queue[cursor];
@@ -953,7 +809,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 保持清单中声明的稳定顺序返回。
         let ordered = manifest
             .components
             .iter()
@@ -964,7 +819,6 @@ impl<'a> InstallEngine<'a> {
         Ok(ordered)
     }
 
-    /// 执行安装、升级、修复、修改或卸载事务；任何失败或取消都会自动触发 LIFO 回滚。
     pub fn execute(
         &self,
         request: InstallRequest,
@@ -983,7 +837,6 @@ impl<'a> InstallEngine<'a> {
         self.execute_install_like(&request, payload, progress, cancel)
     }
 
-    /// 执行安装、升级、修复与修改流程的内部入口。
     fn execute_install_like(
         &self,
         request: &InstallRequest,
@@ -1000,7 +853,6 @@ impl<'a> InstallEngine<'a> {
         ));
         cancel.check()?;
 
-        // 1. 校验作用域策略与 UAC 权限。
         validate_scope_policy(manifest.install.scope, request.scope)?;
         self.check_elevation(
             request.scope,
@@ -1008,7 +860,6 @@ impl<'a> InstallEngine<'a> {
             &request.elevation_args,
         )?;
 
-        // 2. 计算目标目录、执行强制安装路径安全边界校验并探测已有安装状态。
         let install_dir =
             self.resolve_install_dir(manifest, request.scope, request.install_dir.as_deref());
         self.enforce_install_dir_safety(&install_dir)?;
@@ -1054,7 +905,6 @@ impl<'a> InstallEngine<'a> {
             ) => Some(*receipt),
         };
 
-        // 3. 检查冲突运行中进程。
         self.check_running_processes(
             manifest,
             request.force,
@@ -1062,7 +912,6 @@ impl<'a> InstallEngine<'a> {
             progress,
         )?;
 
-        // 4. 解析组件集合与磁盘空间预检。
         let resolved_components =
             self.resolve_components(manifest, &request.selected_components)?;
         let selected_set: HashSet<&str> = resolved_components.iter().map(String::as_str).collect();
@@ -1072,7 +921,6 @@ impl<'a> InstallEngine<'a> {
             .filter(|c| selected_set.contains(c.id.as_str()))
             .map(|c| c.size_bytes)
             .fold(0u64, u64::saturating_add);
-        // 若需注册自包含卸载器，则将纯 Stub 二进制体积计入安装磁盘空间预检。
         let stub_bytes = if manifest.install.register_uninstaller {
             payload.stub_size_bytes().unwrap_or_else(|| {
                 self.sys
@@ -1096,7 +944,6 @@ impl<'a> InstallEngine<'a> {
             });
         }
 
-        // 5. 校验载荷完整性。
         progress.on_progress(InstallProgress::new(
             InstallStage::VerifyingPayload,
             15,
@@ -1106,7 +953,6 @@ impl<'a> InstallEngine<'a> {
         cancel.check()?;
         payload.verify_integrity()?;
 
-        // 演练模式到此结束，不产生任何系统副作用。
         if request.dry_run {
             progress.on_progress(InstallProgress::new(
                 InstallStage::Completed,
@@ -1127,7 +973,6 @@ impl<'a> InstallEngine<'a> {
             });
         }
 
-        // 6. 开启事务日志并执行所有可回滚步骤。
         let journal = TransactionJournal::new();
         let backup_root = install_dir.join(BACKUP_DIR_NAME);
         let tx_result = self.run_install_transaction(
@@ -1197,7 +1042,6 @@ impl<'a> InstallEngine<'a> {
         }
     }
 
-    /// 执行安装事务体内的全部步骤，任何错误由上层统一触发回滚。
     #[expect(
         clippy::too_many_arguments,
         reason = "internal transaction orchestration requires passing context, journal, and progress handles"
@@ -1227,7 +1071,6 @@ impl<'a> InstallEngine<'a> {
             warnings.push(warning);
         }
 
-        // 阶段 1：Pre-install hooks。
         if !manifest.hooks.pre_install.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPreHooks,
@@ -1240,7 +1083,6 @@ impl<'a> InstallEngine<'a> {
 
         cancel.check()?;
 
-        // 在创建目录前判定本次安装是否独占安装目录（升级继承既有标记；全新安装时新建或空目录为 true）。
         let owns_install_dir = if let Some(old_receipt) = existing_receipt {
             old_receipt.owns_install_dir
         } else if !self.sys.path_exists(install_dir) {
@@ -1254,7 +1096,6 @@ impl<'a> InstallEngine<'a> {
             false
         };
 
-        // 确保安装根目录存在。
         if !self.sys.path_exists(install_dir) {
             self.sys.create_dir_all(install_dir)?;
             journal.record(JournalEntry::CreatedDir(install_dir.to_path_buf()));
@@ -1269,7 +1110,6 @@ impl<'a> InstallEngine<'a> {
             cancel,
         )?;
 
-        // 阶段 2：备份旧版本已记录文件与旧收据。
         let mut backed_up_originals: HashSet<PathBuf> = HashSet::new();
         let mut backup_index: usize = 0;
         if let Some(old_receipt) = existing_receipt {
@@ -1301,7 +1141,6 @@ impl<'a> InstallEngine<'a> {
                 }
             }
 
-            // Modify 或 Upgrade 时，清理旧收据中此前存在的文件以便新版本重新写入。
             if matches!(
                 request.action,
                 InstallAction::Upgrade | InstallAction::Modify
@@ -1316,7 +1155,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 3：按组件解压载荷并逐文件登记到事务日志，同时上报字节级进度遥测。
         let comp_map: HashMap<&str, &ComponentSpec> = manifest
             .components
             .iter()
@@ -1352,7 +1190,6 @@ impl<'a> InstallEngine<'a> {
                 return Err(InstallerError::ComponentNotFound(comp_id.clone()));
             };
 
-            // 解压前预扫描将要创建的子目录与待覆写的既有文件，确保回滚可完整清理或还原。
             let (preview_files, preview_dirs) =
                 payload.preview_component_entries(&spec.id, &spec.payload_prefix)?;
             for rel_dir in preview_dirs {
@@ -1429,11 +1266,9 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 从 removed_files 中排除已被新版本重新写入的文件。
         let installed_set: HashSet<&PathBuf> = installed_files.iter().collect();
         removed_files.retain(|path| !installed_set.contains(path));
 
-        // 在 Upgrade / Repair / Modify 模式下保留旧版本已存在的系统集成项，防止回滚时误删。
         let preserve_existing_integrations = existing_receipt.is_some()
             && matches!(
                 request.action,
@@ -1460,7 +1295,6 @@ impl<'a> InstallEngine<'a> {
             cancel,
         )?;
 
-        // 阶段 4：按桌面与开始菜单双独立开关及必选契约创建快捷方式，并在 Upgrade/Repair/Modify 前先做覆盖备份。
         let mut created_shortcuts: Vec<PathBuf> = Vec::new();
         let mut shortcut_locations_offered: Vec<ShortcutLocation> = Vec::new();
         for spec in &manifest.shortcuts {
@@ -1492,7 +1326,6 @@ impl<'a> InstallEngine<'a> {
                 None,
             ));
 
-            // 在 Upgrade / Repair / Modify 覆写或差量删除既有快捷方式前先备份旧文件，确保失败时 LIFO 完整复原。
             let mut backed_up_shortcuts: Vec<PathBuf> = Vec::new();
             if preserve_existing_integrations && let Some(old_receipt) = existing_receipt {
                 for old_shortcut in &old_receipt.shortcuts {
@@ -1591,7 +1424,6 @@ impl<'a> InstallEngine<'a> {
                 }
             }
 
-            // Upgrade / Modify 差量删除被取消或因作用域切换失效的旧快捷方式，并受平台根目录与双重安全守卫保护。
             if matches!(
                 request.action,
                 InstallAction::Upgrade | InstallAction::Modify
@@ -1642,7 +1474,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 5：更新 PATH 环境变量。
         let mut added_path_entries: Vec<PathBuf> = Vec::new();
         let mut env_changed = false;
         if request.add_to_path {
@@ -1674,7 +1505,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 6：注册文件关联。
         let mut registered_assocs: Vec<ReceiptFileAssociation> = Vec::new();
         if !manifest.file_associations.is_empty() {
             progress.on_progress(InstallProgress::new(
@@ -1719,7 +1549,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 阶段 7：写入自定义注册表条目并记录本次实际新建的子键链。
         let mut written_registry: Vec<ReceiptRegistryEntry> = Vec::new();
         let mut created_registry_keys: Vec<ReceiptCreatedRegistryKey> = existing_receipt
             .map(|r| r.created_registry_keys.clone())
@@ -1805,7 +1634,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 展开清单声明的强类型存储路径与可选运行期指针文件路径，供 ARP 去重体积统计与收据持久化使用。
         let (expanded_storage_paths, storage_warnings) =
             resolve_storage_paths(&manifest.storage_paths, &var_ctx, self.sys);
         warnings.extend(storage_warnings);
@@ -1828,7 +1656,6 @@ impl<'a> InstallEngine<'a> {
                 }
             });
 
-        // 阶段 8：复制自包含卸载器并注册 ARP 卸载入口。
         let mut arp_registered = false;
         let mut uninstaller_path: Option<PathBuf> = None;
         if manifest.install.register_uninstaller {
@@ -1871,7 +1698,6 @@ impl<'a> InstallEngine<'a> {
                 }
             }
 
-            // 通过 PathOwnershipBudget 去重计算安装目录（排除临时备份目录）+ 全部存储路径与指针路径的总占用字节。
             let declared_bytes = total_extract_bytes;
             let merged_arp_storage = if let Some(ptr_path) = &expanded_pointer_file {
                 let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
@@ -1960,7 +1786,6 @@ impl<'a> InstallEngine<'a> {
             uninstaller_path = Some(target_uninstaller);
         }
 
-        // 阶段 9：持久化安装收据。
         progress.on_progress(InstallProgress::new(
             InstallStage::WritingReceipt,
             95,
@@ -2010,7 +1835,6 @@ impl<'a> InstallEngine<'a> {
             journal.record(JournalEntry::CreatedFile(receipt_path));
         }
 
-        // 阶段 10：Post-install hooks 与系统变更广播。
         if !manifest.hooks.post_install.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPostHooks,
@@ -2055,9 +1879,6 @@ impl<'a> InstallEngine<'a> {
         })
     }
 
-    /// 执行卸载流程：读取安装收据与完整清单快照，依次清理快捷方式与空开始菜单子目录、
-    /// PATH、文件关联、注册表值与变空子键、主/跨作用域 ARP、已安装文件、通配符残留、
-    /// 8 类存储路径与运行期指针路径、`owns_install_dir` 安全清空及无吞错自删。
     fn execute_uninstall(
         &self,
         request: &InstallRequest,
@@ -2081,7 +1902,6 @@ impl<'a> InstallEngine<'a> {
             return Err(InstallerError::NotInstalled(install_dir));
         };
 
-        // 若收据内嵌完整清单快照，补齐进程检测与卸载钩子，确保纯 Stub 无载荷卸载行为与完整包一致。
         let effective_manifest = merge_manifest_with_receipt_snapshot(&request.manifest, &receipt);
 
         self.check_elevation(
@@ -2120,7 +1940,6 @@ impl<'a> InstallEngine<'a> {
         let mut warnings = Vec::new();
         let mut removed_files = Vec::new();
 
-        // Pre-uninstall hooks。
         if !effective_manifest.hooks.pre_uninstall.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPreHooks,
@@ -2153,7 +1972,6 @@ impl<'a> InstallEngine<'a> {
         ));
         cancel.check()?;
 
-        // 1. 删除快捷方式，并回收变空的开始菜单应用子目录。
         let mut shortcuts_changed = false;
         let mut shortcut_parents: Vec<PathBuf> = Vec::new();
         for shortcut in &receipt.shortcuts {
@@ -2198,7 +2016,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 2. 移除 PATH 条目。
         let mut env_changed = false;
         for dir in &receipt.path_entries {
             if self.sys.remove_from_path(dir, receipt.scope)? {
@@ -2206,7 +2023,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 3. 注销文件关联。
         for assoc in &receipt.file_associations {
             self.sys.unregister_file_association(
                 &assoc.extension,
@@ -2216,7 +2032,6 @@ impl<'a> InstallEngine<'a> {
             env_changed = true;
         }
 
-        // 4. 删除自定义注册表值，并按由深到浅逆序删除变空的 created_registry_keys（受系统公共键边界保护）。
         for reg in &receipt.registry_entries {
             if let Err(err) = self.sys.delete_registry_value(
                 reg.hive,
@@ -2264,7 +2079,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 5. 注销主作用域 ARP 入口，并清理另一作用域同安装目录的历史残留 ARP 条目。
         if receipt.arp_registered {
             self.sys.unregister_arp(&receipt.app_id, receipt.scope)?;
         }
@@ -2290,7 +2104,6 @@ impl<'a> InstallEngine<'a> {
             )),
         }
 
-        // 6. 合并静态收据存储路径与运行期指针文件发现的自定义路径，并识别需要保留的嵌套目录。
         let merged_storage = if let Some(ptr_path) = &receipt.storage_pointer_file {
             let loaded = load_storage_pointer_file(self.sys, ptr_path, &var_ctx);
             warnings.extend(loaded.warnings);
@@ -2305,7 +2118,6 @@ impl<'a> InstallEngine<'a> {
             request.remove_categories.as_deref(),
         );
 
-        // 7. 删除已安装业务文件与收据文件（严格限制在安装目录边界内；遇外部锁降级重启删除并上报 warnings）。
         for file_path in &receipt.installed_files {
             cancel.check()?;
             if !path_is_strict_descendant_ci(file_path, &install_dir) {
@@ -2327,7 +2139,6 @@ impl<'a> InstallEngine<'a> {
                 remove_file_with_reboot_fallback(self.sys, &receipt_path, &mut warnings)?;
         }
 
-        // 8. 清理匹配 install_dir_cleanup_globs 的安装目录更新器/运行期残留。
         let mut cleanup_globs: Vec<String> = receipt.install_dir_cleanup_globs.clone();
         for glob in &effective_manifest.install.install_dir_cleanup_globs {
             if !cleanup_globs.iter().any(|g| g.eq_ignore_ascii_case(glob)) {
@@ -2384,7 +2195,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 9. 按两档开关与策略安全清理 8 类存储路径及运行期指针路径。
         remove_storage_paths(
             self.sys,
             &merged_storage,
@@ -2395,7 +2205,6 @@ impl<'a> InstallEngine<'a> {
             &mut warnings,
         )?;
 
-        // 10. 尝试删除自包含卸载器副本（严格限制在安装目录内）；若当前进程即该卸载器则延迟至收尾执行同卷重命名自删。
         let mut deferred_self_uninstaller: Option<PathBuf> = None;
         if let Some(uninstaller) = &receipt.uninstaller_path {
             if !path_is_strict_descendant_ci(uninstaller, &install_dir) {
@@ -2417,7 +2226,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 11. 按 owns_install_dir 策略安全清理安装目录内剩余文件与空目录（零吞错）。
         let mut preserve_in_install_dir = to_preserve.clone();
         if let Some(self_exe) = &deferred_self_uninstaller {
             preserve_in_install_dir.push(self_exe.clone());
@@ -2443,7 +2251,6 @@ impl<'a> InstallEngine<'a> {
                 ));
             }
         } else {
-            // 非独占安装目录：仅按由深到浅保守清理已安装文件的空父目录，并上报非空残留告警。
             let mut candidate_dirs: Vec<PathBuf> = Vec::new();
             for file_path in &receipt.installed_files {
                 let mut cur = file_path.parent();
@@ -2502,7 +2309,6 @@ impl<'a> InstallEngine<'a> {
             }
         }
 
-        // 若安装目录自身已空且无待保留目录/自删程序，同步删除安装根目录。
         if deferred_self_uninstaller.is_none()
             && self.sys.is_dir(&install_dir)
             && is_safe_cleanup_path(&install_dir, self.sys)
@@ -2532,7 +2338,6 @@ impl<'a> InstallEngine<'a> {
             warnings.push(format!("failed to refresh shortcut cache: {err}"));
         }
 
-        // Post-uninstall hooks。
         if !effective_manifest.hooks.post_uninstall.is_empty() {
             progress.on_progress(InstallProgress::new(
                 InstallStage::RunningPostHooks,
@@ -2557,7 +2362,6 @@ impl<'a> InstallEngine<'a> {
             cancel,
         )?;
 
-        // 12. 收尾阶段执行同卷重命名自删与同步删空目录（绝不静默吞错）。
         if let Some(uninstaller_exe) = deferred_self_uninstaller
             && let Err(err) = self
                 .sys
@@ -2589,7 +2393,6 @@ impl<'a> InstallEngine<'a> {
         })
     }
 
-    /// 执行挂载在指定阶段的原生自定义步骤，并在存在事务日志时登记以支持 LIFO 逆序回滚。
     fn run_custom_steps(
         &self,
         phase: CustomStepPhase,
@@ -2623,10 +2426,6 @@ impl<'a> InstallEngine<'a> {
         Ok(())
     }
 
-    /// 对候选安装目录执行前置结构化校验（格式、受保护目录、文件冲突、权限、可写性、磁盘空间与进程占用）。
-    ///
-    /// 返回的诊断项仅携带稳定的 `PathValidationCode` 枚举码及必要数值/进程名上下文，
-    /// 不包含面向用户的硬编码文案，供 UI 层 100% i18n 映射与渲染去重修复动作。
     #[must_use]
     pub fn validate_install_dir(
         &self,
@@ -2753,7 +2552,6 @@ impl<'a> InstallEngine<'a> {
         report
     }
 
-    /// 检查全机作用域所需的管理员权限，并在允许时触发提权重启。
     fn check_elevation(
         &self,
         scope: InstallScope,
@@ -2769,7 +2567,6 @@ impl<'a> InstallEngine<'a> {
         Ok(())
     }
 
-    /// 收集需要检测冲突的目标进程名列表（自动包含主可执行文件及清单 `running_processes` 声明）。
     #[must_use]
     pub fn effective_running_process_names(manifest: &InstallerManifest) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
@@ -2794,7 +2591,6 @@ impl<'a> InstallEngine<'a> {
         names
     }
 
-    /// 检查目标应用及清单声明的冲突进程是否正在运行；若允许自动关闭则先优雅终止并复检。
     fn check_running_processes(
         &self,
         manifest: &InstallerManifest,
@@ -2827,7 +2623,6 @@ impl<'a> InstallEngine<'a> {
         Err(InstallerError::ProcessRunning(running))
     }
 
-    /// 依次执行一组外部生命周期钩子命令。
     fn run_hooks(
         &self,
         hooks: &[HookCommand],
@@ -2869,10 +2664,6 @@ impl<'a> InstallEngine<'a> {
         Ok(())
     }
 
-    /// 强制执行安装目标目录安全边界校验（供静默 CLI、程序化调用与 GUI 共享最后一道防线）。
-    ///
-    /// 拦截空路径、非法字符/控制字符、Win32 设备命名空间（`\\.\` / `//./`）、相对路径、受保护系统根目录，
-    /// 以及安装目标自身或非系统级既有祖先目录为符号链接/Windows Reparse Point (Junction) 的劫持路径。
     fn enforce_install_dir_safety(&self, install_dir: &Path) -> Result<()> {
         let raw = install_dir.to_string_lossy();
         let trimmed = raw.trim();
@@ -2900,7 +2691,6 @@ impl<'a> InstallEngine<'a> {
             )));
         }
 
-        // 校验安装目标自身及既有非系统祖先目录均非符号链接或 Windows Junction，阻断目录劫持。
         for ancestor in install_dir.ancestors() {
             if !should_check_install_ancestor(ancestor) {
                 break;
@@ -2918,7 +2708,6 @@ impl<'a> InstallEngine<'a> {
     }
 }
 
-/// 判断安装目标祖先目录是否应纳入符号链接/Junction 检查（跳过系统根与 macOS/Unix 已知临时符号链接根）。
 fn should_check_install_ancestor(path: &Path) -> bool {
     let norm = normalize_path_ci(path);
     if norm.is_empty() || norm == "/" {
@@ -2928,14 +2717,12 @@ fn should_check_install_ancestor(path: &Path) -> bool {
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return false;
     }
-    // macOS 上 `/tmp` -> `/private/tmp`、`/var` -> `/private/var` 为系统自带软链，跳过这些已知系统根。
     !matches!(
         norm.as_str(),
         "/tmp" | "/var" | "/private" | "/private/tmp" | "/private/var"
     )
 }
 
-/// 将路径按 Windows `CommandLineToArgvW` 规则安全包裹在双引号中，剥离控制字符并转义闭合引号前与内部引号前的反斜杠。
 fn quote_command_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 2);
@@ -2972,14 +2759,12 @@ fn quote_command_path(path: &Path) -> String {
     out
 }
 
-/// 零分配判断规范化路径 `candidate` 是否等于 `prefix` 或位于 `prefix/` 之下。
 fn path_eq_or_under(candidate: &str, prefix: &str) -> bool {
     candidate
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// 校验请求作用域是否满足清单的作用域策略。
 fn validate_scope_policy(policy: ScopePolicy, requested: InstallScope) -> Result<()> {
     match (policy, requested) {
         (ScopePolicy::PerUser, InstallScope::PerMachine) => Err(InstallerError::InvalidArguments(
@@ -2992,17 +2777,14 @@ fn validate_scope_policy(policy: ScopePolicy, requested: InstallScope) -> Result
     }
 }
 
-/// 判断候选路径是否为受保护的系统根目录或敏感系统目录（精确拦截根目录与容器目录，但允许其合法子目录）。
 #[must_use]
 pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     let norm = crate::traits::normalize_lexical_path(path, true);
     let trimmed = norm.as_str();
 
-    // POSIX 根目录与敏感系统路径。
     if trimmed == "/" || trimmed.is_empty() {
         return true;
     }
-    // 拦截 Win32 设备命名空间（`\\.\...` / `\\?\...` 规范化后为 `//./...` / `//?/...`）及裸 UNC 共享根（`//server`、`//server/share`）。
     if let Some(unc_rest) = trimmed.strip_prefix("//") {
         if unc_rest.is_empty()
             || unc_rest == "."
@@ -3042,13 +2824,11 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
         return true;
     }
 
-    // Windows 盘符根目录（如 `C:\` / `C:/`）。
     let bytes = trimmed.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return true;
     }
 
-    // 动态读取 SystemRoot / WINDIR 环境变量保护对应子树。
     for env_key in ["SYSTEMROOT", "WINDIR"] {
         if let Some(val) = sys.env_var(env_key) {
             let env_norm = crate::traits::normalize_lexical_path_str(&val, true);
@@ -3058,7 +2838,6 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
         }
     }
 
-    // Windows 常见系统根目录与容器目录（禁止直接安装到容器根，允许其应用子目录）。
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
         let after_drive = &trimmed[2..];
         const WIN_SUBTREE_PROTECTED: &[&str] =
@@ -3085,7 +2864,6 @@ pub fn is_protected_system_path(path: &Path, sys: &dyn SystemAdapter) -> bool {
     false
 }
 
-/// 判断可选组件引用在当前选中组件集合中是否生效。
 fn component_is_active(component: &Option<String>, selected: &HashSet<&str>) -> bool {
     match component {
         Some(id) => selected.contains(id.as_str()),
@@ -3093,13 +2871,11 @@ fn component_is_active(component: &Option<String>, selected: &HashSet<&str>) -> 
     }
 }
 
-/// 跨平台比较两条路径是否等价（词法消解 `.` / `..`、统一分隔符并忽略 ASCII 大小写）。
 pub(crate) fn paths_equivalent_case_insensitive(lhs: &Path, rhs: &Path) -> bool {
     crate::traits::normalize_lexical_path(lhs, true)
         == crate::traits::normalize_lexical_path(rhs, true)
 }
 
-/// 判断单条存储路径在当前卸载勾选状态或显式分类过滤下是否应当被清理。
 fn should_remove_storage_entry(
     entry: &ResolvedStoragePath,
     remove_cache: bool,
@@ -3121,7 +2897,6 @@ fn should_remove_storage_entry(
     }
 }
 
-/// 收集当前卸载勾选状态下需要保留的存储目录路径（用于嵌套保留与安装目录清空保护）。
 fn collect_preserved_storage_dirs(
     entries: &[ResolvedStoragePath],
     remove_cache: bool,
@@ -3139,7 +2914,6 @@ fn collect_preserved_storage_dirs(
         .collect()
 }
 
-/// 合并请求清单与收据内嵌的完整卸载快照，确保无载荷纯 Stub 卸载时进程检测、钩子与通配符规则不丢失。
 fn merge_manifest_with_receipt_snapshot(
     manifest: &InstallerManifest,
     receipt: &InstallReceipt,
@@ -3185,7 +2959,6 @@ fn merge_manifest_with_receipt_snapshot(
     merged
 }
 
-/// 将注册表子键路径按从浅到深拆分为各级祖先链（不含空段）。
 fn collect_registry_subkey_chain(subkey: &str) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = String::new();
@@ -3199,7 +2972,6 @@ fn collect_registry_subkey_chain(subkey: &str) -> Vec<String> {
     chain
 }
 
-/// 规范化注册表子键字符串用于大小写不敏感去重比较。
 fn normalize_registry_subkey_key(subkey: &str) -> String {
     subkey
         .trim()
@@ -3208,7 +2980,6 @@ fn normalize_registry_subkey_key(subkey: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 判断路径在 Unix 或 Windows 语义下是否为绝对路径（兼容 Unix `/...`、Windows 盘符 `C:\...`/`C:/...` 与 UNC `\\...`/`//...`）。
 pub(crate) fn is_cross_platform_absolute(path: &Path) -> bool {
     if path.is_absolute() {
         return true;
@@ -3224,12 +2995,10 @@ pub(crate) fn is_cross_platform_absolute(path: &Path) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-/// 规范化路径用于跨平台大小写不敏感前缀比对（词法消解 `.` / `..`、统一 `/` 分隔符并转小写）。
 fn normalize_path_ci(path: &Path) -> String {
     crate::traits::normalize_lexical_path(path, true)
 }
 
-/// 判断 `candidate` 是否为 `root` 的严格后代路径（不含 `root` 自身，大小写不敏感）。
 fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
     let c = normalize_path_ci(candidate);
     let r = normalize_path_ci(root);
@@ -3242,7 +3011,6 @@ fn path_is_strict_descendant_ci(candidate: &Path, root: &Path) -> bool {
     c.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// 借助 `SystemAdapter::start_menu_roots` 判断目录是否为开始菜单根目录下的应用专属子目录（废除英文路径硬编码）。
 pub(crate) fn is_start_menu_app_subfolder(
     dir: &Path,
     scope: InstallScope,
@@ -3253,7 +3021,6 @@ pub(crate) fn is_start_menu_app_subfolder(
         .any(|root| path_is_strict_descendant_ci(dir, root))
 }
 
-/// 判断错误是否源于外部进程占用/共享违例/只读拒绝访问等文件锁场景。
 fn is_file_locked_error(err: &InstallerError) -> bool {
     match err {
         InstallerError::Io(io_err) => {
@@ -3273,7 +3040,6 @@ fn is_file_locked_error(err: &InstallerError) -> bool {
     }
 }
 
-/// 删除单个文件；遇外部进程占用时降级登记 `MOVEFILE_DELAY_UNTIL_REBOOT` 并将告警写入 `warnings`。
 fn remove_file_with_reboot_fallback(
     sys: &dyn SystemAdapter,
     path: &Path,
@@ -3305,7 +3071,6 @@ fn remove_file_with_reboot_fallback(
     }
 }
 
-/// 经由 SystemAdapter 递归删除目录；遇外部锁时尽量删除其余条目并对被锁项登记重启删除兜底。
 fn remove_dir_all_with_reboot_fallback(
     sys: &dyn SystemAdapter,
     dir: &Path,
@@ -3318,7 +3083,6 @@ fn remove_dir_all_with_reboot_fallback(
     match sys.remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(err) if is_file_locked_error(&err) => {
-            // 整树删除遇到文件锁时降级为逐项清理，确保未锁定的兄弟文件被最大程度删净。
             let entries = match sys.list_dir_entries(dir) {
                 Ok(list) => list,
                 Err(list_err) => {
@@ -3377,7 +3141,6 @@ fn remove_dir_all_with_reboot_fallback(
     }
 }
 
-/// 按策略安全清理强类型存储路径列表（100% 经由 SystemAdapter，支持嵌套保留、glob 定向删除与空父目录回收）。
 fn remove_storage_paths(
     sys: &dyn SystemAdapter,
     entries: &[ResolvedStoragePath],
@@ -3403,7 +3166,6 @@ fn remove_storage_paths(
             continue;
         }
 
-        // 若配置了 match_glob，仅定向删除匹配通配符的直接子项（保护跨应用共享目录）。
         if let Some(pattern) = entry.match_glob.as_deref() {
             if !is_scoped_match_glob(pattern) {
                 warnings.push(format!(
@@ -3447,7 +3209,6 @@ fn remove_storage_paths(
             continue;
         }
 
-        // 整目录删除必须通过跨应用共享目录与安全根路径守卫。
         if is_shared_namespace_path(&entry.path) || !is_safe_cleanup_path(&entry.path, sys) {
             warnings.push(format!(
                 "blocked unsafe whole-directory removal for '{}'",
@@ -3469,7 +3230,6 @@ fn remove_storage_paths(
             remove_entries_preserving_nested(sys, &entry.path, &to_preserve, cancel, warnings)?;
         }
 
-        // 若声明了 prune_empty_parent 且父目录通过安全根守卫，则尝试回收变空的直接父目录。
         if entry.prune_empty_parent
             && let Some(parent) = entry.path.parent()
             && is_safe_cleanup_path(parent, sys)
@@ -3489,7 +3249,6 @@ fn remove_storage_paths(
     Ok(())
 }
 
-/// 经由 SystemAdapter 递归删除目录中不属于 `preserve` 子树及其祖先链的条目（零 std::fs 旁路）。
 fn remove_entries_preserving_nested(
     sys: &dyn SystemAdapter,
     dir: &Path,
@@ -3530,10 +3289,6 @@ fn remove_entries_preserving_nested(
     Ok(())
 }
 
-/// 从 PE 版本字符串、ARP `DisplayVersion` 或 CLI `--version` 输出中宽松提取首个合法 SemVer 版本号。
-///
-/// 支持 `0.1.30`、`v0.1.30`、`dunting 0.1.30`、`0.1.30.0`（四段 Windows 版本号）及预发布/构建元数据；
-/// 自动忽略未初始化的 `0.0.0.0` 占位值。
 #[must_use]
 pub fn parse_loose_semver(raw: &str) -> Option<Version> {
     let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -3563,7 +3318,6 @@ fn parse_semver_token(token: &str) -> Option<Version> {
     if let Ok(ver) = Version::parse(stripped) {
         return Some(ver);
     }
-    // 兼容 Windows 四段版本号（如 `0.1.30.0`），过滤未初始化的 `0.0.0.0`
     let parts: Vec<&str> = stripped.split('.').collect();
     if parts.len() == 4
         && parts

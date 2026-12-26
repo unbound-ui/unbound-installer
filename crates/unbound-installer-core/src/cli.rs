@@ -1,5 +1,3 @@
-//! 无头与静默运行时 CLI 参数解析器及标准化进程退出码定义。
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -10,32 +8,21 @@ use crate::error::{InstallerError, Result};
 use crate::manifest::InstallScope;
 use crate::storage::StorageCategory;
 
-/// 标准化安装程序进程退出码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ExitCode {
-    /// 执行成功。
     Success = 0,
-    /// 未分类通用错误。
     GeneralError = 1,
-    /// 命令行参数无效。
     InvalidArguments = 2,
-    /// 需要管理员权限提权。
     ElevationRequired = 3,
-    /// 检测到冲突进程正在运行。
     ProcessRunning = 4,
-    /// 目标磁盘空间不足。
     InsufficientDiskSpace = 5,
-    /// 载荷完整性校验失败。
     IntegrityError = 6,
-    /// 用户或外部信号取消操作。
     Cancelled = 7,
-    /// 相同版本已安装。
     AlreadyInstalled = 8,
 }
 
 impl ExitCode {
-    /// 返回对应的进程整数退出码。
     #[must_use]
     pub const fn code(self) -> i32 {
         self as i32
@@ -48,84 +35,49 @@ impl From<ExitCode> for std::process::ExitCode {
     }
 }
 
-/// 安装产物维护子命令枚举（供无载荷纯 Stub 执行 `artifacts query/apply`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactsSubcommand {
-    /// 查询当前安装目录已声明安装产物的实时状态（`artifacts query`）。
     Query {
-        /// 是否显式指定 `--json` 输出标志。
         json: bool,
     },
-    /// 按声明式变更计划批量应用产物维护操作（`artifacts apply`）。
     Apply {
-        /// 是否显式指定 `--json` 输出标志。
         json: bool,
-        /// 可选的输入计划 JSON 文件路径（缺省时从标准输入读取）。
         plan_file: Option<PathBuf>,
-        /// 可选的输出结果 JSON 文件路径（缺省时仅输出至标准输出；指定时原子写回该文件并输出至标准输出）。
         result_file: Option<PathBuf>,
     },
 }
 
-/// 运行时安装包 CLI 参数结构体（支持静默安装、覆盖目录、作用域与动作选择）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeCliArgs {
-    /// 是否以无头静默模式运行（不启动图形界面）。
     pub silent: bool,
-    /// 覆盖目标安装目录。
     pub dir: Option<PathBuf>,
-    /// 覆盖安装作用域（user 或 machine）。
     pub scope: Option<InstallScope>,
-    /// 显式指定要安装的组件 ID 列表。
     pub components: Option<Vec<String>>,
-    /// 显式指定的生命周期动作。
     pub action: Option<InstallAction>,
-    /// 禁止创建所有快捷方式（总开关）。
     pub no_shortcuts: bool,
-    /// 显式控制是否创建桌面快捷方式（`Some(true)` 启用、`Some(false)` 禁用、`None` 遵循清单默认值）。
     pub desktop_shortcut: Option<bool>,
-    /// 显式控制是否创建开始菜单快捷方式（`Some(true)` 启用、`Some(false)` 禁用、`None` 遵循清单默认值）。
     pub start_menu_shortcut: Option<bool>,
-    /// 卸载时一并清理用户数据与配置（对应 GUI 第二档，默认 `false`）。
     pub remove_data: bool,
-    /// 卸载时保留可再生资产（缓存/日志/崩溃转储等，默认 `false` 即默认清理）。
     pub keep_cache: bool,
-    /// 卸载时显式指定需要清理的存储分类列表（覆盖两档默认开关）。
     pub remove_categories: Option<Vec<StorageCategory>>,
-    /// 禁止修改 PATH 环境变量。
     pub no_path: bool,
-    /// 演练模式：仅执行前置校验与计划推演，不写入系统副作用。
     pub dry_run: bool,
-    /// 强制执行（忽略进程冲突或同版本限制）。
     pub force: bool,
-    /// 检测到目标应用正在运行时自动关闭相关进程后再继续。
     pub close_running: bool,
-    /// 日志输出文件路径。
     pub log: Option<PathBuf>,
-    /// 外部 UPKG 包路径（覆盖内嵌载荷）。
     pub package: Option<PathBuf>,
-    /// 打印帮助信息并退出。
     pub help: bool,
-    /// 打印版本信息并退出。
     pub version: bool,
-    /// 内部卸载接力参数（原卸载进程 PID 与原卸载器路径）。
     pub uninstall_relay: Option<(u32, PathBuf)>,
-    /// 内部孤儿清理参数（原卸载进程 PID 与待删除孤儿文件路径）。
     pub cleanup_orphan: Option<(u32, PathBuf)>,
-    /// 内部孤儿清理附带尝试删除的空安装目录路径（用于跨卷回退场景）。
     pub cleanup_dir: Option<PathBuf>,
-    /// 可选的安装产物维护子命令（`artifacts query` / `artifacts apply`）。
     pub artifacts: Option<ArtifactsSubcommand>,
-    /// 内部视觉回归预览场景名（零副作用直接渲染指定向导页）。
     pub visual_scene: Option<String>,
-    /// 内部视觉回归预览界面语言（如 `zh-cn` / `en`）。
     pub visual_lang: Option<String>,
-    /// 内部视觉回归预览主题模式（`light` / `dark` / `system`）。
     pub visual_theme: Option<String>,
 }
 
 impl RuntimeCliArgs {
-    /// 解析传入的命令行参数序列（不含 argv[0] 程序名）。
     pub fn parse_args<I, S>(args: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
@@ -311,7 +263,6 @@ impl RuntimeCliArgs {
         Ok(parsed)
     }
 
-    /// 生成标准英文 CLI 帮助说明文本。
     #[must_use]
     pub fn help_text(program_name: &str) -> String {
         format!(
@@ -350,7 +301,6 @@ impl RuntimeCliArgs {
     }
 }
 
-/// 解析 `artifacts` 维护子命令及其专用选项参数。
 fn parse_artifacts_subcommand(
     iter: &mut impl Iterator<Item = OsString>,
     parsed: &mut RuntimeCliArgs,
@@ -482,7 +432,6 @@ fn parse_artifacts_subcommand(
     }
 }
 
-/// 检查是否同时传入了与 `artifacts` 维护子命令互斥的安装或卸载扁平选项。
 fn has_conflicting_install_flags(args: &RuntimeCliArgs) -> bool {
     args.silent
         || args.action.is_some()
@@ -504,7 +453,6 @@ fn has_conflicting_install_flags(args: &RuntimeCliArgs) -> bool {
         || args.cleanup_dir.is_some()
 }
 
-/// 读取需要跟随值的选项参数。
 fn next_value(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString> {
     match iter.next() {
         Some(val) if !val.is_empty() => Ok(val),
@@ -514,7 +462,6 @@ fn next_value(iter: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<O
     }
 }
 
-/// 设置互斥的快捷方式布尔开关，同时传入正反两项时返回明确参数错误。
 fn set_shortcut_flag(
     slot: &mut Option<bool>,
     value: bool,
@@ -532,7 +479,6 @@ fn set_shortcut_flag(
     Ok(())
 }
 
-/// 设置互斥的生命周期动作选项。
 fn set_action(slot: &mut Option<InstallAction>, action: InstallAction) -> Result<()> {
     if let Some(existing) = *slot
         && existing != action
@@ -545,7 +491,6 @@ fn set_action(slot: &mut Option<InstallAction>, action: InstallAction) -> Result
     Ok(())
 }
 
-/// 解析作用域字符串（支持 user/per_user 与 machine/per_machine）。
 fn parse_scope(value: &str) -> Result<InstallScope> {
     match value.to_ascii_lowercase().as_str() {
         "user" | "per_user" | "per-user" => Ok(InstallScope::PerUser),
@@ -556,7 +501,6 @@ fn parse_scope(value: &str) -> Result<InstallScope> {
     }
 }
 
-/// 解析逗号分隔的组件 ID 列表。
 fn parse_components(value: &str) -> Result<Vec<String>> {
     let items: Vec<String> = value
         .split(',')
@@ -572,7 +516,6 @@ fn parse_components(value: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 
-/// 解析无符号进程 ID 参数。
 fn parse_pid(value: &str, flag: &str) -> Result<u32> {
     value.trim().parse::<u32>().map_err(|_| {
         InstallerError::InvalidArguments(format!(
@@ -581,7 +524,6 @@ fn parse_pid(value: &str, flag: &str) -> Result<u32> {
     })
 }
 
-/// 解析逗号分隔的存储分类列表（如 `cache,logs,temp`）。
 fn parse_storage_categories(value: &str) -> Result<Vec<StorageCategory>> {
     let mut categories = Vec::new();
     for raw in value

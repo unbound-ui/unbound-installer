@@ -1,5 +1,3 @@
-//! `unbound-installer-cli` 二进制入口。
-
 use std::process::ExitCode;
 
 use clap::Parser;

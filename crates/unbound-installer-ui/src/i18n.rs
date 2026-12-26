@@ -1,24 +1,14 @@
-//! 安装向导多语言国际化模块（基于 `unbound-i18n` 与 `unbound-i18n-codegen`）。
-//!
-//! 词条单一真相源位于 `crates/unbound-installer-ui/locales/*.toml`（内置 7 语种：
-//! `en-US` / `zh-CN` / `zh-TW` / `ja-JP` / `ko-KR` / `de-DE` / `fr-FR`），由 `build.rs`
-//! 调用 `unbound-i18n-codegen` 在编译期校验完整性、占位符一致性与繁简脚本隔离，并生成
-//! 零分配静态 `Copy` 结构 [`UiStrings`]。
-
 use std::env;
 
 pub use unbound_i18n::{Locale, normalize_bcp47_tag};
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
-/// 自动探测操作系统首选语言（Windows 优先读取 `GetUserDefaultLocaleName`，类 Unix 读取 POSIX 环境变量），
-/// 无法识别或不在支持列表时回退为 [`Locale::EnUs`]。
 #[must_use]
 pub fn detect_system_locale() -> Locale {
     const ENV_KEYS: [&str; 4] = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"];
     for key in ENV_KEYS {
         if let Ok(raw) = env::var(key) {
-            // `LANGUAGE` 可能包含冒号分隔的候选列表（如 `zh_TW:zh_CN:en`）。
             for candidate in raw.split(':') {
                 if let Some(locale) = from_locale_tag(candidate) {
                     return locale;
@@ -35,10 +25,6 @@ pub fn detect_system_locale() -> Locale {
     Locale::EnUs
 }
 
-/// 解析常见 POSIX、BCP-47 或 Windows CRT 区域标签并映射到 [`Locale`]。
-///
-/// 复用 [`unbound_i18n::normalize_bcp47_tag`] 与 [`Locale::from_tag`]，并补充 Windows CRT
-/// 别名映射（如 `chs`、`cht`、`Chinese_China.936`、`Chinese_Taiwan.950`、`Korean_Korea.949`）。
 #[must_use]
 pub fn from_locale_tag(raw: &str) -> Option<Locale> {
     let normalized = normalize_bcp47_tag(raw);
@@ -89,7 +75,6 @@ pub fn from_locale_tag(raw: &str) -> Option<Locale> {
     None
 }
 
-/// 在 Windows 桌面端直接调用 `kernel32!GetUserDefaultLocaleName` 读取用户首选 BCP-47 区域标签（如 `zh-CN`）。
 #[cfg(windows)]
 fn detect_windows_user_locale() -> Option<String> {
     const LOCALE_NAME_MAX_LENGTH: usize = 85;
@@ -109,13 +94,11 @@ fn detect_windows_user_locale() -> Option<String> {
 }
 
 impl UiStrings {
-    /// 格式化窗口标题（如 `"MyApp Setup"` / `"MyApp 安装程序"`）。
     #[must_use]
     pub fn window_title(&self, app_name: &str) -> String {
         format!("{app_name} {}", self.window_title_suffix)
     }
 
-    /// 格式化顶部步骤条副标题（如 `"MyApp 1.0.0  |  Step 1 of 4"`）。
     #[must_use]
     pub fn step_indicator(
         &self,
@@ -127,13 +110,11 @@ impl UiStrings {
         self.fmt_step_indicator(app_name, step, total, version)
     }
 
-    /// 格式化默认欢迎主标题。
     #[must_use]
     pub fn welcome_title(&self, app_name: &str) -> String {
         self.fmt_welcome_title(app_name)
     }
 
-    /// 格式化默认欢迎副标题（版本与发布者）。
     #[must_use]
     pub fn welcome_subtitle(&self, version: &str, publisher: &str) -> String {
         format!(
@@ -142,13 +123,11 @@ impl UiStrings {
         )
     }
 
-    /// 格式化预估磁盘占用空间提示（如 `"Estimated space: 120.5 MB"`）。
     #[must_use]
     pub fn estimated_space(&self, formatted_size: &str) -> String {
         format!("{} {formatted_size}", self.estimated_space_label)
     }
 
-    /// 格式化树形组件行标签（含必选标记与占用大小）。
     #[must_use]
     pub fn component_label(&self, name: &str, formatted_size: &str, required: bool) -> String {
         if required {
@@ -161,31 +140,26 @@ impl UiStrings {
         }
     }
 
-    /// 格式化卸载确认页单个清理项标题与大小提示（如 `"Cache files (42.8 MB)"`）。
     #[must_use]
     pub fn uninstall_item_with_size(&self, title: &str, size_hint: &str) -> String {
         format!("{title} ({size_hint})")
     }
 
-    /// 格式化卸载确认页预计释放总空间提示。
     #[must_use]
     pub fn uninstall_total_reclaim(&self, formatted_size: &str) -> String {
         format!("{} {formatted_size}", self.uninstall_total_reclaim_label)
     }
 
-    /// 格式化完成页“启动主应用”复选框文案。
     #[must_use]
     pub fn launch_app(&self, app_name: &str) -> String {
         format!("{} {app_name}", self.launch_app_prefix)
     }
 
-    /// 格式化顶部步骤计数器（如 `"Step 1 / 4"` / `"步骤 1 / 4"`）。
     #[must_use]
     pub fn step_counter(&self, step: usize, total: usize) -> String {
         self.fmt_step_counter(step, total)
     }
 
-    /// 格式化剩余时间估算（自动按秒或分钟/秒格式切换）。
     #[must_use]
     pub fn progress_eta(&self, remaining_seconds: u64) -> String {
         if remaining_seconds >= 60 {
@@ -197,7 +171,6 @@ impl UiStrings {
         }
     }
 
-    /// 格式化已耗时指标（补齐本地化秒或分/秒单位）。
     #[must_use]
     pub fn progress_elapsed(&self, elapsed_seconds: u64) -> String {
         let duration = if elapsed_seconds >= 60 {
@@ -210,7 +183,6 @@ impl UiStrings {
         self.fmt_progress_elapsed_label(duration)
     }
 
-    /// 将核心引擎输出的动态非致命告警映射为当前语种的本地化文本。
     #[must_use]
     pub fn localize_engine_warning(&self, raw: &str) -> String {
         let trimmed = raw.trim();
@@ -274,7 +246,6 @@ impl UiStrings {
         self.warn_generic.to_owned()
     }
 
-    /// 将核心引擎 [`unbound_installer_core::InstallStage`] 映射为当前语种的用户可读文案。
     #[must_use]
     pub const fn stage_label(&self, stage: unbound_installer_core::InstallStage) -> &'static str {
         use unbound_installer_core::InstallStage;
@@ -297,7 +268,6 @@ impl UiStrings {
         }
     }
 
-    /// 将 8 类 [`unbound_installer_core::StorageCategory`] 映射为当前语种标签（BG-13）。
     #[must_use]
     pub const fn storage_category_label(
         &self,
@@ -316,7 +286,6 @@ impl UiStrings {
         }
     }
 
-    /// 将核心引擎错误消息映射为当前语种的本地化摘要文本。
     #[must_use]
     pub fn localize_error_message(&self, raw: &str) -> String {
         let lower = raw.to_ascii_lowercase();
@@ -360,7 +329,6 @@ impl UiStrings {
     }
 }
 
-/// 从英文引擎诊断字符串中提取首段单引号包裹的路径或标识。
 fn extract_single_quoted(input: &str) -> Option<&str> {
     let start = input.find('\'')?;
     let rest = &input[start + 1..];
@@ -410,7 +378,6 @@ mod tests {
             }
         }
 
-        // 繁简隔离：以下术语在台湾繁体与大陆简体间必须严格不同。
         let isolated_fields: &[CatalogField] = &[
             ("window_title_suffix", |s| s.window_title_suffix),
             ("page_license", |s| s.page_license),
@@ -429,7 +396,6 @@ mod tests {
             );
         }
 
-        // 日/韩/德/法不得静默回退到英文。
         for locale in [Locale::JaJp, Locale::KoKr, Locale::DeDe, Locale::FrFr] {
             let s = UiStrings::for_locale(locale);
             assert_ne!(

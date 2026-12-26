@@ -1,10 +1,3 @@
-//! `unbound-launcher` —— 通用声明式双轨薄启动器。
-//!
-//! 读取同级目录 `launcher.toml`，启动时静默快检游戏更新（默认 3s 超时，断网/无更新零弹窗秒启游戏）；
-//! 当发现新版本时先校验 `min_launcher_version`，必要时走 `unbound-updater-helper.exe`（携带
-//! `--skip-installer-version-sync`）低频自更新启动器，否则在 `game/` 目录原地原子增量更新游戏并同步
-//! `.unbound-installer-receipt.json` 与 Windows ARP `DisplayVersion`。
-
 pub mod config;
 pub mod runner;
 #[cfg(feature = "gui")]
@@ -26,7 +19,6 @@ use runner::{
     launch_game, summarize_progress,
 };
 
-/// CLI 启动参数。
 #[derive(Debug, Default)]
 pub struct CliArgs {
     pub show_version: bool,
@@ -38,7 +30,6 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    /// 解析命令行参数。
     pub fn parse_from_env() -> Result<Self, String> {
         let mut args = std::env::args().skip(1);
         let mut out = Self::default();
@@ -62,11 +53,9 @@ impl CliArgs {
     }
 }
 
-/// 启动器统一崩溃报告议题链接。
 #[cfg(feature = "gui")]
 const LAUNCHER_ISSUE_URL: &str = "https://github.com/unbound-ui/unbound-installer/issues";
 
-/// 解析薄启动器显式本地崩溃日志目录（遵守 ADR-0062，避免写入可能只读的 `install_dir`）。
 #[cfg(feature = "gui")]
 #[must_use]
 pub fn resolve_launcher_crash_dir() -> PathBuf {
@@ -89,7 +78,6 @@ pub fn resolve_launcher_crash_dir() -> PathBuf {
     )
 }
 
-/// 纯函数版本的薄启动器崩溃目录解析（便于确定性单元测试）。
 #[cfg(feature = "gui")]
 fn resolve_launcher_crash_dir_from(
     local_app_data: Option<&Path>,
@@ -113,7 +101,6 @@ fn resolve_launcher_crash_dir_from(
     temp_dir.join("unbound-launcher").join("crashes")
 }
 
-/// 以静默工具预设（[`CrashPreset::SilentTool`]）初始化薄启动器崩溃运行时。
 #[cfg(feature = "gui")]
 #[must_use]
 pub fn install_launcher_crash_runtime(crash_dir: PathBuf) -> CrashRuntime {
@@ -126,7 +113,6 @@ pub fn install_launcher_crash_runtime(crash_dir: PathBuf) -> CrashRuntime {
         .install()
 }
 
-/// 启动器统一执行入口。
 pub fn run_from_env() -> ExitCode {
     let cli = match CliArgs::parse_from_env() {
         Ok(cli) => cli,
@@ -140,7 +126,6 @@ pub fn run_from_env() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // 尽早安装静默工具崩溃运行时并持有至退出（仅在启用默认 gui 特性时编译，保持 --no-default-features 极简零 UI 依赖）。
     #[cfg(feature = "gui")]
     let _crash_runtime = install_launcher_crash_runtime(resolve_launcher_crash_dir());
 

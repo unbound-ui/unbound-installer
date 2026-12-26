@@ -1,5 +1,3 @@
-//! 双轨更新编排引擎：静默快检、最低启动器版本门槛、游戏原地更新与启动器外部交接。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,26 +20,20 @@ use unbound_updater_core::{
 
 use crate::config::{LauncherConfig, parse_release_channel, validate_safe_relative};
 
-/// 当前启动器内建版本号（由 `Cargo.toml` / 发版流水线注入）。
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 启动器运行期错误。
 #[derive(Debug, Error)]
 pub enum LauncherError {
-    /// 配置文件错误。
     #[error(transparent)]
     Config(Box<crate::config::ConfigError>),
-    /// 更新引擎错误。
     #[error("update failed: {0}")]
     Update(String),
-    /// 进程拉起错误。
     #[error("failed to launch target executable `{path}`: {source}")]
     Spawn {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// 文件系统错误。
     #[error("filesystem I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -52,29 +44,26 @@ impl From<crate::config::ConfigError> for LauncherError {
     }
 }
 
-/// 静默快检结论。
 #[derive(Debug, Clone)]
 pub enum FastCheckOutcome {
-    /// 跳过检查（禁用更新或用户指定 `--no-update-check`）。
     Skipped,
-    /// 已是最新版本。
-    UpToDate { current_version: String },
-    /// 快检超时或断网，允许直接降级启动当前游戏。
-    TimedOutOrOffline { reason: String },
-    /// 检测到游戏新版本，但当前启动器版本低于 `min_launcher_version`，需先更新启动器。
+    UpToDate {
+        current_version: String,
+    },
+    TimedOutOrOffline {
+        reason: String,
+    },
     LauncherUpdateRequired {
         current_launcher_version: String,
         required_launcher_version: String,
         game_summary: UpdateCheckSummary,
     },
-    /// 检测到游戏新版本，当前启动器兼容，可直接原地增量更新游戏。
     GameUpdateAvailable {
         current_game_version: String,
         summary: UpdateCheckSummary,
     },
 }
 
-/// `--check-only` 的 JSON 输出载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckOnlyReport {
     pub launcher_version: String,
@@ -86,7 +75,6 @@ pub struct CheckOnlyReport {
     pub detail: Option<String>,
 }
 
-/// 解析安装目录中 `.unbound-installer-receipt.json` 的最小只读视图。
 #[derive(Debug, Deserialize)]
 struct MinimalReceipt {
     #[serde(default)]
@@ -96,7 +84,6 @@ struct MinimalReceipt {
     installed_files: Vec<String>,
 }
 
-/// 解析已安装游戏版本号（优先 `.unbound-installer-receipt.json`，缺失时回落 `fallback_version`）。
 #[must_use]
 pub fn detect_current_game_version(install_dir: &Path, config: &LauncherConfig) -> String {
     let receipt_path = install_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
@@ -112,7 +99,6 @@ pub fn detect_current_game_version(install_dir: &Path, config: &LauncherConfig) 
     config.app.fallback_version.clone()
 }
 
-/// 读取现有安装回执中的文件列表（缺失时返回空列表）。
 #[cfg(test)]
 fn read_existing_receipt_files(install_dir: &Path) -> Vec<String> {
     let receipt_path = install_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
@@ -124,7 +110,6 @@ fn read_existing_receipt_files(install_dir: &Path) -> Vec<String> {
     Vec::new()
 }
 
-/// 解析更新工作缓存目录（优先 `%LOCALAPPDATA%/<app.id>/updates`，回落到临时目录）。
 #[must_use]
 pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathBuf {
     let raw_safe_id: String = config
@@ -139,7 +124,6 @@ pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathB
             }
         })
         .collect();
-    // 防止全点号 `app.id`（如 `.` / `..`）逃逸出缓存根目录。
     let safe_id = if raw_safe_id.is_empty() || raw_safe_id.bytes().all(|b| b == b'.') {
         "unbound-app"
     } else {
@@ -158,7 +142,6 @@ pub fn resolve_updates_dir(install_dir: &Path, config: &LauncherConfig) -> PathB
     install_dir.join(".unbound-updates")
 }
 
-/// 判断当前启动器版本是否低于游戏清单要求的 `min_launcher_version`。
 #[must_use]
 pub fn launcher_upgrade_required(
     current_launcher_version: &str,
@@ -177,7 +160,6 @@ pub fn launcher_upgrade_required(
     }
 }
 
-/// 构造可选 Ed25519 验签器。
 fn build_verifier(
     hex_opt: Option<&str>,
 ) -> Result<Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>, LauncherError> {
@@ -193,7 +175,6 @@ fn build_verifier(
     Ok(Some(Arc::new(verifier)))
 }
 
-/// 构造出站 HTTP 抓取器（复用 `unbound-updater` 内置镜像与重试策略）。
 fn build_fetcher() -> Result<MirrorArtifactFetcher, LauncherError> {
     let profile = SharedNetworkProfile::default();
     let ua = format!("unbound-launcher/{LAUNCHER_VERSION}");
@@ -202,7 +183,6 @@ fn build_fetcher() -> Result<MirrorArtifactFetcher, LauncherError> {
     Ok(MirrorArtifactFetcher::new(client))
 }
 
-/// 构造游戏轨道 `IncrementalUpdateRequest`。
 pub fn build_game_update_request(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -255,7 +235,6 @@ pub fn build_game_update_request(
     })
 }
 
-/// 构造启动器轨道 `IncrementalUpdateRequest`。
 pub fn build_launcher_update_request(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -307,7 +286,6 @@ pub fn build_launcher_update_request(
     })
 }
 
-/// 执行带超时保护的静默快检。
 pub fn fast_check_game_update(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -387,7 +365,6 @@ pub fn fast_check_game_update(
     }
 }
 
-/// 下载、暂存并在 `game_dir` 原地应用游戏增量更新，同时同步安装回执与 Windows ARP 版本号。
 pub fn download_and_apply_game_update(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -407,7 +384,6 @@ pub fn download_and_apply_game_update(
     Ok(report)
 }
 
-/// 将已暂存的游戏更新原地原子替换到 `game_dir`，并同步 `.unbound-installer-receipt.json` 与 ARP。
 pub fn apply_staged_game_update_in_place(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -457,7 +433,6 @@ pub fn apply_staged_game_update_in_place(
         LauncherError::Update(format!("game file transaction failed (rolled back): {err}"))
     })?;
 
-    // 同步安装回执与 Windows ARP 版本号：传入替换/移除的绝对路径，自动保留根目录启动器文件并刷新游戏版本。
     let replaced_paths: Vec<PathBuf> = replacements.iter().map(|r| r.dest.clone()).collect();
     let _ = sync_installer_receipt(
         install_dir,
@@ -470,7 +445,6 @@ pub fn apply_staged_game_update_in_place(
     Ok(())
 }
 
-/// 下载暂存启动器自更新，并交接给 `unbound-updater-helper.exe`（携带 `--skip-installer-version-sync`）。
 pub fn download_and_handoff_launcher_update(
     install_dir: &Path,
     config: &LauncherConfig,
@@ -491,7 +465,6 @@ pub fn download_and_handoff_launcher_update(
         .stage_incremental_update(&fetcher, &req, None)
         .map_err(|err| LauncherError::Update(err.to_string()))?;
 
-    // 关键约束：启动器自更新不得覆盖游戏版本号与 ARP DisplayVersion。
     report.handoff.skip_installer_version_sync = true;
     report
         .handoff
@@ -506,7 +479,6 @@ pub fn download_and_handoff_launcher_update(
     Ok(())
 }
 
-/// 直接拉起目标游戏进程（不等待其退出）。
 pub fn launch_game(install_dir: &Path, config: &LauncherConfig) -> Result<(), LauncherError> {
     let exe = config.resolve_executable(install_dir);
     let working_dir = config.resolve_working_dir(install_dir);
@@ -517,7 +489,6 @@ pub fn launch_game(install_dir: &Path, config: &LauncherConfig) -> Result<(), La
     Ok(())
 }
 
-/// 格式化人类可读字节体积。
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -535,7 +506,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 构造无头进度快照描述。
 #[must_use]
 pub fn summarize_progress(snapshot: &UpdateProgressSnapshot) -> String {
     let pct = (snapshot.progress.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -581,7 +551,6 @@ mod tests {
         fs::write(install_dir.join("launcher.toml"), b"schema_version = 1\n").unwrap();
         fs::write(game_dir.join("survivor-demo.exe"), b"old-game-v1").unwrap();
 
-        // 写入初始安装回执（v0.1.0）
         let receipt_path = install_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
         fs::write(
             &receipt_path,
@@ -626,7 +595,6 @@ mod tests {
         };
         assert_eq!(detect_current_game_version(install_dir, &cfg), "0.1.0");
 
-        // 构造模拟暂存目录与 manifest.json（v0.2.0）
         let staging_dir = install_dir.join(".staging-test");
         fs::create_dir_all(&staging_dir).unwrap();
         let new_bytes = b"new-game-v2-binary";

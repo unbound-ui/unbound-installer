@@ -1,5 +1,3 @@
-//! `unbound-installer-pack` 协议、打包、校验、安全解压与 `PayloadSource` 单元测试。
-
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +16,6 @@ use crate::packer::{UpkgPacker, pack_installer};
 use crate::reader::{UpkgPayloadSource, UpkgReader, has_embedded_payload};
 use crate::security::{ExtractionQuota, sanitize_archive_path};
 
-/// 构造一个包含双组件的合法测试清单。
 fn sample_manifest() -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -71,7 +68,6 @@ fn sample_manifest() -> InstallerManifest {
     }
 }
 
-/// 在临时目录下生成包含多组件文件的载荷源目录。
 fn create_sample_source(dir: &Path) {
     fs::create_dir_all(dir.join("core/sub")).expect("create core dir");
     fs::create_dir_all(dir.join("extras")).expect("create extras dir");
@@ -80,7 +76,6 @@ fn create_sample_source(dir: &Path) {
     fs::write(dir.join("extras/plugin.dll"), b"plugin-bytes-12345").expect("write plugin");
 }
 
-/// 手工构造包含原始 Tar 条目的 `UPKG` 测试包，用于验证恶意归档防护。
 fn build_raw_upkg(output_path: &Path, manifest: &InstallerManifest, raw_tar_bytes: &[u8]) {
     let manifest_raw = manifest.to_toml_string().expect("serialize manifest");
     let manifest_bytes = manifest_raw.as_bytes();
@@ -105,7 +100,6 @@ fn build_raw_upkg(output_path: &Path, manifest: &InstallerManifest, raw_tar_byte
     file.write_all(&footer.to_bytes()).expect("write footer");
 }
 
-/// 构造包含手工路径名（绕过 tar Builder 路径校验）的单条目 Tar 字节流。
 fn build_malicious_tar_with_path(
     raw_path: &str,
     entry_type: tar::EntryType,
@@ -117,7 +111,6 @@ fn build_malicious_tar_with_path(
     header.set_mode(0o644);
     header.set_mtime(0);
 
-    // 直接写入原始名称字段，绕过 tar::Builder 对 `..` 或绝对路径的防御。
     let path_bytes = raw_path.as_bytes();
     let header_bytes = header.as_mut_bytes();
     header_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
@@ -134,7 +127,6 @@ fn build_malicious_tar_with_path(
     if rem != 0 {
         tar_data.resize(tar_data.len() + (512 - rem), 0);
     }
-    // Tar 结束标记（两个 512 字节全零块）。
     tar_data.resize(tar_data.len() + 1024, 0);
     tar_data
 }
@@ -228,7 +220,6 @@ fn pack_inspect_verify_and_extract_with_stub() {
 
     reader.verify_integrity().expect("verify integrity");
 
-    // 仅解压 core 组件，验证前缀过滤与回调。
     let dest = tmp.path().join("installed");
     let cancel = CancellationToken::new();
     let mut callback_count = 0usize;
@@ -296,7 +287,6 @@ fn tamper_detection_and_zero_decompression_inspect() {
 
     let layout = *UpkgReader::open(&output).expect("open").layout();
 
-    // 篡改压缩载荷区的单个字节：零解压 inspect 仍可读出清单，但 verify_integrity 必须报错。
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -401,7 +391,6 @@ fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
     let manifest = sample_manifest();
     let cancel = CancellationToken::new();
 
-    // 1. 路径遍历攻击包。
     let traversal_pkg = tmp.path().join("traversal.upkg");
     let traversal_tar =
         build_malicious_tar_with_path("../escape.txt", tar::EntryType::Regular, b"boom");
@@ -413,7 +402,6 @@ fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
         .expect_err("traversal must be rejected");
     assert!(matches!(err, InstallerError::PayloadError(_)));
 
-    // 2. 符号链接攻击包。
     let symlink_pkg = tmp.path().join("symlink.upkg");
     let symlink_tar = build_malicious_tar_with_path("core/link", tar::EntryType::Symlink, b"");
     build_raw_upkg(&symlink_pkg, &manifest, &symlink_tar);
@@ -430,7 +418,6 @@ fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
         .expect_err("symlink must be rejected");
     assert!(matches!(err, InstallerError::PayloadError(_)));
 
-    // 3. 解压炸弹配额超限保护。
     let bomb_pkg = tmp.path().join("bomb.upkg");
     let payload = vec![b'A'; 4096];
     let bomb_tar =
@@ -451,7 +438,6 @@ fn extraction_rejects_malicious_tar_traversal_symlink_and_bomb() {
         .expect_err("oversized extraction must be rejected");
     assert!(matches!(err, InstallerError::PayloadError(_)));
 
-    // 配额超限时不应残留任何 `.unbound-part-*` 临时文件或新建空子目录。
     let d3 = tmp.path().join("d3");
     assert!(!d3.join("large.bin").exists());
     assert!(!d3.exists());
@@ -489,7 +475,6 @@ fn failed_extraction_cleans_temp_part_files_and_created_subdirs() {
         .expect_err("extraction exceeding quota must fail");
     assert!(matches!(err, InstallerError::PayloadError(_)));
 
-    // 确认新建的 `deep/nested` 子目录以及 `.unbound-part-*` 临时文件已全部清理。
     assert!(!dest_dir.join("deep").exists());
     let remaining: Vec<_> = fs::read_dir(&dest_dir)
         .expect("read dest_dir")
@@ -501,7 +486,6 @@ fn failed_extraction_cleans_temp_part_files_and_created_subdirs() {
     );
 }
 
-/// 构造包含指定宽高的最小合法 PNG 字节流（用于图标封装与注入测试）。
 fn sample_png_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut png = Vec::new();
     png.extend_from_slice(&crate::icon::PNG_MAGIC);
@@ -530,14 +514,11 @@ fn png_to_ico_and_group_icon_resource_layout_valid() {
     let group_res = crate::icon::build_group_icon_resource(&frames).expect("build group icon");
     assert_eq!(group_res.len(), 6 + 14);
     assert_eq!(u16::from_le_bytes([group_res[4], group_res[5]]), 1);
-    // 最后一个 u16 字段为 nID，应为 1。
     assert_eq!(u16::from_le_bytes([group_res[18], group_res[19]]), 1);
 
-    // 传入 ICO 字节流时也能提取内嵌 PNG 帧。
     let prepared_from_ico = crate::icon::prepare_icon_bytes(&ico).expect("prepare ico");
     assert_eq!(prepared_from_ico.png_bytes, Some(png_256));
 
-    // 非法格式应报错。
     let err = crate::icon::prepare_icon_bytes(b"not-an-icon").expect_err("invalid icon must fail");
     assert!(matches!(err, InstallerError::InvalidArguments(_)));
 }
@@ -595,7 +576,6 @@ fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
         .expect("pack windows PE stub with icon");
     assert!(summary.stub_bytes > 0);
 
-    // 1. 验证 UPKG 零解压读取与全量 SHA-256 校验 100% 通过。
     let reader = UpkgReader::open(&out_exe).expect("open icon-injected setup.exe");
     reader
         .verify_integrity()
@@ -605,7 +585,6 @@ fn windows_pe_icon_injection_preserves_upkg_integrity_and_writes_resources() {
         Some(png)
     );
 
-    // 2. 验证 Windows PE 资源表确实包含 RT_ICON(id=1) 与 RT_GROUP_ICON(id=1)。
     let wide_out: Vec<u16> = out_exe
         .as_os_str()
         .encode_wide()
@@ -680,7 +659,6 @@ fn extraction_blocks_preexisting_symlink_directory_and_target_escape() {
         .expect("pack sample archive");
     let reader = UpkgReader::open(&pkg_path).expect("open reader");
 
-    // 场景 1：dest_dir 下已存在指向外部目录的符号链接子目录（core/sub -> outside）。
     let outside_dir = tmp.path().join("outside");
     std::fs::create_dir_all(&outside_dir).expect("create outside dir");
     let dest_dir_1 = tmp.path().join("dest_symlink_dir");
@@ -706,7 +684,6 @@ fn extraction_blocks_preexisting_symlink_directory_and_target_escape() {
         "file must never be written outside dest_dir via symlink"
     );
 
-    // 场景 2：dest_dir 下已存在指向外部文件的符号链接目标文件（demo.exe -> outside/secret.txt）。
     let secret_file = outside_dir.join("secret.txt");
     std::fs::write(&secret_file, b"original-secret").expect("write secret");
     let dest_dir_2 = tmp.path().join("dest_symlink_file");
@@ -739,7 +716,6 @@ fn preview_and_skipped_entries_enforce_decompression_quota() {
     std::fs::create_dir_all(src_dir.join("core")).expect("create core dir");
     std::fs::create_dir_all(src_dir.join("extras")).expect("create extras dir");
     std::fs::write(src_dir.join("core/demo.exe"), b"small-core").expect("write core");
-    // 在非目标组件前缀下写入 128 KiB 数据，验证预览与跳过条目均受解压上限保护。
     std::fs::write(src_dir.join("extras/big.bin"), vec![0x55u8; 128 * 1024])
         .expect("write large skipped file");
 
@@ -784,7 +760,6 @@ fn packer_writes_atomically_and_preserves_existing_output_on_failure() {
     let out_path = tmp.path().join("existing.upkg");
     std::fs::write(&out_path, b"EXISTING_VALID_INSTALLER").expect("write sentinel output");
 
-    // 传入非法清单（空 app.id）或不存在的源目录，确保既有输出文件不受破坏且无临时文件残留。
     let mut bad_manifest = sample_manifest();
     bad_manifest.app.id.clear();
     assert!(
@@ -851,7 +826,6 @@ fn preview_and_extract_enforce_max_entry_count_quota() {
         err_extract.to_string().contains("entry count limit"),
         "expected entry count limit error, got: {err_extract}"
     );
-    // 失败后应自动回滚本次已新建的文件，避免部分落盘残留。
     assert!(
         !dest_dir.join("a.txt").exists() && !dest_dir.join("b.txt").exists(),
         "partial extracted files must be rolled back on failure"
@@ -900,7 +874,6 @@ fn extract_rejects_symlink_dest_dir_and_rolls_back_partial_files() {
         "outside target must remain untouched"
     );
 
-    // 验证中途取消时，已落盘的新建文件与空子目录均被完整回滚。
     let dest_dir = tmp.path().join("dest_cancel");
     std::fs::create_dir_all(&dest_dir).expect("create dest_cancel");
     let cancel = CancellationToken::new();

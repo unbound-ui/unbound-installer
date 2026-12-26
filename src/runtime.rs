@@ -1,5 +1,3 @@
-//! 双模式自包含安装运行时调度器（静默无头 CLI 与 Win11 Fluent GUI 向导）。
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,16 +30,11 @@ use unbound_installer_ui::{
 };
 use unbound_installer_win::{attach_parent_console, default_system_adapter};
 
-/// 维护模式临时文件与会话目录的进程内递增序号（防同毫秒碰撞）。
 static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 安装器统一崩溃报告议题链接。
 #[cfg(feature = "gui")]
 const INSTALLER_ISSUE_URL: &str = "https://github.com/unbound-ui/unbound-installer/issues";
 
-/// 按命令行运行模式选择安装器崩溃运行时预设：
-/// 静默/CLI/产物维护/孤儿清理等无交互场景使用 [`CrashPreset::SilentTool`]，
-/// 其余图形向导场景使用 [`CrashPreset::DesktopApp`]。
 #[cfg(feature = "gui")]
 #[must_use]
 pub fn select_installer_crash_preset(args: &RuntimeCliArgs) -> CrashPreset {
@@ -57,13 +50,6 @@ pub fn select_installer_crash_preset(args: &RuntimeCliArgs) -> CrashPreset {
     }
 }
 
-/// 解析安装器显式本地崩溃日志目录（遵守 ADR-0062，不依赖隐式全局默认路径）。
-///
-/// 优先级：
-/// 1. 若用户显式指定 `--log <path>`，则落在日志同级目录下的 `crashes/` 子目录；
-/// 2. Windows 使用 `%LOCALAPPDATA%/unbound-installer/crashes`；
-/// 3. Unix 优先使用 `$XDG_STATE_HOME/unbound-installer/crashes`，其次 `$HOME/.local/state/unbound-installer/crashes`；
-/// 4. 兜底回落至系统临时目录下的 `unbound-installer/crashes`。
 #[cfg(feature = "gui")]
 #[must_use]
 pub fn resolve_installer_crash_dir(args: &RuntimeCliArgs) -> PathBuf {
@@ -87,7 +73,6 @@ pub fn resolve_installer_crash_dir(args: &RuntimeCliArgs) -> PathBuf {
     )
 }
 
-/// 纯函数版本的安装器崩溃目录解析（便于跨平台确定性单元测试，不触碰真实环境变量）。
 #[cfg(feature = "gui")]
 fn resolve_installer_crash_dir_from(
     log_path: Option<&Path>,
@@ -123,10 +108,6 @@ fn resolve_installer_crash_dir_from(
     temp_dir.join("unbound-installer").join("crashes")
 }
 
-/// 按命令行参数与显式崩溃目录安装并启动双平台统一 [`CrashRuntime`]。
-///
-/// 对 `--help` / `--version` 等只读速返路径采用 [`CrashRuntime::memory_only`]，确保零磁盘副作用；
-/// 其余路径预先创建显式目录以保证 Linux 异步信号安全写盘可直接落盘。
 #[cfg(feature = "gui")]
 #[must_use]
 pub fn install_installer_crash_runtime(args: &RuntimeCliArgs, crash_dir: PathBuf) -> CrashRuntime {
@@ -147,32 +128,20 @@ pub fn install_installer_crash_runtime(args: &RuntimeCliArgs, crash_dir: PathBuf
         .install()
 }
 
-/// 传递给 L3 完全自定义 GUI 运行器的已解析上下文。
 pub struct RuntimeLaunchContext {
-    /// 解析后的命令行参数。
     pub args: RuntimeCliArgs,
-    /// 操作系统副作用抽象适配器。
     pub sys: Arc<dyn SystemAdapter>,
-    /// 已校验的安装清单。
     pub manifest: InstallerManifest,
-    /// 可选的内嵌或外部 `UPKG` 载荷源（无载荷卸载回退模式下为 `None`）。
     pub payload: Option<Arc<UpkgPayloadSource>>,
-    /// 启动前探测到的既有安装状态。
     pub existing_state: ExistingInstallState,
-    /// 初始默认安装目录（若本机已安装且未指定 `--dir`，自动指向既有自定义路径）。
     pub default_dir: PathBuf,
-    /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时为 `Some(InstallAction::Uninstall)`）。
     pub initial_action: Option<InstallAction>,
-    /// 可选的卸载前分类磁盘体积明细。
     pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
-    /// 已注册的原生自定义事务步骤列表。
     pub custom_steps: Vec<Arc<dyn CustomStep>>,
 }
 
-/// L3 完全自定义 GUI 入口回调签名。
 pub type GuiRunnerFn = Arc<dyn Fn(RuntimeLaunchContext) -> Result<ExitCode> + Send + Sync>;
 
-/// 可扩展的安装运行时门面（同时服务 L1 默认轨、L2 扩展轨与 L3 完全自定义 GUI 轨）。
 #[derive(Default)]
 pub struct InstallerRuntime {
     custom_steps: Vec<Arc<dyn CustomStep>>,
@@ -183,28 +152,24 @@ pub struct InstallerRuntime {
     gui_runner: Option<GuiRunnerFn>,
 }
 
-/// [`InstallerRuntime`] 链式构建器。
 #[derive(Default)]
 pub struct InstallerRuntimeBuilder {
     runtime: InstallerRuntime,
 }
 
 impl InstallerRuntimeBuilder {
-    /// 注册一个原生 Rust 自定义事务步骤（参与 `TransactionJournal` 严格 LIFO 逆序回滚）。
     #[must_use]
     pub fn with_custom_step(mut self, step: impl CustomStep + 'static) -> Self {
         self.runtime.custom_steps.push(Arc::new(step));
         self
     }
 
-    /// 注册共享引用形式的原生 Rust 自定义事务步骤。
     #[must_use]
     pub fn with_custom_step_arc(mut self, step: Arc<dyn CustomStep>) -> Self {
         self.runtime.custom_steps.push(step);
         self
     }
 
-    /// 注册 L2 图形向导扩展（支持覆写内置页、插入自定义步骤页与拦截事件）。
     #[cfg(feature = "gui")]
     #[must_use]
     pub fn with_wizard_extension(mut self, extension: Arc<dyn WizardExtension>) -> Self {
@@ -212,7 +177,6 @@ impl InstallerRuntimeBuilder {
         self
     }
 
-    /// 配置内置图形向导的启动画面参数（默认启用 `SplashConfig::default()`）。
     #[cfg(feature = "gui")]
     #[must_use]
     pub fn with_splash(mut self, splash: SplashConfig) -> Self {
@@ -220,14 +184,12 @@ impl InstallerRuntimeBuilder {
         self
     }
 
-    /// 注册 L3 完全自定义 GUI 运行器（接管图形模式启动，同时继续复用载荷解析、ARP 探测与静默 CLI）。
     #[must_use]
     pub fn with_gui_runner(mut self, runner: GuiRunnerFn) -> Self {
         self.runtime.gui_runner = Some(runner);
         self
     }
 
-    /// 完成构建并返回 [`InstallerRuntime`]。
     #[must_use]
     pub fn build(self) -> InstallerRuntime {
         self.runtime
@@ -235,13 +197,11 @@ impl InstallerRuntimeBuilder {
 }
 
 impl InstallerRuntime {
-    /// 创建链式运行时构建器。
     #[must_use]
     pub fn builder() -> InstallerRuntimeBuilder {
         InstallerRuntimeBuilder::default()
     }
 
-    /// 使用指定的 [`SystemAdapter`] 执行安装运行时（支持静默 CLI 与图形向导双模式）。
     #[must_use]
     pub fn run_with_adapter(&self, args: &RuntimeCliArgs, sys: Arc<dyn SystemAdapter>) -> ExitCode {
         if args.help {
@@ -267,7 +227,6 @@ impl InstallerRuntime {
         }
     }
 
-    /// 从当前进程环境变量与命令行参数启动安装运行时并返回标准化退出码。
     #[must_use]
     pub fn run_from_env(&self) -> ExitCode {
         let args = match RuntimeCliArgs::parse_args(std::env::args_os().skip(1)) {
@@ -279,12 +238,10 @@ impl InstallerRuntime {
             }
         };
 
-        // Windows GUI 子系统下仅在 CLI 静默/维护/帮助/版本模式按需附加父进程控制台，双击启动绝不弹黑框。
         if args.silent || args.help || args.version || args.artifacts.is_some() {
             attach_parent_console();
         }
 
-        // 在进入任何实际安装/GUI 逻辑前尽早接入双平台统一崩溃运行时，并持有至进程退出。
         #[cfg(feature = "gui")]
         let _crash_runtime =
             install_installer_crash_runtime(&args, resolve_installer_crash_dir(&args));
@@ -293,7 +250,6 @@ impl InstallerRuntime {
         self.run_with_adapter(&args, sys)
     }
 
-    /// 使用指定的系统适配器与标准输入/输出流执行安装产物维护子命令（便于无进程隔离集成测试）。
     pub fn run_artifacts_with_io(
         &self,
         args: &RuntimeCliArgs,
@@ -319,13 +275,11 @@ impl InstallerRuntime {
         run_artifacts_subcommand(subcmd, args.dir.as_deref(), sys, stdin, stdout)
     }
 
-    /// 内部可返回 `Result<ExitCode>` 的运行时调度实现。
     fn run_with_adapter_inner(
         &self,
         args: &RuntimeCliArgs,
         sys: Arc<dyn SystemAdapter>,
     ) -> Result<ExitCode> {
-        // 内部轻量孤儿清理模式：无需加载 UPKG 载荷或收据，等待原进程退出后直接删净目标文件与空目录。
         if let Some((parent_pid, target_file)) = &args.cleanup_orphan {
             return run_cleanup_orphan(
                 sys.as_ref(),
@@ -335,8 +289,6 @@ impl InstallerRuntime {
             );
         }
 
-        // 无载荷纯 Stub 安装产物维护模式（artifacts query / artifacts apply）：
-        // 直接走无头维护分发，既不要求内嵌 UPKG 载荷，也不弹 GUI。
         if let Some(scene) = &args.visual_scene {
             #[cfg(feature = "gui")]
             {
@@ -367,7 +319,6 @@ impl InstallerRuntime {
             );
         }
 
-        // 若当前为 GUI 卸载接力子进程，先等待原安装目录内的卸载进程退出释放文件句柄。
         let relay_self_exe = if let Some((parent_pid, _original_exe)) = &args.uninstall_relay {
             let _ = sys.wait_for_process_exit(*parent_pid, 15_000);
             sys.current_executable().ok()
@@ -375,8 +326,6 @@ impl InstallerRuntime {
             None
         };
 
-        // GUI 模式从安装目录内直接启动卸载时，复制到 %TEMP% 拉起 UninstallRelay 接力进程并立即退出，
-        // 彻底避免运行中自身锁定 <install_dir>\uninstall.exe 与 <install_dir>。
         let uninstall_receipt_dir = detect_uninstall_launch(args, sys.as_ref());
         if !args.silent
             && args.uninstall_relay.is_none()
@@ -437,7 +386,6 @@ impl InstallerRuntime {
             }
         };
 
-        // 接力子进程退出前安排自身 %TEMP% 临时副本清理（无论用户确认卸载还是取消）。
         if let Some(self_exe) = relay_self_exe {
             let _ = sys.schedule_orphan_self_cleanup(&self_exe);
         }
@@ -446,7 +394,6 @@ impl InstallerRuntime {
     }
 }
 
-/// 判断给定可执行文件路径的文件名（忽略 ASCII 大小写）是否为 `uninstall` 或 `uninstall.exe`。
 #[must_use]
 pub fn is_uninstaller_executable(path: &Path) -> bool {
     path.file_name()
@@ -456,11 +403,6 @@ pub fn is_uninstaller_executable(path: &Path) -> bool {
         })
 }
 
-/// 判定当前启动是否应强制进入卸载流程，并返回命中的收据所在安装目录。
-///
-/// 当可执行文件名为 `uninstall` / `uninstall.exe`（忽略大小写）或显式传入 `--uninstall`，
-/// 且目标目录（优先 `--dir`，其次可执行文件所在目录）存在 `.unbound-installer-receipt.json` 时，
-/// 即使当前可执行文件自身携带内嵌 `UPKG` 载荷，也强制视为维护/卸载启动。
 #[must_use]
 pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -> Option<PathBuf> {
     if args.artifacts.is_some() {
@@ -489,14 +431,6 @@ pub fn detect_uninstall_launch(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -
     }
 }
 
-/// 解析当前运行应当读取的 `UPKG` 安装包路径。
-///
-/// 解析优先级：
-/// 1. 显式传入的 `--package <FILE>`；
-/// 2. 当前可执行文件自身尾部是否挂载了 `UPKG` 载荷（`has_embedded_payload`）；
-/// 3. 若未挂载载荷且当前为卸载启动（`--uninstall` 或可执行文件名为 `uninstall`/`uninstall.exe`），
-///    返回 `Ok(None)` 以回退至安装收据卸载；
-/// 4. 其余无载荷场景返回清晰的 `InstallerError::InvalidArguments`。
 pub fn resolve_package_path(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
@@ -528,19 +462,16 @@ pub fn resolve_package_path(
     ))
 }
 
-/// 使用指定的 [`SystemAdapter`] 执行默认轨安装运行时（向后兼容便捷入口）。
 #[must_use]
 pub fn run_with_adapter(args: &RuntimeCliArgs, sys: Arc<dyn SystemAdapter>) -> ExitCode {
     InstallerRuntime::default().run_with_adapter(args, sys)
 }
 
-/// 从当前进程环境变量与命令行参数启动默认轨安装运行时并返回标准化退出码（向后兼容便捷入口）。
 #[must_use]
 pub fn run_from_env() -> ExitCode {
     InstallerRuntime::default().run_from_env()
 }
 
-/// 加载清单、可选 `UPKG` 载荷源，以及无载荷卸载场景下的收据回退目录。
 fn load_runtime_context(
     package_path: Option<&Path>,
     args: &RuntimeCliArgs,
@@ -556,7 +487,6 @@ fn load_runtime_context(
         return Ok((manifest, Some(Arc::new(source)), None));
     }
 
-    // 无内嵌载荷的已安装卸载器回退路径：读取安装目录下的 InstallReceipt。
     let receipt_dir = resolve_receipt_fallback_dir(args, sys)?;
     let Some(receipt) = InstallReceipt::load_from_adapter(sys, &receipt_dir)? else {
         return Err(InstallerError::NotInstalled(receipt_dir));
@@ -565,7 +495,6 @@ fn load_runtime_context(
     Ok((manifest, None, Some(receipt.install_dir)))
 }
 
-/// 合并包路径探测与内嵌载荷打开：优先 `--package`，其次仅单次打开当前可执行文件探测 `UPKG` 载荷。
 fn load_runtime_context_from_args(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
@@ -602,7 +531,6 @@ fn load_runtime_context_from_args(
     ))
 }
 
-/// 解析无载荷卸载场景下的收据查找目录（优先 `--dir`，其次当前可执行文件所在目录）。
 fn resolve_receipt_fallback_dir(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) -> Result<PathBuf> {
     if let Some(dir) = &args.dir {
         return Ok(dir.clone());
@@ -616,7 +544,6 @@ fn resolve_receipt_fallback_dir(args: &RuntimeCliArgs, sys: &dyn SystemAdapter) 
     })
 }
 
-/// 从本地持久化收据合成最小合法清单，供无载荷卸载器直接驱动 `InstallEngine`。
 fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
     let components = if receipt.installed_components.is_empty() {
         vec![ComponentSpec {
@@ -737,7 +664,6 @@ fn manifest_from_receipt(receipt: &InstallReceipt) -> InstallerManifest {
     }
 }
 
-/// 仅对缺少 `manifest_snapshot` 的旧版 v1 收据，从 `installed_files` 推断主可执行文件相对路径。
 fn infer_executable_from_receipt(receipt: &InstallReceipt) -> Option<String> {
     for path in &receipt.installed_files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -756,7 +682,6 @@ fn infer_executable_from_receipt(receipt: &InstallReceipt) -> Option<String> {
     None
 }
 
-/// 将应用标识符规范化为安全的临时文件名片段。
 fn sanitize_relay_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -774,7 +699,6 @@ fn sanitize_relay_token(raw: &str) -> String {
     }
 }
 
-/// 复制位于安装目录内的卸载程序至 `%TEMP%` 并拉起 `UninstallRelay` 接力进程。
 fn spawn_gui_uninstall_relay(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
@@ -842,7 +766,6 @@ fn spawn_gui_uninstall_relay(
     Ok(relay_exe)
 }
 
-/// 执行轻量孤儿清理模式：等待原进程退出后删净目标孤儿文件与可选空安装目录，并安排自身清理。
 fn run_cleanup_orphan(
     sys: &dyn SystemAdapter,
     parent_pid: u32,
@@ -851,7 +774,6 @@ fn run_cleanup_orphan(
 ) -> Result<ExitCode> {
     let _ = sys.wait_for_process_exit(parent_pid, 30_000);
 
-    // 应对防病毒扫描或文件系统释放句柄的极短延迟，做有界重试。
     for attempt in 0..10 {
         if !sys.path_exists(target_file) {
             break;
@@ -887,7 +809,6 @@ fn run_cleanup_orphan(
     Ok(ExitCode::Success)
 }
 
-/// 临时维护会话目录 RAII 清理守卫，确保退出前自动清理临时 `plan.json` / `result.json` 与目录。
 struct TempSessionDirGuard<'a> {
     sys: &'a dyn SystemAdapter,
     dir: PathBuf,
@@ -899,7 +820,6 @@ impl Drop for TempSessionDirGuard<'_> {
     }
 }
 
-/// 分发无头安装产物维护子命令（`artifacts query` / `artifacts apply`）。
 fn run_artifacts_subcommand(
     subcmd: &ArtifactsSubcommand,
     dir_override: Option<&Path>,
@@ -924,7 +844,6 @@ fn run_artifacts_subcommand(
     }
 }
 
-/// 解析安装产物维护命令的目标安装目录（优先 `--dir`，缺省取当前可执行文件所在目录）。
 fn resolve_artifacts_install_dir(
     dir_override: Option<&Path>,
     sys: &dyn SystemAdapter,
@@ -941,7 +860,6 @@ fn resolve_artifacts_install_dir(
     })
 }
 
-/// 构造收据缺失时的平稳降级空查询快照。
 fn empty_artifacts_query_response(sys: &dyn SystemAdapter) -> ArtifactsQueryResponse {
     ArtifactsQueryResponse {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
@@ -953,7 +871,6 @@ fn empty_artifacts_query_response(sys: &dyn SystemAdapter) -> ArtifactsQueryResp
     }
 }
 
-/// 执行 `artifacts query --json`：加载收据并通过 `ArtifactRegistry` 探测实时状态。
 fn run_artifacts_query(
     dir_override: Option<&Path>,
     sys: &dyn SystemAdapter,
@@ -974,7 +891,6 @@ fn run_artifacts_query(
     Ok(ExitCode::Success)
 }
 
-/// 执行 `artifacts apply`：支持 stdin/stdout 与 `--plan-file`/`--result-file` 双通道、`PerMachine` 自提权与防重解析点校验。
 fn run_artifacts_apply(
     dir_override: Option<&Path>,
     plan_file: Option<&Path>,
@@ -1082,7 +998,6 @@ fn run_artifacts_apply(
     Ok(exit_code_for_apply_status(result.status))
 }
 
-/// 在支持交互式提权的平台（如 Windows）上自动拉起同步无窗提权子进程并回读结果。
 #[expect(
     clippy::too_many_arguments,
     reason = "elevated maintenance bridge carries install directory, receipt, plan, and dual-channel paths"
@@ -1224,7 +1139,6 @@ fn run_artifacts_apply_elevated(
     }
 }
 
-/// 为当前非提权维护调用创建独立临时会话子目录并校验其非符号链接/重解析点。
 fn create_artifacts_temp_session_dir(sys: &dyn SystemAdapter) -> Result<PathBuf> {
     let base_temp = sys
         .env_var("TEMP")
@@ -1245,7 +1159,6 @@ fn create_artifacts_temp_session_dir(sys: &dyn SystemAdapter) -> Result<PathBuf>
     Ok(session_dir)
 }
 
-/// 按当前快照状态为计划中的每条操作构造统一的失败回执列表。
 fn build_failed_operation_results(
     plan: &ArtifactsApplyPlan,
     snapshot: &ArtifactsQueryResponse,
@@ -1269,7 +1182,6 @@ fn build_failed_operation_results(
         .collect()
 }
 
-/// 将 `ArtifactsApplyResult` 序列化为 JSON，同步原子写入可选 `--result-file` 并输出至标准输出。
 fn emit_apply_result(
     sys: &dyn SystemAdapter,
     result: &ArtifactsApplyResult,
@@ -1288,7 +1200,6 @@ fn emit_apply_result(
     Ok(())
 }
 
-/// 防重解析点校验后，以同目录临时文件 + 原子重命名方式安全写回 `--result-file`。
 fn write_result_file_atomic(
     sys: &dyn SystemAdapter,
     result_path: &Path,
@@ -1325,7 +1236,6 @@ fn write_result_file_atomic(
     Ok(())
 }
 
-/// 校验目标路径及其所有已存在祖先目录（排除系统根与常见系统临时根目录）均非符号链接或 Windows 重解析点。
 fn ensure_not_symlink_or_reparse_point(
     sys: &dyn SystemAdapter,
     path: &Path,
@@ -1351,7 +1261,6 @@ fn ensure_not_symlink_or_reparse_point(
     Ok(())
 }
 
-/// 判断祖先目录是否需要纳入重解析点校验（跳过盘符根、`/` 及系统级 `/tmp`、`/var`）。
 fn should_check_ancestor_reparse_point(ancestor: &Path) -> bool {
     if ancestor.parent().is_none() {
         return false;
@@ -1363,7 +1272,6 @@ fn should_check_ancestor_reparse_point(ancestor: &Path) -> bool {
     )
 }
 
-/// 将 `ApplyOverallStatus` 映射为标准化进程退出码。
 const fn exit_code_for_apply_status(status: ApplyOverallStatus) -> ExitCode {
     match status {
         ApplyOverallStatus::Ok => ExitCode::Success,
@@ -1372,7 +1280,6 @@ const fn exit_code_for_apply_status(status: ApplyOverallStatus) -> ExitCode {
     }
 }
 
-/// 构造静默模式执行请求，并在 Upgrade/Repair/Modify 未显式传开关时复用核心不复活推导逻辑。
 fn build_silent_install_request(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
@@ -1444,7 +1351,6 @@ fn build_silent_install_request(
     Ok(request)
 }
 
-/// 静默无头模式执行：构造请求、挂载日志进度接收器并驱动 `InstallEngine`。
 fn run_silent(
     args: &RuntimeCliArgs,
     sys: &dyn SystemAdapter,
@@ -1481,7 +1387,6 @@ fn run_silent(
     }
 }
 
-/// 装配供 L3 自定义 GUI 运行器或内置向导共用的启动上下文（含 ARP 自定义路径自动定位与分类体积统计）。
 fn build_launch_context(
     args: &RuntimeCliArgs,
     sys: Arc<dyn SystemAdapter>,
@@ -1515,7 +1420,6 @@ fn build_launch_context(
         } else {
             args.action
         };
-    // 卸载确认页体积扫描改由 GUI 启动后在后台线程异步执行，避免大媒体库目录阻塞窗口首帧弹出。
     let uninstall_breakdown = None;
 
     Ok(RuntimeLaunchContext {
@@ -1531,7 +1435,6 @@ fn build_launch_context(
     })
 }
 
-/// 装配图形向导启动配置（含既有安装探测、卸载直达判定与分类磁盘体积明细）。
 #[cfg(feature = "gui")]
 pub fn prepare_gui_launch_config(
     args: &RuntimeCliArgs,
@@ -1554,7 +1457,6 @@ pub fn prepare_gui_launch_config(
     )
 }
 
-/// 带自定义事务步骤、向导扩展与启动画面参数的图形向导启动配置装配器。
 #[cfg(feature = "gui")]
 #[expect(
     clippy::too_many_arguments,
@@ -1585,7 +1487,6 @@ fn prepare_gui_launch_config_with_options(
     let sys_worker = Arc::clone(&ctx.sys);
     let payload_worker = ctx.payload.clone();
     let steps_worker = ctx.custom_steps.clone();
-    // `InstallerApp::start_worker` 已在独立后台线程中调用该回调，此处直接同步执行避免双层建线程。
     let worker: InstallWorkerFn = Arc::new(move |request, progress, cancel, done| {
         let file_logger = log_path
             .as_deref()
@@ -1686,13 +1587,11 @@ fn prepare_gui_launch_config_with_options(
     })
 }
 
-/// 静默模式进度日志接收器：将每条进度同步写入可选日志文件。
 struct LogSink {
     file: Option<Mutex<File>>,
 }
 
 impl LogSink {
-    /// 打开或创建可选日志文件（自动创建缺失父目录，采用追加写入模式）。
     fn new(log_path: Option<&Path>) -> Result<Self> {
         let file = match log_path {
             Some(path) => {
@@ -1709,7 +1608,6 @@ impl LogSink {
         Ok(Self { file })
     }
 
-    /// 向日志文件追加写入一行文本。
     fn write_line(&self, line: &str) {
         if let Some(mutex) = &self.file
             && let Ok(mut file) = mutex.lock()
@@ -1736,7 +1634,6 @@ impl ProgressSink for LogSink {
     }
 }
 
-/// 向指定日志文件追加写入单行文本（用于顶层错误记录）。
 fn append_log_line(path: &Path, line: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1882,7 +1779,6 @@ mod tests {
             theme: ThemeSpec::default(),
         };
 
-        // 1. 带内嵌 UPKG 载荷的 uninstall.exe 双击启动（无命令行参数）应强制切入卸载模式。
         let embedded_uninstaller = install_dir.join("uninstall.exe");
         UpkgPacker::new()
             .pack_with_stub_bytes(b"STUB", &manifest, &payload_src, &embedded_uninstaller)
@@ -1970,7 +1866,6 @@ mod tests {
         assert_eq!(breakdown.cache_bytes, 512);
         assert_eq!(breakdown.data_bytes, 1024);
 
-        // 2. 无内嵌载荷（纯收据回退）的 uninstall.exe 双击启动同样应正常进入 GUI 卸载流程。
         let plain_uninstaller = install_dir.join("UNINSTALL.EXE");
         std::fs::write(&plain_uninstaller, b"PLAIN_STUB_NO_PAYLOAD").expect("write plain stub");
         mock.set_current_executable(&plain_uninstaller, b"PLAIN_STUB_NO_PAYLOAD".to_vec());
@@ -2180,7 +2075,6 @@ mod tests {
             }))
             .build();
 
-        // 非静默（GUI）双击 install_dir\uninstall.exe 时应派生 %TEMP% 中继副本并立即退出。
         let args = RuntimeCliArgs::default();
         let code = runtime.run_with_adapter(&args, mock.clone());
         assert_eq!(code, ExitCode::Success);
@@ -2398,7 +2292,6 @@ mod tests {
         assert_eq!(restored.path_entries.len(), 1);
         assert_eq!(restored.file_associations.len(), 1);
 
-        // 无快照（v1 历史收据）时从 installed_files 推断，不硬编码 app.exe。
         let mut legacy = with_snapshot;
         legacy.manifest_snapshot = None;
         let inferred = manifest_from_receipt(&legacy);
@@ -2525,14 +2418,12 @@ mod tests {
         };
         receipt.save_to_adapter(&mock).expect("save receipt");
 
-        // 1. 磁盘仍有桌面快捷方式：静默升级未传开关应继承 true。
         let args = RuntimeCliArgs::parse_args(["--silent", "--upgrade"]).expect("parse");
         let req_present = build_silent_install_request(&args, &mock, manifest.clone(), None, None)
             .expect("build silent upgrade request");
         assert!(req_present.create_desktop_shortcuts);
         assert!(req_present.create_start_menu_shortcuts);
 
-        // 2. 用户手动删除桌面快捷方式：静默升级未传开关应不复活（false）。
         mock.remove_file(&desktop_lnk)
             .expect("delete desktop shortcut");
         let req_deleted = build_silent_install_request(&args, &mock, manifest.clone(), None, None)
@@ -2540,7 +2431,6 @@ mod tests {
         assert!(!req_deleted.create_desktop_shortcuts);
         assert!(req_deleted.create_start_menu_shortcuts);
 
-        // 3. 显式传入 --desktop-shortcut 覆盖不复活默认，强制重建桌面快捷方式。
         let override_args =
             RuntimeCliArgs::parse_args(["--silent", "--upgrade", "--desktop-shortcut"])
                 .expect("parse");
@@ -2550,7 +2440,6 @@ mod tests {
         assert!(req_override.create_desktop_shortcuts);
         assert!(req_override.create_start_menu_shortcuts);
 
-        // 4. 历史旧收据缺失 shortcut_locations_offered 且无桌面快捷方式：静默升级保守不突袭新增桌面图标。
         receipt.shortcuts = vec![start_lnk];
         receipt.shortcut_locations_offered.clear();
         receipt.save_to_adapter(&mock).expect("save legacy receipt");
@@ -2637,7 +2526,6 @@ mod tests {
             warnings: Vec::new(),
         };
 
-        // 正常路径应经 SystemAdapter::launch_application 传入完整可执行路径与安装目录。
         on_launch(&outcome);
         assert_eq!(
             mock.launched_applications(),
@@ -2651,7 +2539,6 @@ mod tests {
             "successful launch should not emit warning log"
         );
 
-        // 失败路径不应静默吞错，应将告警写入指定日志文件。
         mock.inject_fail_on_launch_application();
         on_launch(&outcome);
         let logged = std::fs::read_to_string(&log_file).expect("failure should be logged");
@@ -2786,7 +2673,6 @@ mod tests {
 
         let runtime = InstallerRuntime::default();
 
-        // 1. 旧收据缺少 manifest_snapshot：query 平稳返回空列表，不崩溃。
         let legacy_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/LegacyApp");
         let mock = MockSystemAdapter::new();
         seed_artifacts_install(&mock, &legacy_dir, InstallScope::PerUser, false);
@@ -2804,7 +2690,6 @@ mod tests {
         assert_eq!(legacy_resp.app_id, "com.unbound.stub-artifacts");
         assert!(legacy_resp.artifacts.is_empty());
 
-        // 2. 收据完全缺失：query 平稳返回空列表，apply 输出结构化 Failed JSON 并返回非零退出码。
         let missing_dir = PathBuf::from("C:/Users/TestUser/AppData/Local/Programs/MissingApp");
         let query_missing = RuntimeCliArgs::parse_args([
             "artifacts",
@@ -2868,7 +2753,6 @@ mod tests {
         seed_artifacts_install(&mock, &install_dir, InstallScope::PerUser, true);
         let runtime = InstallerRuntime::default();
 
-        // 1. stdin/stdout 通道启用桌面快捷方式。
         let enable_plan = ArtifactsApplyPlan {
             protocol_version: ARTIFACTS_PROTOCOL_VERSION,
             operations: vec![ArtifactOperation {
@@ -2894,7 +2778,6 @@ mod tests {
         assert_eq!(res_stdio.results[0].new_state, ArtifactState::Present);
         assert_eq!(mock.shortcuts().len(), 1);
 
-        // 2. --plan-file / --result-file 通道禁用桌面快捷方式并核验收据同步与原子写回。
         let plan_path = PathBuf::from("C:/Temp/maintenance-channel/plan.json");
         let result_path = PathBuf::from("C:/Temp/maintenance-channel/result.json");
         let disable_plan = ArtifactsApplyPlan {
@@ -2971,7 +2854,6 @@ mod tests {
         };
         let plan_bytes = serde_json::to_vec(&plan).expect("serialize plan");
 
-        // 1. Windows PerMachine 非提权 + stdin/stdout：自动落盘临时目录、提权透传、回读 stdout 并清理临时目录。
         let mock_child = Arc::clone(&mock);
         let seen_temp_plan = Arc::new(Mutex::new(None::<PathBuf>));
         let seen_temp_plan_clone = Arc::clone(&seen_temp_plan);
@@ -3016,7 +2898,6 @@ mod tests {
         assert_eq!(parsed.status, ApplyOverallStatus::Ok);
         assert_eq!(parsed.results[0].new_state, ArtifactState::Present);
 
-        // 临时会话目录应在退出前被清理。
         let recorded_temp_plan = seen_temp_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3033,7 +2914,6 @@ mod tests {
             );
         }
 
-        // 2. UAC 取消（ElevationCancelled）：返回 ExitCode::Cancelled 并同步写 --result-file 与 stdout。
         let cancel_result_path = PathBuf::from("C:/Temp/uac-cancel/result.json");
         mock.inject_elevation_cancelled();
         let cancel_args = RuntimeCliArgs::parse_args([
@@ -3066,7 +2946,6 @@ mod tests {
         .expect("parse cancel result file JSON");
         assert_eq!(cancel_file.status, ApplyOverallStatus::ElevationCancelled);
 
-        // 3. Linux 非 root（不支持交互式提权）：直接输出 Failed JSON 并返回 ElevationRequired。
         mock.set_interactive_elevation_supported(false);
         let linux_result_path = PathBuf::from("C:/Temp/linux-denied/result.json");
         let linux_args = RuntimeCliArgs::parse_args([
@@ -3119,7 +2998,6 @@ mod tests {
         };
         let plan_bytes = serde_json::to_vec(&plan).expect("serialize plan");
 
-        // 1. --plan-file 为符号链接/重解析点时必须拒绝。
         let evil_plan = PathBuf::from("C:/Temp/safe-check/plan-link.json");
         mock.write_file(&evil_plan, &plan_bytes)
             .expect("seed plan file");
@@ -3140,7 +3018,6 @@ mod tests {
         assert!(matches!(err_plan, InstallerError::InvalidArguments(_)));
         assert!(mock.shortcuts().is_empty());
 
-        // 2. --result-file 为符号链接/重解析点时必须拒绝且不执行任何副作用。
         let evil_result = PathBuf::from("C:/Temp/safe-check/result-link.json");
         mock.add_symlink(&evil_result);
         let args_bad_result = RuntimeCliArgs::parse_args([
@@ -3158,7 +3035,6 @@ mod tests {
         assert!(matches!(err_result, InstallerError::InvalidArguments(_)));
         assert!(mock.shortcuts().is_empty());
 
-        // 3. 多层祖先目录存在符号链接/重解析点时同样必须拒绝（纵深防护）。
         let junction_ancestor = PathBuf::from("C:/Temp/junction-ancestor");
         mock.add_symlink(&junction_ancestor);
         let args_nested_result = RuntimeCliArgs::parse_args([
@@ -3215,7 +3091,6 @@ mod crash_tests {
     fn crash_dir_resolution_obeys_explicit_priority_order() {
         let temp = PathBuf::from("/tmp/fallback");
 
-        // 1. --log 优先派生同级 crashes 子目录。
         let from_log = resolve_installer_crash_dir_from(
             Some(Path::new("/var/log/installer/run.log")),
             Some(Path::new("C:/Users/Alice/AppData/Local")),
@@ -3225,7 +3100,6 @@ mod crash_tests {
         );
         assert_eq!(from_log, PathBuf::from("/var/log/installer/crashes"));
 
-        // 2. Windows LOCALAPPDATA 显式目录。
         let from_local_app_data = resolve_installer_crash_dir_from(
             None,
             Some(Path::new("C:/Users/Alice/AppData/Local")),
@@ -3238,7 +3112,6 @@ mod crash_tests {
             PathBuf::from("C:/Users/Alice/AppData/Local/unbound-installer/crashes")
         );
 
-        // 3. Unix XDG_STATE_HOME 显式目录。
         let from_xdg = resolve_installer_crash_dir_from(
             None,
             None,
@@ -3251,7 +3124,6 @@ mod crash_tests {
             PathBuf::from("/home/alice/.custom-state/unbound-installer/crashes")
         );
 
-        // 4. Unix HOME/.local/state 显式目录。
         let from_home = resolve_installer_crash_dir_from(
             None,
             None,
@@ -3264,7 +3136,6 @@ mod crash_tests {
             PathBuf::from("/home/alice/.local/state/unbound-installer/crashes")
         );
 
-        // 5. 兜底回落至 temp_dir。
         let from_temp = resolve_installer_crash_dir_from(None, None, None, None, &temp);
         assert_eq!(
             from_temp,
@@ -3278,7 +3149,6 @@ mod crash_tests {
         let dir = tempfile::tempdir().expect("create temp crash dir");
         let explicit_dir = dir.path().join("nested").join("crashes");
 
-        // 静默模式安装：显式目录被创建，预设为 SilentTool，原生守卫激活，不 panic。
         let silent_args = RuntimeCliArgs::parse_args(["--silent"]).expect("parse --silent");
         let runtime = install_installer_crash_runtime(&silent_args, explicit_dir.clone());
         assert_eq!(runtime.preset(), CrashPreset::SilentTool);
@@ -3287,7 +3157,6 @@ mod crash_tests {
         assert!(runtime.guard_status().is_active());
         drop(runtime);
 
-        // --help 路径使用 memory_only，不触碰磁盘。
         let untouched_dir = dir.path().join("should-not-exist");
         let help_args = RuntimeCliArgs::parse_args(["--help"]).expect("parse --help");
         let mem_runtime = install_installer_crash_runtime(&help_args, untouched_dir.clone());

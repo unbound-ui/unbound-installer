@@ -1,7 +1,3 @@
-//! 极简 Fluent 更新进度与确认窗口（基于 `unbound-app` + `unbound-widgets`）。
-//!
-//! 仅在检测到游戏更新或需要升级启动器时弹出；日常无更新/断网时完全不创建窗口。
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -506,7 +502,6 @@ impl Application for LauncherUiApp {
     }
 }
 
-/// 弹出极简 Fluent 更新窗口并在完成后按结果决定是否拉起游戏。
 pub fn run_update_dialog(
     install_dir: PathBuf,
     current_exe: PathBuf,

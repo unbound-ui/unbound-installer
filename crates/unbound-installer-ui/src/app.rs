@@ -1,11 +1,3 @@
-//! 静谧剧场（Editorial Noir / Ivory）图形安装向导宿主应用（`InstallerApp`）与启动入口。
-//!
-//! 基于 `unbound-app` 的声明式布局树、ADR-0169 三层自定义主题（`CustomPaletteSet` +
-//! `WidgetStyleDefaults` + `StylePatch`）、无边框透明覆盖标题栏与 `unbound-platform`
-//! 原生目录选择器构建自由可调整尺寸的编辑感安装向导，支持随系统自动切换浅/深主题与多语言、
-//! 树形组件选择、路径自动补全校验、卸载分类体积确认，并通过 `AppEventSender::send_custom`
-//! + 线程安全队列安全承接后台安装线程进度。
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,290 +51,165 @@ use crate::extension::WizardExtension;
 use crate::i18n::{Locale, UiStrings, detect_system_locale};
 use crate::view_model::{UninstallScanState, WizardPage, WizardViewModel, format_bytes};
 
-/// 向导默认逻辑窗口宽度（像素）。
 pub const DEFAULT_WINDOW_WIDTH: u32 = 860;
 
-/// 向导默认逻辑窗口高度（像素）。
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 550;
 
-/// 向导最小逻辑窗口宽度（像素）。
 pub(crate) const MIN_WINDOW_WIDTH: u32 = 660;
 
-/// 向导最小逻辑窗口高度（像素）。
 pub(crate) const MIN_WINDOW_HEIGHT: u32 = 450;
 
-/// 顶部透明覆盖标题栏高度（像素）。
 const OVERLAY_TITLE_BAR_HEIGHT: f32 = 36.0;
 
-/// 维护页右侧选择按钮最小宽度（与 ADR-0142 设置行按钮等宽防抖契约对齐）。
 const MAINTENANCE_ACTION_BTN_MIN_WIDTH: f32 = 90.0;
 
-/// 后台队列排空自定义事件 ID。
 pub const EVT_DRAIN_QUEUE: u64 = 1;
 
-/// 同阶段高频进度更新时的最小重绘间隔（约 30 FPS），避免逐文件解压引发帧重绘风暴。
 const PROGRESS_REDRAW_INTERVAL: Duration = Duration::from_millis(33);
 
-/// 树形组件展开/折叠图标按钮（`ButtonSize::Sm` + 空标签 + 16px 图标）的精确布局宽度（逻辑像素）。
-///
-/// 与 `unbound_widgets` 中 `ButtonDesc::intrinsic_size` 一致：`BUTTON_SHELL_ICON_SIZE (16.0) + pad_x (18.0) = 34.0`。
 const TREE_EXPAND_BTN_WIDTH: f32 = 34.0;
 
-/// 树形组件展开/折叠图标按钮的精确布局高度（与 `ButtonSize::Sm::height()` 对齐）。
 const TREE_EXPAND_BTN_HEIGHT: f32 = ButtonSize::Sm.height();
 
-/// 树形组件递归渲染最大深度上限（防止循环父引用导致无限递归）。
 const MAX_COMPONENT_TREE_DEPTH: usize = 16;
 
-/// 向导各交互控件的稳定节点键集合（同时供无头交互测试精准定位）。
 pub mod keys {
-    /// 顶部标题与步骤栏容器键。
     pub const HEADER: u64 = 100;
-    /// 主内容滚动/自适应区域键。
     pub const BODY: u64 = 110;
-    /// 主内容区域容器键。
     pub const CONTENT_CARD: u64 = 111;
-    /// 底部固定操作栏容器键。
     pub const FOOTER: u64 = 120;
-    /// 左侧静谧剧场建筑感章节舞台容器键。
     pub const AURORA_STAGE: u64 = 130;
-    /// 左侧舞台章节进度导轨键。
     pub const AURORA_RAIL: u64 = 131;
 
-    /// 标题栏左侧应用图标键（保留向后兼容节点键）。
     pub const TITLE_APP_ICON: u64 = 150;
-    /// 标题栏右侧语言切换按钮键（位于最小化按钮旁）。
     pub const BTN_LANGUAGE: u64 = 151;
-    /// 语言切换弹出菜单键。
     pub const MENU_LANGUAGE: u64 = 152;
-    /// 左侧舞台应用图标键。
     pub const WELCOME_APP_ICON: u64 = 153;
 
-    /// 上一步按钮键。
     pub const BTN_BACK: u64 = 200;
-    /// 下一步 / 开始安装 / 开始维护按钮键。
     pub const BTN_NEXT: u64 = 201;
-    /// 取消 / 关闭按钮键。
     pub const BTN_CANCEL: u64 = 202;
-    /// 目录浏览按钮键（对应 `PathPickerDesc::browse_key(PATH_PICKER_INSTALL_DIR)`）。
     pub const BTN_BROWSE: u64 = 400_002;
-    /// 错误页重试按钮键。
     pub const BTN_RETRY: u64 = 204;
-    /// 完成页结束按钮键。
     pub const BTN_FINISH: u64 = 205;
-    /// 错误页“关闭运行中程序并重试”按钮键。
     pub const BTN_CLOSE_AND_RETRY: u64 = 206;
 
-    /// 许可协议同意复选框键。
     pub const CHECK_LICENSE: u64 = 300;
-    /// 开始菜单快捷方式复选框键。
     pub const CHECK_START_MENU_SHORTCUTS: u64 = 301;
-    /// 加入 PATH 复选框键。
     pub const CHECK_PATH: u64 = 302;
-    /// 安装完成后启动应用复选框键。
     pub const CHECK_LAUNCH: u64 = 303;
-    /// 卸载确认页：清理缓存复选框键（默认勾选）。
     pub const CHECK_REMOVE_CACHE: u64 = 304;
-    /// 卸载确认页：清理用户数据复选框键（默认不勾选）。
     pub const CHECK_REMOVE_DATA: u64 = 305;
-    /// 桌面快捷方式复选框键。
     pub const CHECK_DESKTOP_SHORTCUTS: u64 = 306;
 
-    /// 树形组件：展开/折叠按钮键。
     pub const TREE_TOGGLE_EXPAND: u64 = 310;
-    /// 树形组件：根节点三态全选复选框键。
     pub const TREE_CHECK_ALL: u64 = 311;
 
-    /// 安装目录路径选择器根键。
     pub const PATH_PICKER_INSTALL_DIR: u64 = 400;
-    /// 安装目录输入框键（与 `PathPickerDesc::input_key(PATH_PICKER_INSTALL_DIR)` 一致）。
     pub const INPUT_INSTALL_DIR: u64 = 400_001;
-    /// 许可协议滚动视图键。
     pub const SCROLL_LICENSE: u64 = 401;
-    /// 安装选项滚动视图键。
     pub const SCROLL_OPTIONS: u64 = 402;
-    /// 安装日志滚动视图键。
     pub const SCROLL_LOGS: u64 = 403;
-    /// 安装进度条键。
     pub const PROGRESS_BAR: u64 = 404;
 
-    /// 作用域切换：当前用户按钮键。
     pub const SCOPE_USER: u64 = 500;
-    /// 作用域切换：全机按钮键。
     pub const SCOPE_MACHINE: u64 = 501;
 
-    /// 维护模式：升级按钮键。
     pub const MAINT_UPGRADE: u64 = 600;
-    /// 维护模式：修复按钮键。
     pub const MAINT_REPAIR: u64 = 601;
-    /// 维护模式：修改组件按钮键。
     pub const MAINT_MODIFY: u64 = 602;
-    /// 维护模式：卸载按钮键。
     pub const MAINT_UNINSTALL: u64 = 603;
 
-    /// 可选组件复选框起始键（按组件列表索引递增）。
     pub const COMPONENT_BASE: u64 = 1_000;
-    /// 进度日志文本行起始键（按日志序号递增）。
     pub const LOG_LINE_BASE: u64 = 2_000;
-    /// 组件节点展开/折叠箭头按钮起始键（按组件列表索引递增）。
     pub const COMPONENT_EXPAND_BASE: u64 = 10_000;
-    /// 组件树单行水平布局容器起始键（按组件列表索引递增）。
     pub const COMPONENT_ROW_BASE: u64 = 11_000;
-    /// 叶子组件等宽透明占位容器起始键（按组件列表索引递增）。
     pub const COMPONENT_SPACER_BASE: u64 = 12_000;
-    /// 组件子树缩进列容器起始键（按组件列表索引递增）。
     pub const COMPONENT_SUBTREE_BASE: u64 = 13_000;
 
-    /// Variant B 顶部水平步骤条键。
     pub const WIZARD_STEPS: u64 = 140;
-    /// Variant B 顶部流程类型中性标签键。
     pub const FLOW_BADGE: u64 = 141;
-    /// Variant B 底部折叠详情/日志抽屉切换按钮键。
     pub const DRAWER_TOGGLE: u64 = 142;
-    /// Variant B 底部折叠详情/日志抽屉内容容器键。
     pub const DRAWER_BODY: u64 = 143;
 
-    /// BG-10 恢复默认按钮键。
     pub const BTN_RESET_DEFAULTS: u64 = 207;
-    /// BG-12 复制许可协议按钮键。
     pub const BTN_COPY_LICENSE: u64 = 208;
-    /// BG-12 导出许可协议按钮键。
     pub const BTN_EXPORT_LICENSE: u64 = 209;
-    /// BG-06 复制日志按钮键。
     pub const BTN_LOGS_COPY: u64 = 210;
-    /// BG-06 导出日志按钮键。
     pub const BTN_LOGS_EXPORT: u64 = 211;
-    /// BG-06 日志筛选：全部。
     pub const BTN_LOGS_FILTER_ALL: u64 = 212;
-    /// BG-06 日志筛选：仅警告与错误。
     pub const BTN_LOGS_FILTER_WARN: u64 = 213;
-    /// BG-13 卸载体积扫描失败重试按钮键。
     pub const BTN_UNINSTALL_RESCAN: u64 = 214;
-    /// BG-15 切换作用域保留自定义目录按钮键。
     pub const BTN_SCOPE_KEEP_CUSTOM: u64 = 215;
-    /// BG-15 切换作用域改用默认目录按钮键。
     pub const BTN_SCOPE_USE_DEFAULT: u64 = 216;
-    /// BG-03 前置校验重新检测按钮键。
     pub const BTN_PREFLIGHT_RECHECK: u64 = 217;
-    /// BG-03 前置校验一键切换为当前用户安装按钮键。
     pub const BTN_PREFLIGHT_SWITCH_USER: u64 = 218;
-    /// BG-03 前置校验一键改用默认目录按钮键。
     pub const BTN_PREFLIGHT_USE_DEFAULT: u64 = 219;
-    /// BG-03 前置校验一键开启自动关闭冲突进程按钮键。
     pub const BTN_PREFLIGHT_CLOSE_PROCS: u64 = 220;
 
-    /// BG-04 降级显式知情确认复选框键。
     pub const CHECK_DOWNGRADE_CONFIRM: u64 = 307;
-    /// BG-02 卸载必选应用文件锁定复选框键。
     pub const CHECK_UNINSTALL_APP_LOCKED: u64 = 308;
 
-    /// BG-08 高危卸载二次确认对话框键。
     pub const DIALOG_WIPE_DATA: u64 = 700;
-    /// BG-08 高危卸载确认复选框键。
     pub const DIALOG_WIPE_DATA_CHECK: u64 = 701;
-    /// BG-08 高危卸载取消按钮键。
     pub const DIALOG_WIPE_DATA_CANCEL: u64 = 702;
-    /// BG-08 高危卸载危险确认按钮键。
     pub const DIALOG_WIPE_DATA_CONFIRM: u64 = 703;
 
-    /// BG-09 取消与回滚确认对话框键。
     pub const DIALOG_CANCEL: u64 = 710;
-    /// BG-09 继续安装按钮键。
     pub const DIALOG_CANCEL_KEEP: u64 = 711;
-    /// BG-09 中止并回滚按钮键。
     pub const DIALOG_CANCEL_ABORT: u64 = 712;
 
-    /// CompactPill 轻量反馈宿主键。
     pub const NOTICE_HOST: u64 = 800;
 }
 
-/// 后台安装工作线程完成回执。
 #[derive(Debug, Clone)]
 pub enum WorkerCompletion {
-    /// 执行成功并返回结果摘要。
     Succeeded(Box<InstallOutcome>),
-    /// 执行失败或取消，附带可读原因、是否已回滚及退出码。
     Failed {
-        /// 英文错误说明。
         message: String,
-        /// 事务是否已执行回滚。
         rolled_back: bool,
-        /// 映射后的进程退出码。
         exit_code: ExitCode,
-        /// 若失败原因为目标程序正在运行，携带命中的进程名列表。
         running_processes: Vec<String>,
     },
 }
 
-/// 后台工作线程结束时调用的完成回调类型。
 pub type WorkerDoneFn = Box<dyn FnOnce(WorkerCompletion) + Send + 'static>;
 
-/// 后台安装执行器回调签名。
-///
-/// 宿主可注入真实 `InstallEngine::execute` 封装，测试也可注入确定性模拟执行器。
 pub type InstallWorkerFn = Arc<
     dyn Fn(InstallRequest, Arc<dyn ProgressSink>, CancellationToken, WorkerDoneFn) + Send + Sync,
 >;
 
-/// 作用域切换时解析对应默认安装目录的回调签名。
 pub type DefaultDirResolverFn = Arc<dyn Fn(InstallScope) -> PathBuf + Send + Sync>;
 
-/// 点击 Finish 且勾选“Launch App”时的回调签名。
 pub type LaunchAppFn = Arc<dyn Fn(&InstallOutcome) + Send + Sync>;
 
-/// 卸载确认页后台异步磁盘体积扫描回调签名。
 pub type UninstallSizeScannerFn =
     Arc<dyn Fn(&Path) -> Result<UninstallSizeBreakdown> + Send + Sync>;
 
-/// 启动静谧剧场图形安装向导所需的完整配置。
 pub struct GuiLaunchConfig {
-    /// 已校验的安装清单。
     pub manifest: InstallerManifest,
-    /// 启动前探测到的既有安装状态。
     pub existing_state: ExistingInstallState,
-    /// 初始默认安装目录。
     pub default_dir: PathBuf,
-    /// 后台安装执行器回调。
     pub worker: InstallWorkerFn,
-    /// 可选的作用域默认目录解析器。
     pub default_dir_resolver: Option<DefaultDirResolverFn>,
-    /// 可选的安装后启动主应用回调。
     pub on_launch_app: Option<LaunchAppFn>,
-    /// 可选的初始生命周期动作覆盖（例如双击 `uninstall.exe` 时传入 `Some(InstallAction::Uninstall)`）。
     pub initial_action: Option<InstallAction>,
-    /// 可选的卸载前分类磁盘体积明细（供向导展示本体/缓存/用户数据占用；未预填时可由异步扫描器后台回填）。
     pub uninstall_breakdown: Option<UninstallSizeBreakdown>,
-    /// 可选的卸载确认页后台异步体积扫描器（窗口立即弹出后在后台线程执行，避免阻塞启动）。
     pub uninstall_size_scanner: Option<UninstallSizeScannerFn>,
-    /// 可选的 L2 向导扩展（覆写内置页或插入自定义步骤页）。
     pub extension: Option<Arc<dyn WizardExtension>>,
-    /// 可选的启动画面配置；为 `None` 时默认禁用启动画面，零延迟直出首帧。
     pub splash: Option<SplashConfig>,
-    /// 可选的平台系统适配器（用于解析平台原生根目录与旧收据快捷方式状态）；未传入时回落到默认平台适配器。
     pub system: Option<Arc<dyn SystemAdapter>>,
 }
 
-/// 跨线程投递到 UI 线程的强类型事件队列项。
 #[derive(Debug, Clone)]
 enum WorkerMessage {
-    /// 实时进度上报。
     Progress(InstallProgress),
-    /// 执行完成或失败回执。
     Completed(WorkerCompletion),
-    /// 原生文件夹选择器返回的目录路径。
     FolderPicked(PathBuf),
-    /// 后台异步磁盘体积扫描结果（`None` 表示扫描失败）。
     UninstallBreakdownReady(Option<UninstallSizeBreakdown>),
-    /// 后台异步导出文件写入结果回执。
-    ExportFinished {
-        /// 写入是否成功。
-        success: bool,
-        /// `true` 表示日志导出，`false` 表示许可协议导出。
-        is_logs: bool,
-    },
+    ExportFinished { success: bool, is_logs: bool },
 }
 
-/// 将后台消息写入跨线程队列并在释放互斥锁后合并唤醒 UI 事件循环，避免持锁调用系统唤醒或引发事件风暴。
 fn enqueue_worker_message(
     queue: &Mutex<VecDeque<WorkerMessage>>,
     wake_pending: &AtomicBool,
@@ -362,58 +229,41 @@ fn enqueue_worker_message(
     }
 }
 
-/// `InstallerApp` 内部运行时状态（由 `unbound-app` 状态机托管）。
 pub struct InstallerState {
-    /// 无头向导状态机。
     vm: WizardViewModel,
-    /// 当前生效主题（Light Ivory / Dark Noir，随系统主题事件实时同步）。
     current_theme: ThemeKind,
-    /// 当前界面显示语言。
     language: Locale,
-    /// 标题栏语言切换下拉菜单状态。
     lang_menu: ContextMenuState,
-    /// 可选的内嵌应用 PNG 图标原始字节（用于左侧舞台徽章）。
     app_icon_png: Option<Vec<u8>>,
-    /// 当前活跃安装任务的协作式取消令牌。
     cancel_token: Option<CancellationToken>,
-    /// 后台任务是否正在运行。
     worker_running: bool,
-    /// 最近一次同步到文本框的安装目录字符串缓存。
     dir_input_cache: String,
-    /// 与 `run_installer_gui` 共享的最终进程退出码。
     shared_exit_code: Arc<Mutex<ExitCode>>,
-    /// 最近一次因进度更新触发重绘的时间戳（用于同阶段高频进度的帧重绘节流）。
     last_progress_paint_at: Option<Instant>,
-    /// 已调度的尾缘进度补刷定时器令牌（避免节流窗口内最后一条进度滞留未绘）。
     pending_progress_paint_timer: Option<TimerToken>,
 }
 
 impl InstallerState {
-    /// 返回只读向导视图模型引用（便于无头测试断言状态）。
     #[must_use]
     pub const fn view_model(&self) -> &WizardViewModel {
         &self.vm
     }
 
-    /// 返回当前生效的主题模式。
     #[must_use]
     pub const fn current_theme(&self) -> ThemeKind {
         self.current_theme
     }
 
-    /// 返回当前界面语言。
     #[must_use]
     pub const fn language(&self) -> Locale {
         self.language
     }
 
-    /// 切换当前界面语言，并同步更新 `unbound-ui` 框架全局语种。
     pub fn set_language(&mut self, language: Locale) {
         self.language = language;
         unbound_widgets::set_global_locale(language);
     }
 
-    /// 返回当前记录的退出码快照。
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         *self
@@ -422,7 +272,6 @@ impl InstallerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 更新共享进程退出码。
     fn set_exit_code(&self, code: ExitCode) {
         let mut guard = self
             .shared_exit_code
@@ -434,7 +283,6 @@ impl InstallerState {
 
 impl Drop for InstallerState {
     fn drop(&mut self) {
-        // 窗口异常关闭或状态机释放时，若后台安装线程仍在运行则主动触发取消信号。
         if self.worker_running
             && let Some(token) = &self.cancel_token
         {
@@ -443,47 +291,30 @@ impl Drop for InstallerState {
     }
 }
 
-/// 基于 Unbound-UI 的静谧剧场（Editorial Noir / Ivory）图形安装向导应用壳。
 #[derive(Clone)]
 pub struct InstallerApp {
-    /// 初始向导视图模型模板（在 `init` 中克隆移入状态）。
     initial_vm: WizardViewModel,
-    /// 初始界面语言（默认自动探测系统语言）。
     initial_language: Locale,
-    /// 后台安装执行器。
     worker: InstallWorkerFn,
-    /// 可选的作用域默认目录解析器。
     default_dir_resolver: Option<DefaultDirResolverFn>,
-    /// 可选的安装后启动回调。
     on_launch_app: Option<LaunchAppFn>,
-    /// 可选的卸载确认页后台异步体积扫描器。
     uninstall_size_scanner: Option<UninstallSizeScannerFn>,
-    /// 可选的 L2 向导扩展（覆写内置页或插入自定义步骤页）。
     extension: Option<Arc<dyn WizardExtension>>,
-    /// 缓存的应用图标资产句柄（首帧申请一次并跨帧复用，避免逐帧重建导致图片无法就绪）。
     cached_icon_asset: Option<AssetId>,
-    /// 预解码的应用 PNG 图标原始字节（`None` 表示尚未解码，将在 `init` 中兜底解码）。
     predecoded_icon_png: Option<Option<Vec<u8>>>,
-    /// 跨线程事件缓冲队列（由 `AppEventSender::send_custom` 唤醒排空）。
     queue: Arc<Mutex<VecDeque<WorkerMessage>>>,
-    /// 是否已有未消费的 `EVT_DRAIN_QUEUE` 唤醒事件在途（用于合并高频后台唤醒）。
     wake_pending: Arc<AtomicBool>,
-    /// 与外部启动入口共享的最终退出码。
     shared_exit_code: Arc<Mutex<ExitCode>>,
-    /// CompactPill 轻量反馈管理器（仅用于复制/导出成功或失败提示）。
     notice_manager: NoticeManager,
-    /// 递增通知 ID 计数器。
     next_notice_id: u64,
 }
 
 impl InstallerApp {
-    /// 根据启动配置构造向导应用实例，同时返回共享退出码句柄。
     #[must_use]
     pub fn new(config: GuiLaunchConfig) -> (Self, Arc<Mutex<ExitCode>>) {
         Self::new_with_language(config, detect_system_locale())
     }
 
-    /// 使用已探测的初始语言构造向导应用实例，避免与 `run_installer_gui` 重复探测系统语言。
     #[must_use]
     fn new_with_language(
         config: GuiLaunchConfig,
@@ -534,7 +365,6 @@ impl InstallerApp {
         (app, shared_exit_code)
     }
 
-    /// 直接基于已构造好的 [`WizardViewModel`] 创建向导应用（供视觉预览场景使用）。
     #[must_use]
     pub(crate) fn from_view_model(
         vm: WizardViewModel,
@@ -561,7 +391,6 @@ impl InstallerApp {
         (app, shared_exit_code)
     }
 
-    /// 推送一条轻量 CompactPill 反馈（复制/导出成功或失败）。
     fn push_compact_pill(&mut self, title: impl Into<String>, severity: NoticeSeverity) {
         let id = self.next_notice_id;
         self.next_notice_id = self.next_notice_id.saturating_add(1);
@@ -571,27 +400,23 @@ impl InstallerApp {
         let _ = self.notice_manager.push(entry);
     }
 
-    /// 注入已预解码的应用 PNG 图标原始字节，避免在 `init` 中重复 Base64 解码。
     #[must_use]
     fn with_predecoded_icon_png(mut self, icon_png: Option<Vec<u8>>) -> Self {
         self.predecoded_icon_png = Some(icon_png);
         self
     }
 
-    /// 返回当前已缓存的应用图标资产句柄（供无头测试验证资产未逐帧重复申请）。
     #[must_use]
     pub const fn cached_icon_asset(&self) -> Option<AssetId> {
         self.cached_icon_asset
     }
 
-    /// 指定初始界面语言（链式构造，便于无头测试固定语言断言）。
     #[must_use]
     pub const fn with_language(mut self, language: Locale) -> Self {
         self.initial_language = language;
         self
     }
 
-    /// 供无头测试或宿主直接向异步队列注入一条进度事件。
     pub fn enqueue_progress(&self, event: InstallProgress) {
         let mut guard = self
             .queue
@@ -600,7 +425,6 @@ impl InstallerApp {
         guard.push_back(WorkerMessage::Progress(event));
     }
 
-    /// 供无头测试或宿主直接向异步队列注入一条完成回执。
     pub fn enqueue_completion(&self, completion: WorkerCompletion) {
         let mut guard = self
             .queue
@@ -609,7 +433,6 @@ impl InstallerApp {
         guard.push_back(WorkerMessage::Completed(completion));
     }
 
-    /// 供无头测试或宿主直接向异步队列注入一条卸载体积扫描结果。
     pub fn enqueue_uninstall_breakdown(&self, breakdown: Option<UninstallSizeBreakdown>) {
         let mut guard = self
             .queue
@@ -618,7 +441,6 @@ impl InstallerApp {
         guard.push_back(WorkerMessage::UninstallBreakdownReady(breakdown));
     }
 
-    /// 若尚未启动卸载磁盘体积扫描且已配置扫描器，则在独立后台线程异步计算并回填卸载体积明细。
     fn start_uninstall_scan(&self, state: &mut InstallerState, ctx: &AppContext) {
         if state.vm.uninstall_breakdown().is_some()
             || state.vm.uninstall_scan_state() != UninstallScanState::Idle
@@ -648,7 +470,6 @@ impl InstallerApp {
         });
     }
 
-    /// 将当前清单的主题偏好与静谧剧场自定义调色板/样式表应用到 `AppContext`。
     fn apply_manifest_theme(manifest: &InstallerManifest, ctx: &mut AppContext) {
         match manifest.theme.mode {
             ThemePreference::System => {
@@ -676,12 +497,10 @@ impl InstallerApp {
         ctx.set_widget_style_defaults(build_editorial_style_defaults());
     }
 
-    /// 提取清单内嵌的应用 PNG 图标字节（零解压直接读取）。
     fn extract_manifest_icon_png(manifest: &InstallerManifest) -> Option<Vec<u8>> {
         manifest.theme.icon_png_bytes().ok().flatten()
     }
 
-    /// 启动后台安装执行线程并绑定跨线程进度/完成回传通道。
     fn start_worker(&self, state: &mut InstallerState, ctx: &mut AppContext) {
         if state.worker_running {
             return;
@@ -753,11 +572,6 @@ impl InstallerApp {
         });
     }
 
-    /// 排空跨线程事件队列并同步更新向导状态机，返回是否需要立即重绘。
-    ///
-    /// - 在锁外先复位唤醒合并标志，再以 `mem::take` O(1) 取出全部积压消息，最大化压缩锁持有时间；
-    /// - 连续的 `Progress` 事件合并为单次 `apply_progress_batch` 批量写入 `ConsoleBuffer`；
-    /// - 同阶段高频进度更新受 `PROGRESS_REDRAW_INTERVAL` 节流并挂接尾缘补刷定时器，阶段切换/100%/完成态则立即重绘。
     fn drain_queue(&mut self, state: &mut InstallerState, ctx: &mut AppContext) -> DirtyFlags {
         self.wake_pending.store(false, Ordering::Release);
         let mut messages = {
@@ -871,7 +685,6 @@ impl InstallerApp {
         DirtyFlags::NONE
     }
 
-    /// 解析切换安装作用域后的默认目录路径。
     fn resolve_scope_dir(&self, manifest: &InstallerManifest, scope: InstallScope) -> PathBuf {
         if let Some(resolver) = &self.default_dir_resolver {
             resolver(scope)
@@ -880,7 +693,6 @@ impl InstallerApp {
         }
     }
 
-    /// 根据当前语言返回指定页面的本地化标题。
     fn localized_page_title(page: WizardPage, s: &UiStrings) -> &'static str {
         match page {
             WizardPage::Welcome => s.page_welcome,
@@ -894,7 +706,6 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染欢迎页（零卡片包裹，以编辑感标题、极细分割线规格表与克制状态提示呈现）。
     fn view_welcome(
         state: &InstallerState,
         lang: Locale,
@@ -928,7 +739,6 @@ impl InstallerApp {
         root.min_width = Dim::px(0.0);
 
         ui.container(keys::CONTENT_CARD, root, |v| {
-            // 标题与可选自定义副标题块（避免与下方规格表的版本/发布者重复）。
             let mut intro = RawNodeDesc::container().column().gap(6.0);
             intro.width = Dim::percent(100.0);
             intro.min_width = Dim::px(0.0);
@@ -942,7 +752,6 @@ impl InstallerApp {
                 }
             });
 
-            // 极细 1px 水平分割线规格表（零圆角卡片堆叠）。
             let mut spec_table = RawNodeDesc::container().column().gap(0.0);
             spec_table.width = Dim::percent(100.0);
             spec_table.min_width = Dim::px(0.0);
@@ -1050,7 +859,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染维护模式选择页（版本对比 + 极细分割线行表 + 90px 等宽单色选中按钮）。
     fn view_maintenance(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -1181,7 +989,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染许可协议页（平直细线可滚动正文框 + 同意复选框）。
     fn view_license(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -1249,7 +1056,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染安装选项与树形组件勾选页（零嵌套卡片，以极细分割线划分作用域、路径与组件树）。
     fn view_options(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -1265,7 +1071,6 @@ impl InstallerApp {
         page_col.min_width = Dim::px(0.0);
         page_col.min_height = Dim::px(0.0);
         ui.container(1399, page_col, |outer| {
-            // 首屏固定顶部操作行：左侧提示 + 右侧低强调「恢复默认设置」按钮（BG-10 / D-08）。
             outer.row_between(1398, |top_bar| {
                 editorial_text(
                     top_bar,
@@ -1291,7 +1096,6 @@ impl InstallerApp {
                 opts_root.width = Dim::percent(100.0);
                 opts_root.min_width = Dim::px(0.0);
                 sv.container(1400, opts_root, |v| {
-                    // 1. 安装作用域与目录路径。
                     let mut dest_sec = RawNodeDesc::container().column().gap(10.0);
                     dest_sec.width = Dim::percent(100.0);
                     dest_sec.min_width = Dim::px(0.0);
@@ -1354,7 +1158,6 @@ impl InstallerApp {
                             .with_auto_validate(true);
                         sec.path_picker(keys::PATH_PICKER_INSTALL_DIR, picker_desc);
 
-                        // BG-15：切换作用域时保留了自定义目录，提供显式二选一确认。
                         if vm.pending_scope_conflict().is_some() {
                             let msg = s.fmt_scope_custom_dir_kept_message(
                                 vm.install_dir().display().to_string(),
@@ -1384,7 +1187,6 @@ impl InstallerApp {
                             });
                         }
 
-                        // BG-03：前置路径/权限/空间/进程校验结果与去重一键修复按钮。
                         if let Some(report) = vm.path_validation()
                             && !report.issues.is_empty()
                         {
@@ -1507,7 +1309,6 @@ impl InstallerApp {
                                         .with_disabled(vm.is_desktop_shortcut_locked()),
                                 );
                             }
-                            // BG-14：仅当清单声明了 path_entries 时展示 PATH 选项。
                             if vm.has_path_entries() {
                                 controlled_checkbox(
                                     opts,
@@ -1521,7 +1322,6 @@ impl InstallerApp {
 
                     editorial_hairline(v, 1409, colors.hairline);
 
-                    // 2. 树形组件勾选列表（根节点三态全选 + 展开/折叠 + 缩进子节点）。
                     let mut comp_sec = RawNodeDesc::container().column().gap(8.0);
                     comp_sec.width = Dim::percent(100.0);
                     comp_sec.min_width = Dim::px(0.0);
@@ -1604,7 +1404,6 @@ impl InstallerApp {
         });
     }
 
-    /// 递归渲染指定父节点下的组件勾选框树层（支持任意深度并带 `depth < 16` 防环保护）。
     fn render_component_tree_level(
         container: &mut ViewBuilder<'_>,
         vm: &WizardViewModel,
@@ -1663,7 +1462,6 @@ impl InstallerApp {
                 );
             });
 
-            // BG-12：展示组件说明与依赖提示。
             if comp
                 .description
                 .as_deref()
@@ -1722,7 +1520,6 @@ impl InstallerApp {
         }
     }
 
-    /// 渲染卸载确认页（极细分割线分类体积明细 + 危险提示条 + 预计释放总计）。
     fn view_uninstall_confirm(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -1779,7 +1576,6 @@ impl InstallerApp {
                 );
                 editorial_hairline(col, 1470, colors.hairline);
 
-                // BG-13：体积扫描失败时明确提示并提供重新扫描按钮（不伪装成 0 B）。
                 if vm.uninstall_scan_state() == UninstallScanState::Failed {
                     let mut fail_row = RawNodeDesc::container()
                         .row()
@@ -1807,7 +1603,6 @@ impl InstallerApp {
                     editorial_hairline(col, 1477, colors.hairline);
                 }
 
-                // 1. 软件本体（BG-02：上游 CheckBoxWithDescriptionDesc 恒勾选禁用卡片行）。
                 col.row_between(1453, |row| {
                     checkbox_with_description_card(
                         row,
@@ -1826,7 +1621,6 @@ impl InstallerApp {
                     editorial_text(row, 1455, &app_size_text, 12.5, 500, colors.ink_1, true);
                 });
 
-                // 2. 缓存文件（默认勾选，可取消）。
                 col.row_between(1457, |row| {
                     controlled_checkbox(
                         row,
@@ -1838,7 +1632,6 @@ impl InstallerApp {
                 });
                 editorial_text_wrapped(col, 1459, s.uninstall_cache_desc, 11.5, 400, colors.ink_3);
 
-                // 3. 用户数据（BG-08：上游 CheckBoxWithDescriptionDesc 勾选后切至 Danger 语义高亮）。
                 col.row_between(1460, |row| {
                     checkbox_with_description_card(
                         row,
@@ -1989,7 +1782,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染安装执行页（BG-05 双层进度 + 遥测指标 + BG-06/R2 单一持久化日志区）。
     fn view_installing(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -2024,7 +1816,6 @@ impl InstallerApp {
                         .with_label(vm.stage_label()),
                 );
 
-                // BG-05：阶段子进度条（引擎上报时显示）。
                 if let Some(sub_pct) = vm.stage_percent() {
                     hdr_box.progress(
                         1508,
@@ -2032,7 +1823,6 @@ impl InstallerApp {
                     );
                 }
 
-                // BG-05：字节比率、平滑速率、ETA 与已耗时等宽遥测行。
                 let mut metrics: Vec<String> = Vec::new();
                 if vm.total_bytes() > 0 {
                     metrics.push(s.fmt_progress_bytes_ratio(
@@ -2075,7 +1865,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染 BG-06 / R2 #1 单一持久化日志区（全量 ConsoleBuffer + 筛选 + 复制 + 导出 `.log`）。
     fn view_single_log_panel(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -2161,7 +1950,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染安装完成页（完成提示条 + BG-11 本地化非致命警告 + 结果规格行 + 启动复选框）。
     fn view_complete(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -2210,7 +1998,6 @@ impl InstallerApp {
                     colors,
                 );
 
-                // BG-11 & R2 #2 & D-06：保留并本地化引擎非致命警告；未匹配通用文案时内联附加原始正文。
                 if let Some(outcome) = vm.outcome()
                     && !outcome.warnings.is_empty()
                 {
@@ -2286,7 +2073,6 @@ impl InstallerApp {
         });
     }
 
-    /// 渲染错误与回滚状态页（R2 #2 全量本地化 + R2 #1 单一持久化日志区）。
     fn view_error(
         vm: &WizardViewModel,
         s: &UiStrings,
@@ -2334,12 +2120,10 @@ impl InstallerApp {
                 editorial_text_wrapped(col, 1702, rollback_note, 12.5, 400, colors.ink_2);
             }
 
-            // R2 #1 & BG-06：错误页直接复用同一持久化日志区（底栏抽屉已隐藏，杜绝双日志区）。
             Self::view_single_log_panel(vm, s, colors, col);
         });
     }
 
-    /// 渲染底部固定操作栏（顶部 1px 极细分割线 + 单色高对比主按钮）。
     fn view_footer(
         vm: &WizardViewModel,
         extension: Option<&dyn WizardExtension>,
@@ -2355,7 +2139,6 @@ impl InstallerApp {
         ui.container(1800, footer_wrap, |fw| {
             editorial_hairline(fw, 1809, colors.hairline);
 
-            // BG-01：主按钮禁用时紧邻操作栏内联展示具体原因。
             if let Some(reason) = vm.disabled_reason(s) {
                 editorial_text_wrapped(fw, 1808, &reason, 11.5, 500, colors.warn);
             }
@@ -2381,7 +2164,6 @@ impl InstallerApp {
                             );
                         }
                         WizardPage::Installing => {
-                            // BG-09 取消防连点 + R2 #1 与进度卡共享同一 vm.progress_percent() 数据源。
                             row.row_center(1810, 12.0, |left| {
                                 let cancel_label = if vm.is_cancelling() {
                                     s.btn_cancelling
@@ -2559,7 +2341,6 @@ impl Application for InstallerApp {
         let vm = self.initial_vm.clone();
         ctx.set_locale_enum(self.initial_language);
         Self::apply_manifest_theme(vm.manifest(), ctx);
-        // 默认禁止向业务下拉菜单注入「Inspect Element」，开发者仍可通过热键或设置 `UNBOUND_DEVTOOLS` 开启。
         let devtools_policy = if std::env::var_os("UNBOUND_DEVTOOLS").is_some() {
             DevToolsPolicy::Enabled
         } else {
@@ -2604,7 +2385,6 @@ impl Application for InstallerApp {
         event: AppEvent,
         ctx: &mut AppContext,
     ) -> EventOutcome {
-        // 检查标题栏语言菜单项激活事件。
         if let Some(idx) = ctx.take_context_menu_activated(keys::MENU_LANGUAGE) {
             if let Some(&lang) = Locale::ALL.as_slice().get(idx) {
                 state.set_language(lang);
@@ -2614,7 +2394,6 @@ impl Application for InstallerApp {
             return EventOutcome::new(DirtyFlags::PAINT);
         }
 
-        // 同步 Options 页路径选择器输入框文本变更到视图模型。
         if state.vm.active_custom_page().is_none()
             && state.vm.page() == WizardPage::Options
             && let Some(current_val) = ctx.path_picker_value(keys::PATH_PICKER_INSTALL_DIR)
@@ -2684,7 +2463,6 @@ impl Application for InstallerApp {
                     state.vm.set_cancel_dialog_open(false);
                     EventOutcome::new(DirtyFlags::PAINT)
                 } else if state.vm.wipe_data_dialog_open() {
-                    // BG-08：StrongModal，Esc 仅允许安全取消（不执行销毁）。
                     state.vm.set_wipe_data_dialog_open(false);
                     EventOutcome::new(DirtyFlags::PAINT)
                 } else if state.vm.page() == WizardPage::Installing && !state.vm.is_cancelling() {
@@ -2709,7 +2487,6 @@ impl Application for InstallerApp {
             vm.manifest().theme.accent_color.as_deref(),
         );
 
-        // 首帧为应用图标申请一次 GPU 资产句柄并跨帧复用，避免逐帧重建导致图片始终处于加载态。
         if self.cached_icon_asset.is_none()
             && let Some(png_bytes) = &state.app_icon_png
         {
@@ -2724,7 +2501,6 @@ impl Application for InstallerApp {
         };
         let ext_ref = self.extension.as_deref();
 
-        // 1. Variant B 壳层：顶部水平步骤条 + 居中宽裕内容区 + 底部折叠详情/日志抽屉 + 单源底栏。
         let mut root_shell = RawNodeDesc::container()
             .column()
             .fill_rgba(colors.window_bg);
@@ -2753,7 +2529,6 @@ impl Application for InstallerApp {
             InstallAction::Uninstall => s.flow_badge_uninstall,
         };
 
-        // 构造顶部水平 WizardStepsDesc 步骤列表（使用各流程真实语义步骤名，Installing 期锁定）。
         let planned = vm.planned_steps();
         let total = planned.len().max(1);
         let current_idx = vm.step_index().clamp(1, total);
@@ -2783,7 +2558,6 @@ impl Application for InstallerApp {
 
         view.container(10, root_shell, |shell| {
             shell.container(11, content_desc, |content| {
-                // 顶部：应用名 + 流程类型中性标签 + 页面标题。
                 content.row_between(keys::HEADER, |hdr| {
                     hdr.col_stretch(101, 4.0, |left| {
                         left.row_center(104, 8.0, |meta| {
@@ -2821,11 +2595,9 @@ impl Application for InstallerApp {
                     });
                 });
 
-                // Variant B 顶部水平步骤条。
                 content.wizard_steps(keys::WIZARD_STEPS, steps_desc);
                 editorial_hairline(content, 109, colors.hairline);
 
-                // 主内容区域（优先委托给 L2 扩展自定义页或内置页覆写）；强制 CLIP 杜绝与底栏抽屉重叠（D-01）。
                 let mut body_desc = RawNodeDesc::container()
                     .column()
                     .gap(12.0)
@@ -2862,7 +2634,6 @@ impl Application for InstallerApp {
                     }
                 });
 
-                // R2 #1 强制红线：Installing / Error 页已内联单一日志区，杜绝与底栏抽屉重复渲染！
                 if !matches!(vm.page(), WizardPage::Installing | WizardPage::Error) {
                     let drawer_title = s.fmt_drawer_toggle_label(vm.log_count());
                     let chevron = if vm.drawer_open() {
@@ -2924,12 +2695,10 @@ impl Application for InstallerApp {
                     }
                 }
 
-                // 底部固定操作栏（单屏唯一 Primary CTA + BG-01 内联禁用原因 + 单源进度摘要）。
                 Self::view_footer(vm, ext_ref, s, colors, content);
             });
         });
 
-        // BG-08 & D-07：高危卸载（清理用户数据）二次确认对话框（StrongModal + CancelSafe + Danger），列出受影响目录路径。
         if vm.wipe_data_dialog_open() {
             let data_size = vm.uninstall_breakdown().map_or_else(
                 || s.uninstall_size_unknown.to_owned(),
@@ -2973,7 +2742,6 @@ impl Application for InstallerApp {
             view.alert_dialog(dialog);
         }
 
-        // BG-09：安装过程中取消与回滚确认对话框。
         if vm.cancel_dialog_open() {
             let cancel = AlertDialogAction::new(keys::DIALOG_CANCEL_KEEP, s.dialog_cancel_continue);
             let confirm =
@@ -2990,14 +2758,12 @@ impl Application for InstallerApp {
             view.alert_dialog(dialog);
         }
 
-        // CompactPill 轻量反馈宿主（仅用于复制/导出提示）。
         let _ = view.notice_host(
             keys::NOTICE_HOST,
             &mut self.notice_manager,
             NoticeHostConfig::default(),
         );
 
-        // 2. 全窗透明覆盖标题栏（绝对定位浮于顶部，保留系统拖拽、最小化/最大化/关闭与右侧语言切换按钮）。
         let window_title = s.window_title(&vm.manifest().app.name);
         let caption_labels = WindowCaptionLabels::new()
             .minimize(s.caption_minimize)
@@ -3034,7 +2800,6 @@ impl Application for InstallerApp {
             bar_host.title_bar_custom(title_bar, slots);
         });
 
-        // 3. 语言切换下拉菜单浮层。
         let lang_items: Vec<MenuItem> = Locale::ALL
             .as_slice()
             .iter()
@@ -3049,7 +2814,6 @@ impl Application for InstallerApp {
 }
 
 impl InstallerApp {
-    /// 处理向导内所有按钮与复选框点击事件。
     fn handle_click(
         &mut self,
         node: u64,
@@ -3106,7 +2870,6 @@ impl InstallerApp {
                 {
                     return EventOutcome::new(DirtyFlags::NONE);
                 }
-                // BG-08：卸载确认页勾选了清理用户数据时，弹出 StrongModal 高危二次确认对话框。
                 if state.vm.active_custom_page().is_none()
                     && state.vm.page() == WizardPage::UninstallConfirm
                     && state.vm.remove_data()
@@ -3132,7 +2895,6 @@ impl InstallerApp {
             }
             keys::BTN_CANCEL => {
                 if state.vm.page() == WizardPage::Installing {
-                    // BG-09：防连点 + 弹出取消与回滚确认对话框。
                     if state.vm.is_cancelling() {
                         return EventOutcome::new(DirtyFlags::NONE);
                     }
@@ -3464,7 +3226,6 @@ impl InstallerApp {
     }
 }
 
-/// 发射 1px 全宽极细水平分割线。
 fn editorial_hairline(ui: &mut ViewBuilder<'_>, key: u64, color: [u8; 4]) {
     let mut line = RawNodeDesc::container()
         .width(Dim::percent(100.0))
@@ -3474,7 +3235,6 @@ fn editorial_hairline(ui: &mut ViewBuilder<'_>, key: u64, color: [u8; 4]) {
     ui.container(key, line, |_| {});
 }
 
-/// 发射静谧剧场单行规格表条目（左标签 + 右等宽/正文值 + 底部 1px 分割线）。
 #[allow(clippy::too_many_arguments)]
 fn editorial_spec_row(
     ui: &mut ViewBuilder<'_>,
@@ -3501,7 +3261,6 @@ fn editorial_spec_row(
     editorial_hairline(ui, base_key + 3, hairline);
 }
 
-/// 发射极简左侧 2px 强调竖条提示带（替代厚重 Fluent Alert 弹窗感）。
 fn editorial_notice(
     ui: &mut ViewBuilder<'_>,
     key: u64,
@@ -3541,7 +3300,6 @@ fn editorial_notice(
     });
 }
 
-/// 发射单行编辑感文本。
 fn editorial_text(
     ui: &mut ViewBuilder<'_>,
     key: u64,
@@ -3559,7 +3317,6 @@ fn editorial_text(
     ui.rich_text_line(key, desc);
 }
 
-/// 发射自动换行编辑感文本。
 fn editorial_text_wrapped(
     ui: &mut ViewBuilder<'_>,
     key: u64,
@@ -3576,7 +3333,6 @@ fn editorial_text_wrapped(
     ui.rich_text_line(key, desc);
 }
 
-/// 受控复选框包装器：每帧以外部 [`CheckboxDesc::state`] 同步内部状态，避免与视图模型不同步。
 #[derive(Clone, Debug)]
 struct ControlledCheckboxWidget(CheckboxDesc);
 
@@ -3618,14 +3374,12 @@ impl UiWidget for ControlledCheckboxWidget {
     }
 }
 
-/// 发射完全受控的复选框（直接按每帧 `CheckboxDesc::state` 渲染，避免内部缓存状态与视图模型不同步）。
 fn controlled_checkbox(ui: &mut ViewBuilder<'_>, key: u64, desc: CheckboxDesc) {
     let mut layout = RawNodeDesc::container();
     layout.flex_shrink = 0.0;
     ui.add_with_layout(key, layout, ControlledCheckboxWidget(desc));
 }
 
-/// 发射带说明文本的复合复选框卡片（占满同行剩余宽度并与右侧体积列对齐）。
 fn checkbox_with_description_card(
     ui: &mut ViewBuilder<'_>,
     key: u64,
@@ -3638,7 +3392,6 @@ fn checkbox_with_description_card(
     ui.add_with_layout(key, layout, desc);
 }
 
-/// 包装标准 [`ButtonDesc`] 以在无 `ButtonDesc::disabled` 字段时真实禁用点击与渲染禁用态（BG-01 / BG-09）。
 #[derive(Clone, Debug)]
 struct DisabledAwareButton {
     inner: ButtonDesc,
@@ -3691,7 +3444,6 @@ impl UiWidget for DisabledAwareButton {
     }
 }
 
-/// 渲染支持真实禁用态的标准按钮（与 `unbound-app::dialogs::DisabledAwareWidget` 同构）。
 fn wizard_button(ui: &mut ViewBuilder<'_>, key: u64, desc: ButtonDesc, disabled: bool) {
     let mut layout = RawNodeDesc::container();
     layout.flex_shrink = 0.0;
@@ -3705,7 +3457,6 @@ fn wizard_button(ui: &mut ViewBuilder<'_>, key: u64, desc: ButtonDesc, disabled:
     );
 }
 
-/// 将应用展示名清洗为安全的单级目录名片段（用于自动补全安装路径）。
 fn sanitize_app_folder_name(app_name: &str) -> String {
     let cleaned: String = app_name
         .chars()
@@ -3722,7 +3473,6 @@ fn sanitize_app_folder_name(app_name: &str) -> String {
     }
 }
 
-/// 解析 `#RRGGBB` 十六进制强调色字符串为 `unbound_math::Color`。
 #[must_use]
 pub fn parse_hex_accent(hex: &str) -> Option<Color> {
     let raw = hex.strip_prefix('#')?;
@@ -3735,12 +3485,7 @@ pub fn parse_hex_accent(hex: &str) -> Option<Color> {
     Some(Color::from_srgb8(r, g, b, 255))
 }
 
-/// 启动静谧剧场（Editorial Noir / Ivory）图形安装向导窗口并阻塞直到用户关闭窗口，返回标准化退出码。
-///
-/// 通过 `unbound-app` 单窗口运行器启动，自动启用自定义应用图标；默认禁用启动画面以零延迟直出首帧，
-/// 仅在显式配置 `config.splash` 时启用。
 pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
-    // 启用进程内标准输出与日志捕获，使无控制台 GUI 安装器可通过 F12 DevTools Console 查看完整诊断日志。
     let _ = install_console_capture(ConsoleCaptureConfig::default());
 
     let lang = detect_system_locale();
@@ -3790,7 +3535,6 @@ pub fn run_installer_gui(config: GuiLaunchConfig) -> Result<ExitCode> {
     Ok(code)
 }
 
-/// 在堆上构造并按需绑定应用图标的桌面窗口运行器，避免调试构建单函数栈帧过大。
 fn create_runner_with_icon(
     app: InstallerApp,
     window_config: &WindowConfig,
@@ -3808,7 +3552,6 @@ fn create_runner_with_icon(
     })
 }
 
-/// 按需挂载启动画面控制器并运行桌面窗口事件循环。
 fn run_window_with_splash(
     win: PlatformWindow,
     runner: Box<WindowedRunner<InstallerApp>>,
@@ -3846,7 +3589,6 @@ mod tests {
 
     use super::*;
 
-    /// 构造测试用清单。
     fn test_manifest(with_license: bool, theme: ThemeSpec) -> InstallerManifest {
         InstallerManifest {
             schema_version: unbound_installer_core::CURRENT_SCHEMA_VERSION,
@@ -3904,7 +3646,6 @@ mod tests {
         }
     }
 
-    /// 构造测试用默认 `GuiLaunchConfig`。
     fn test_config(manifest: InstallerManifest, worker: InstallWorkerFn) -> GuiLaunchConfig {
         GuiLaunchConfig {
             manifest,
@@ -3922,12 +3663,10 @@ mod tests {
         }
     }
 
-    /// 构造在无头测试中不会真实执行磁盘 IO 的空操作安装执行器。
     fn noop_worker() -> InstallWorkerFn {
         Arc::new(|_req, _sink, _cancel, _done| {})
     }
 
-    /// 在无头测试中点击指定节点键的中心坐标并推进一帧。
     fn click_widget(harness: &mut HeadlessTestHarness<InstallerApp>, key: u64) {
         let rect = harness
             .runtime()
@@ -3943,7 +3682,6 @@ mod tests {
         let _ = harness.step_frame(1.0 / 60.0);
     }
 
-    /// 获取无头测试中指定节点键的当前布局宽度（逻辑像素）。
     fn widget_width(harness: &HeadlessTestHarness<InstallerApp>, key: u64) -> f32 {
         harness
             .runtime()
@@ -3952,7 +3690,6 @@ mod tests {
             .width()
     }
 
-    /// 构造测试用既有安装收据（用于触发维护模式页面）。
     fn test_receipt(version: &str) -> InstallReceipt {
         InstallReceipt {
             schema_version: unbound_installer_core::CURRENT_SCHEMA_VERSION,
@@ -4005,7 +3742,6 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         harness.runtime_mut().enable_debug_sanitizers(true);
 
-        // 首帧渲染并确认在 Welcome 页。
         let report = harness.step_frame(1.0 / 60.0);
         assert!(report.primitives > 0);
         assert_eq!(
@@ -4013,21 +3749,18 @@ mod tests {
             WizardPage::Welcome
         );
 
-        // 点击 Next 进入 License 页。
         click_widget(&mut harness, keys::BTN_NEXT);
         assert_eq!(
             harness.runtime().state().view_model().page(),
             WizardPage::License
         );
 
-        // 未勾选协议时点击 Next 保持在 License 页。
         click_widget(&mut harness, keys::BTN_NEXT);
         assert_eq!(
             harness.runtime().state().view_model().page(),
             WizardPage::License
         );
 
-        // 勾选许可协议并进入 Options 页。
         click_widget(&mut harness, keys::CHECK_LICENSE);
         assert!(harness.runtime().state().view_model().license_accepted());
         click_widget(&mut harness, keys::BTN_NEXT);
@@ -4036,7 +3769,6 @@ mod tests {
             WizardPage::Options
         );
 
-        // 在 Options 页点击树形根节点复选框：一键全选所有组件。
         assert!(
             !harness
                 .runtime()
@@ -4060,7 +3792,6 @@ mod tests {
                 .are_all_components_selected()
         );
 
-        // 再次点击根节点复选框：仅保留必选组件 core。
         click_widget(&mut harness, keys::TREE_CHECK_ALL);
         assert!(
             harness
@@ -4098,7 +3829,6 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        // 双击 uninstall 启动直接进入 UninstallConfirm 页：默认勾选缓存、不勾选用户数据。
         assert_eq!(
             harness.runtime().state().view_model().page(),
             WizardPage::UninstallConfirm
@@ -4106,7 +3836,6 @@ mod tests {
         assert!(harness.runtime().state().view_model().remove_cache());
         assert!(!harness.runtime().state().view_model().remove_data());
 
-        // BG-02：软件本体为恒勾选禁用态 CheckBoxWithDescriptionDesc，正常参与布局但点击不产生副作用。
         assert!(
             harness
                 .runtime()
@@ -4120,12 +3849,10 @@ mod tests {
             WizardPage::UninstallConfirm
         );
 
-        // 切换缓存与数据复选框（BG-08 使用 CheckBoxWithDescriptionDesc，勾选后切至 Danger 语义）。
         click_widget(&mut harness, keys::CHECK_REMOVE_CACHE);
         click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
         assert!(!harness.runtime().state().view_model().remove_cache());
         assert!(harness.runtime().state().view_model().remove_data());
-        // BG-08 勾选后仍保持可点击切换回未勾选安全态。
         click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
         assert!(!harness.runtime().state().view_model().remove_data());
         click_widget(&mut harness, keys::CHECK_REMOVE_DATA);
@@ -4176,8 +3903,8 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::BTN_NEXT);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -4238,10 +3965,9 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::BTN_NEXT);
 
-        // Windows 调试构建下并发跑测时 panic 栈展开耗时可能超过 500ms，使用墙钟超时避免假失败。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             let _ = harness.runtime_mut().dispatch(AppEvent::Custom {
@@ -4305,8 +4031,8 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
 
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::BTN_NEXT);
 
         let token = started_rx
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -4330,12 +4056,10 @@ mod tests {
 
         assert_eq!(harness.runtime().state().language(), Locale::EnUs);
 
-        // 点击标题栏语言地球按钮弹出菜单。
         click_widget(&mut harness, keys::BTN_LANGUAGE);
         let _ = harness.step_frame(1.0 / 60.0);
         assert!(harness.runtime().state().lang_menu.is_open());
 
-        // 通过上下文菜单激活第 1 项（简体中文）并验证菜单关闭。
         let _ = harness.runtime_mut().dispatch(AppEvent::ContextMenuAction {
             menu: keys::MENU_LANGUAGE,
             path: vec![1],
@@ -4344,7 +4068,6 @@ mod tests {
         assert_eq!(harness.runtime().state().language(), Locale::ZhCn);
         assert!(!harness.runtime().state().lang_menu.is_open());
 
-        // 再次打开后通过 OverlayDismissed 关闭。
         click_widget(&mut harness, keys::BTN_LANGUAGE);
         let _ = harness.step_frame(1.0 / 60.0);
         assert!(harness.runtime().state().lang_menu.is_open());
@@ -4358,7 +4081,6 @@ mod tests {
 
     #[test]
     fn embedded_icon_asset_id_is_cached_across_frames() {
-        // 最小合法 1x1 PNG 数据（Base64）。
         let mut manifest = test_manifest(false, ThemeSpec::default());
         manifest.theme.icon_png_base64 = Some(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -4374,7 +4096,6 @@ mod tests {
             .cached_icon_asset()
             .expect("icon asset must be requested once on first frame");
 
-        // 连续多帧渲染后 AssetId 必须保持稳定（绝不逐帧重新申请）。
         let _ = harness.step_frame(1.0 / 60.0);
         let _ = harness.step_frame(1.0 / 60.0);
         let later_id = harness
@@ -4460,7 +4181,6 @@ mod tests {
             WizardPage::Welcome
         );
 
-        // 从 Welcome 点击 Next 进入自定义页 "activation"。
         click_widget(&mut harness, keys::BTN_NEXT);
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(
@@ -4469,7 +4189,6 @@ mod tests {
         );
         assert!(custom_page_rendered.load(Ordering::SeqCst));
 
-        // 守卫未放行时点击 Next 保持在自定义页。
         click_widget(&mut harness, keys::BTN_NEXT);
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(
@@ -4477,7 +4196,6 @@ mod tests {
             Some("activation")
         );
 
-        // 放行后请求重建并刷新一帧使真实禁用态解除，再点击 Next 进入 Options。
         allow_next.store(true, Ordering::SeqCst);
         harness.runtime_mut().request_full_rebuild();
         let _ = harness.step_frame(1.0 / 60.0);
@@ -4492,7 +4210,6 @@ mod tests {
             WizardPage::Options
         );
 
-        // 点击 Back 退回自定义页 "activation"。
         click_widget(&mut harness, keys::BTN_BACK);
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(
@@ -4519,7 +4236,6 @@ mod tests {
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         harness.runtime_mut().enable_debug_sanitizers(true);
 
-        // 首帧渲染确认位于 Welcome 页，随后点击 Next 进入 Maintenance 页（默认选中 Repair）。
         let _ = harness.step_frame(1.0 / 60.0);
         assert_eq!(
             harness.runtime().state().view_model().page(),
@@ -4535,7 +4251,6 @@ mod tests {
             InstallAction::Repair
         );
 
-        // 验证 ADR-0142 设置卡片右侧槽位最小宽契约：Select / Selected 按钮均对齐 90px 最小宽。
         let all_keys = [
             keys::MAINT_REPAIR,
             keys::MAINT_MODIFY,
@@ -4549,7 +4264,6 @@ mod tests {
             );
         }
 
-        // 依次通过真实指针点击切换 Modify -> Uninstall -> Repair，验证状态切换且按钮保持零抖动等宽对齐。
         let transitions = [
             (keys::MAINT_MODIFY, InstallAction::Modify),
             (keys::MAINT_UNINSTALL, InstallAction::Uninstall),
@@ -4624,7 +4338,6 @@ mod tests {
         );
         let _ = harness.step_frame(1.0 / 60.0);
 
-        // Welcome -> License -> Options
         click_widget(&mut harness, keys::BTN_NEXT);
         click_widget(&mut harness, keys::CHECK_LICENSE);
         click_widget(&mut harness, keys::BTN_NEXT);
@@ -4784,7 +4497,6 @@ mod tests {
             );
             let _ = harness.step_frame(1.0 / 60.0);
 
-            // Welcome -> Options（无许可页）。
             click_widget(&mut harness, keys::BTN_NEXT);
             assert_eq!(
                 harness.runtime().state().view_model().page(),
@@ -4804,7 +4516,6 @@ mod tests {
                 .widget_rect(keys::CHECK_PATH)
                 .expect("path checkbox rect");
 
-            // 垂直堆叠顺序与左对齐校验。
             assert!(
                 desktop_rect.min().y > start_rect.max().y,
                 "{lang:?}: desktop checkbox should be below start menu checkbox: {start_rect:?} vs {desktop_rect:?}"
@@ -4819,7 +4530,6 @@ mod tests {
                 "{lang:?}: vertical option checkboxes should share left edge: start={start_rect:?}, desktop={desktop_rect:?}, path={path_rect:?}"
             );
 
-            // Spacious 8px 垂直间距校验。
             let gap_first = desktop_rect.min().y - start_rect.max().y;
             let gap_second = path_rect.min().y - desktop_rect.max().y;
             assert!(
@@ -4827,7 +4537,6 @@ mod tests {
                 "{lang:?}: expected 8px vertical spacing, got gap1={gap_first}, gap2={gap_second}"
             );
 
-            // 最小窗口宽度下六语种均不水平溢出窗口右边界。
             let max_x = MIN_WINDOW_WIDTH as f32;
             for (name, rect) in [
                 ("start_menu", start_rect),
@@ -4848,7 +4557,6 @@ mod tests {
 
         let mut manifest = test_manifest(false, ThemeSpec::default());
         manifest.shortcuts = vec![
-            // 开始菜单：必选 + 可选混合，允许用户点击切换以控制可选条目。
             ShortcutSpec {
                 name: "Demo Required".to_owned(),
                 target: "demo.exe".to_owned(),
@@ -4883,7 +4591,6 @@ mod tests {
                 default_enabled: true,
                 optional: true,
             },
-            // 桌面：全必选，强制勾选且禁用不可取消。
             ShortcutSpec {
                 name: "Demo Desktop".to_owned(),
                 target: "demo.exe".to_owned(),
@@ -4924,7 +4631,6 @@ mod tests {
         assert!(!vm.is_start_menu_shortcut_locked());
         assert!(vm.create_start_menu_shortcuts());
 
-        // 点击全必选桌面复选框应被禁用拦截，维持勾选态。
         click_widget(&mut harness, keys::CHECK_DESKTOP_SHORTCUTS);
         assert!(
             harness
@@ -4934,7 +4640,6 @@ mod tests {
                 .create_desktop_shortcuts()
         );
 
-        // 点击混合开始菜单复选框可正常取消与恢复。
         click_widget(&mut harness, keys::CHECK_START_MENU_SHORTCUTS);
         assert!(
             !harness
@@ -4957,7 +4662,6 @@ mod tests {
     fn headless_complete_page_finish_respects_launch_checkbox_state() {
         let expected_dir = PathBuf::from("/opt/unbound-wizard-launch");
 
-        // 1. 默认勾选状态下点击 BTN_FINISH 应触发 on_launch_app 并传入正确安装目录。
         let launched_checked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
         let launched_checked_cb = Arc::clone(&launched_checked);
         let dir_for_worker = expected_dir.clone();
@@ -4992,8 +4696,8 @@ mod tests {
             DEFAULT_WINDOW_HEIGHT,
         );
         let _ = harness.step_frame(1.0 / 60.0);
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::BTN_NEXT);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -5021,7 +4725,6 @@ mod tests {
             vec![expected_dir.clone()]
         );
 
-        // 2. 取消勾选后点击 BTN_FINISH 不应触发 on_launch_app 回调。
         let launched_unchecked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
         let launched_unchecked_cb = Arc::clone(&launched_unchecked);
         let dir_for_worker2 = expected_dir.clone();
@@ -5056,8 +4759,8 @@ mod tests {
             DEFAULT_WINDOW_HEIGHT,
         );
         let _ = harness2.step_frame(1.0 / 60.0);
-        click_widget(&mut harness2, keys::BTN_NEXT); // Options
-        click_widget(&mut harness2, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness2, keys::BTN_NEXT);
+        click_widget(&mut harness2, keys::BTN_NEXT);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -5141,7 +4844,6 @@ mod tests {
                 "drawer toggle must sit below workspace body: body={body_rect:?}, drawer={drawer_rect:?}"
             );
 
-            // 沿 Welcome -> License -> Options 步进并验证调试洁净检查全程零告警。
             click_widget(&mut harness, keys::BTN_NEXT);
             click_widget(&mut harness, keys::CHECK_LICENSE);
             click_widget(&mut harness, keys::BTN_NEXT);
@@ -5215,10 +4917,9 @@ mod tests {
         let mut harness =
             HeadlessTestHarness::new(app, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
         let _ = harness.step_frame(1.0 / 60.0);
-        click_widget(&mut harness, keys::BTN_NEXT); // Options
-        click_widget(&mut harness, keys::BTN_NEXT); // Installing
+        click_widget(&mut harness, keys::BTN_NEXT);
+        click_widget(&mut harness, keys::BTN_NEXT);
 
-        // 1. 首批进入 Extracting 阶段：发生阶段切换，应立即触发 PAINT 并重置唤醒标志。
         wake_handle.store(true, Ordering::Release);
         {
             let mut guard = queue_handle
@@ -5244,7 +4945,6 @@ mod tests {
             "drain_queue must reset wake_pending"
         );
 
-        // 2. 紧接着在同一帧节流窗口内注入 120 条同阶段进度：视图模型须全部入账，但重绘被节流并挂接尾缘定时器。
         {
             let mut guard = queue_handle
                 .lock()
@@ -5280,7 +4980,6 @@ mod tests {
             "throttled progress must arm a trailing paint timer"
         );
 
-        // 3. 阶段切换（CreatingShortcuts）应绕过节流窗口并立即触发 PAINT。
         {
             let mut guard = queue_handle
                 .lock()

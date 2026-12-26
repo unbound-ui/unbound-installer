@@ -1,6 +1,3 @@
-//! 全链路端到端集成测试：覆盖 UPKG 打包、自包含运行时静默安装、升级、修复、卸载、
-//! 篡改拦截、演练模式与进度日志写出。
-
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -18,16 +15,12 @@ use unbound_installer::pack::{UpkgPacker, UpkgReader};
 use unbound_installer::run_with_adapter;
 use unbound_installer::win::MockSystemAdapter;
 
-/// 跨平台混合系统适配器：文件与目录操作落盘至真实临时文件系统（匹配 `UpkgPayloadSource`），
-/// 注册表、ARP、PATH、快捷方式与文件关联委托给内存态 `MockSystemAdapter`，
-/// 保证在 Linux 与 Windows CI 环境下均可精准断言且零污染宿主系统。
 struct FsBackedMockAdapter {
     mock: MockSystemAdapter,
     current_exe: PathBuf,
 }
 
 impl FsBackedMockAdapter {
-    /// 使用指定当前可执行文件路径构造混合适配器。
     fn new(current_exe: PathBuf) -> Self {
         Self {
             mock: MockSystemAdapter::new(),
@@ -35,7 +28,6 @@ impl FsBackedMockAdapter {
         }
     }
 
-    /// 获取底层 `MockSystemAdapter` 引用以便断言系统注册状态。
     fn mock(&self) -> &MockSystemAdapter {
         &self.mock
     }
@@ -264,7 +256,6 @@ impl SystemAdapter for FsBackedMockAdapter {
     }
 }
 
-/// 构造包含多组件、快捷方式、PATH、注册表与文件关联的测试清单。
 fn build_e2e_manifest(version: &str) -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -391,7 +382,6 @@ fn build_e2e_manifest(version: &str) -> InstallerManifest {
     }
 }
 
-/// 准备载荷源目录并打包为单文件 `UPKG` 安装包。
 fn build_package(tmp_root: &Path, version: &str, out_name: &str) -> PathBuf {
     let source_dir = tmp_root.join(format!("payload-{version}"));
     fs::create_dir_all(source_dir.join("core/bin")).expect("create core/bin");
@@ -443,7 +433,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
     let adapter = Arc::new(FsBackedMockAdapter::new(stub_exe));
     let sys: Arc<dyn SystemAdapter> = adapter.clone();
 
-    // 1. 静默安装 v1.0.0。
     let install_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),
@@ -455,7 +444,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
         ExitCode::Success
     );
 
-    // 校验文件、收据、ARP、快捷方式、PATH、注册表与文件关联全部就绪。
     assert_eq!(
         fs::read_to_string(install_dir.join("bin/e2e.exe")).expect("read v1 exe"),
         "e2e-binary-1.0.0"
@@ -496,7 +484,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
         Some(RegistryValue::String("1.0.0".to_owned()))
     );
 
-    // 2. 静默升级至 v2.0.0。
     let upgrade_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),
@@ -535,7 +522,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
         Some(RegistryValue::String("2.0.0".to_owned()))
     );
 
-    // 3. 破坏已安装文件并删除其中一个文件，通过 --silent --repair 自动修复。
     fs::write(install_dir.join("bin/e2e.exe"), b"CORRUPTED-DATA").expect("corrupt exe");
     fs::remove_file(install_dir.join("config.toml")).expect("delete config");
 
@@ -560,7 +546,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
         "version = \"2.0.0\"\n"
     );
 
-    // 4. 静默卸载（不传 --package，验证纯收据回退卸载路径）。
     let uninstall_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),
@@ -572,7 +557,6 @@ fn e2e_pack_install_upgrade_repair_uninstall_cycle() {
         ExitCode::Success
     );
 
-    // 断言所有已安装文件、收据与系统配置全部清理干净。
     assert!(!install_dir.join("bin/e2e.exe").exists());
     assert!(!install_dir.join("bin/e2e-cli.exe").exists());
     assert!(!install_dir.join("config.toml").exists());
@@ -604,7 +588,6 @@ fn e2e_tampered_package_fails_with_integrity_exit_code() {
     let pkg = build_package(tmp.path(), "1.0.0", "tampered.exe");
     let install_dir = tmp.path().join("target-tampered");
 
-    // 翻转载荷区首字节，触发 SHA-256 校验失败。
     let payload_offset = UpkgReader::open(&pkg)
         .expect("open pkg")
         .layout()
@@ -830,7 +813,6 @@ fn e2e_pure_stub_artifacts_maintenance_and_self_elevation() {
 
     let runtime = InstallerRuntime::default();
 
-    // 1. 纯 Stub 无载荷直接执行 artifacts query --json，准确探测缺失产物与提权需求。
     let query_args =
         RuntimeCliArgs::parse_args(["artifacts", "query", "--json"]).expect("parse query");
     let mut empty_in = Cursor::new(Vec::<u8>::new());
@@ -852,7 +834,6 @@ fn e2e_pure_stub_artifacts_maintenance_and_self_elevation() {
             .all(|item| item.state == ArtifactState::Missing)
     );
 
-    // 2. 通过 --plan-file / --result-file 执行 PerMachine 自提权，完整应用两类产物变更。
     let plan_path = PathBuf::from("C:/Temp/e2e-artifacts/plan.json");
     let result_path = PathBuf::from("C:/Temp/e2e-artifacts/result.json");
     let plan = ArtifactsApplyPlan {
@@ -921,7 +902,6 @@ fn e2e_pure_stub_artifacts_maintenance_and_self_elevation() {
     assert_eq!(mock.shortcuts().len(), 1);
     assert_eq!(mock.path_entries(InstallScope::PerMachine).len(), 1);
 
-    // 3. 提权取消（UAC 拒绝）同步写回 --result-file 并返回 ExitCode::Cancelled。
     mock.inject_elevation_cancelled();
     let mut cancel_out = Vec::<u8>::new();
     let cancel_code = runtime
@@ -933,7 +913,6 @@ fn e2e_pure_stub_artifacts_maintenance_and_self_elevation() {
             .expect("parse cancel result JSON");
     assert_eq!(cancel_result.status, ApplyOverallStatus::ElevationCancelled);
 
-    // 4. 重解析点父目录拦截：将父目录标记为 symlink 后必须直接拒绝。
     let symlink_dir = PathBuf::from("C:/Temp/e2e-symlink-dir");
     let symlink_result = symlink_dir.join("result.json");
     mock.add_symlink(&symlink_dir);
@@ -975,7 +954,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
     let sys: Arc<dyn SystemAdapter> = adapter.clone();
     let runtime = InstallerRuntime::default();
 
-    // 1. 静默安装 v1.0.0，建立完整双快捷方式、PATH、文件关联与收据快照。
     let install_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),
@@ -988,7 +966,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
     );
     assert_eq!(adapter.mock().shortcuts().len(), 2);
 
-    // 2. 模拟用户手动删除桌面快捷方式，通过纯 Stub `artifacts query --json` 识别 `missing` 且不泄露原始注册表项。
     let desktop_path = adapter
         .mock()
         .shortcuts()
@@ -1039,7 +1016,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
         ArtifactState::Present
     );
 
-    // 3. 通过纯 Stub `artifacts apply`（stdin/stdout 通道）重建桌面快捷方式并核验收据同步。
     let apply_args = RuntimeCliArgs::parse_args(["artifacts", "apply", "--dir", &dir_str])
         .expect("parse artifacts apply");
     let enable_plan = ArtifactsApplyPlan {
@@ -1065,7 +1041,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
     assert_eq!(enable_res.results[0].new_state, ArtifactState::Present);
     assert_eq!(adapter.mock().shortcuts().len(), 2);
 
-    // 4. 通过纯 Stub `artifacts apply` 禁用桌面快捷方式，校验删除与收据 `shortcuts`/`shortcut_locations_offered` 同步。
     let disable_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![ArtifactOperation {
@@ -1100,7 +1075,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
         "shortcut_locations_offered must retain Desktop after maintenance disable"
     );
 
-    // 5. 执行静默升级至 v2.0.0（不传显式快捷方式开关），断言已禁用的桌面快捷方式绝不复活。
     let upgrade_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),
@@ -1130,7 +1104,6 @@ fn e2e_maintenance_disable_prevents_upgrade_resurrection_and_cleans_on_uninstall
         "only start menu shortcut should remain after upgrade"
     );
 
-    // 6. 执行纯收据静默卸载，验证文件、剩余快捷方式、PATH、文件关联、注册表与 ARP 完整清理。
     let uninstall_args = RuntimeCliArgs {
         silent: true,
         dir: Some(install_dir.clone()),

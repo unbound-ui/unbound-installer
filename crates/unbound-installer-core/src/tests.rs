@@ -1,5 +1,3 @@
-//! `unbound-installer-core` 全面单元测试集，使用纯内存 StubSystem 与 StubPayload 验证全部事务与边界场景。
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,7 +29,6 @@ use crate::traits::{
 };
 use crate::vars::{VarContext, expand_path, expand_template};
 
-/// 内存系统适配器状态，用于在无 Windows API 环境下完整模拟操作系统副作用。
 #[derive(Debug, Default)]
 struct StubSystemState {
     env: HashMap<String, String>,
@@ -60,13 +57,11 @@ struct StubSystemState {
     fail_on_hook_program: Option<String>,
 }
 
-/// 线程安全的内存 SystemAdapter 替身实现。
 struct StubSystem {
     state: Mutex<StubSystemState>,
 }
 
 impl StubSystem {
-    /// 创建一个带有默认 Windows 风格环境变量与充足磁盘空间的内存系统替身。
     fn new() -> Self {
         let mut env = HashMap::new();
         env.insert(
@@ -105,7 +100,6 @@ impl StubSystem {
         }
     }
 
-    /// 辅助方法：修改内部状态。
     fn with_state<R>(&self, f: impl FnOnce(&mut StubSystemState) -> R) -> R {
         let mut guard = self
             .state
@@ -114,7 +108,6 @@ impl StubSystem {
         f(&mut guard)
     }
 
-    /// 辅助方法：标记指定路径为符号链接或 Windows Junction。
     fn add_symlink(&self, path: impl Into<PathBuf>) {
         self.with_state(|s| {
             s.symlinks.insert(path.into());
@@ -571,7 +564,6 @@ impl SystemAdapter for StubSystem {
     }
 }
 
-/// 内存载荷源替身，按组件前缀将预置虚拟文件写入 StubSystem。
 struct StubPayload<'a> {
     sys: &'a StubSystem,
     manifest: InstallerManifest,
@@ -582,7 +574,6 @@ struct StubPayload<'a> {
 }
 
 impl<'a> StubPayload<'a> {
-    /// 创建一个默认包含 core、cli 与 docs 三个组件载荷的测试载荷源。
     fn new(sys: &'a StubSystem, manifest: InstallerManifest, version_tag: &str) -> Self {
         let mut files_by_component = HashMap::new();
         files_by_component.insert(
@@ -669,7 +660,6 @@ impl PayloadSource for StubPayload<'_> {
     }
 }
 
-/// 构造一份功能齐全的测试清单。
 fn sample_manifest(version: &str) -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -863,7 +853,6 @@ fn resolve_components_includes_required_and_transitive_dependencies() {
     let engine = InstallEngine::new(&sys);
     let manifest = sample_manifest("1.0.0");
 
-    // 仅请求 docs，应自动补齐传递依赖 cli 与 core。
     let resolved = engine
         .resolve_components(&manifest, &["docs".to_owned()])
         .expect("resolve components");
@@ -883,7 +872,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
         }
     });
 
-    // 1. Install v1.0.0（默认组件 core + cli）。
     let m1 = sample_manifest("1.0.0");
     let p1 = StubPayload::new(&sys, m1.clone(), "v1");
     let req1 = InstallRequest::for_manifest(m1.clone(), InstallAction::Install);
@@ -904,7 +892,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
             .contains(&InstallStage::Completed)
     );
 
-    // 探测已有安装应为 SameVersion。
     let state_same = engine
         .detect_existing_install(&m1, InstallScope::PerUser, None)
         .expect("detect same");
@@ -913,7 +900,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
         ExistingInstallState::SameVersion { .. }
     ));
 
-    // 重复安装同版本在非 force 模式下应被拦截。
     let dup_err = engine
         .execute(
             InstallRequest::for_manifest(m1.clone(), InstallAction::Install),
@@ -924,7 +910,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
         .expect_err("expected already installed error");
     assert_eq!(dup_err.exit_code(), ExitCode::AlreadyInstalled);
 
-    // 2. Upgrade 至 v2.0.0。
     let m2 = sample_manifest("2.0.0");
     let state_up = engine
         .detect_existing_install(&m2, InstallScope::PerUser, None)
@@ -949,7 +934,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
         b"demo-binary-v2"
     );
 
-    // 3. Repair v2.0.0（损坏文件后修复）。
     sys.write_file(&out2.install_dir.join("README.txt"), b"corrupted")
         .expect("corrupt file");
     let _out_repair = engine
@@ -966,7 +950,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
         b"readme-v2"
     );
 
-    // 4. Modify：仅保留 core，移除 cli。
     let mut modify_req = InstallRequest::for_manifest(m2.clone(), InstallAction::Modify);
     modify_req.selected_components = vec!["core".to_owned()];
     let out_mod = engine
@@ -976,7 +959,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
     assert!(!sys.path_exists(&out_mod.install_dir.join("bin/demo-cli.exe")));
     assert!(sys.path_exists(&out_mod.install_dir.join("bin/demo.exe")));
 
-    // 5. Uninstall：彻底清理。
     let out_uninst = engine
         .execute(
             InstallRequest::for_manifest(m2, InstallAction::Uninstall),
@@ -995,7 +977,6 @@ fn full_lifecycle_install_upgrade_repair_modify_and_uninstall() {
 #[test]
 fn failed_install_rolls_back_all_side_effects_in_lifo_order() {
     let sys = StubSystem::new();
-    // 预设一个已有注册表值，验证回滚会恢复旧值而非直接删除。
     sys.write_registry(
         RegistryHive::CurrentUser,
         InstallScope::PerUser,
@@ -1005,7 +986,6 @@ fn failed_install_rolls_back_all_side_effects_in_lifo_order() {
     )
     .expect("seed old registry value");
 
-    // 在 post_install 钩子阶段注入失败，强制触发完整回滚。
     sys.with_state(|s| s.fail_on_hook_program = Some("post-setup".to_owned()));
 
     let engine = InstallEngine::new(&sys);
@@ -1067,7 +1047,6 @@ fn failed_upgrade_restores_previous_version_files_and_receipt() {
         )
         .expect("install v1");
 
-    // 升级到 v2 时在注册表写入阶段失败，验证 v1 文件与收据完整恢复。
     sys.with_state(|s| s.fail_on_registry_value = Some("InstallDir".to_owned()));
     let m2 = sample_manifest("2.0.0");
     let p2 = StubPayload::new(&sys, m2.clone(), "v2");
@@ -1124,7 +1103,6 @@ fn preflight_blocks_running_process_low_disk_and_missing_elevation() {
     let manifest = sample_manifest("1.0.0");
     let payload = StubPayload::new(&sys, manifest.clone(), "v1");
 
-    // 1. 运行中进程冲突拦截。
     sys.with_state(|s| s.running_processes.insert("demo.exe".to_owned()));
     let proc_err = engine
         .execute(
@@ -1137,7 +1115,6 @@ fn preflight_blocks_running_process_low_disk_and_missing_elevation() {
     assert_eq!(proc_err.exit_code(), ExitCode::ProcessRunning);
     sys.with_state(|s| s.running_processes.clear());
 
-    // 2. 磁盘空间不足拦截。
     sys.with_state(|s| s.available_space = 128);
     let disk_err = engine
         .execute(
@@ -1150,7 +1127,6 @@ fn preflight_blocks_running_process_low_disk_and_missing_elevation() {
     assert_eq!(disk_err.exit_code(), ExitCode::InsufficientDiskSpace);
     sys.with_state(|s| s.available_space = 1024 * 1024 * 1024);
 
-    // 3. PerMachine 缺少管理员权限时触发提权重启并返回 ElevationRequired。
     let mut elev_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     elev_req.scope = InstallScope::PerMachine;
     elev_req.allow_elevation = true;
@@ -1164,7 +1140,6 @@ fn preflight_blocks_running_process_low_disk_and_missing_elevation() {
         vec![vec!["--silent".to_owned()]]
     );
 
-    // 4. Dry-run 模式不写入任何文件。
     let mut dry_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     dry_req.dry_run = true;
     let dry_out = engine
@@ -1208,7 +1183,6 @@ fn runtime_cli_args_parses_flags_and_rejects_conflicts() {
     assert_eq!(args.log, Some(PathBuf::from("/tmp/install.log")));
     assert_eq!(args.package, Some(PathBuf::from("/tmp/app.upkg")));
 
-    // 冲突动作参数应报错并映射到 InvalidArguments 退出码。
     let err = RuntimeCliArgs::parse_args(["--uninstall", "--repair"])
         .expect_err("expected conflicting actions error");
     assert_eq!(err.exit_code(), ExitCode::InvalidArguments);
@@ -1286,12 +1260,10 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
             match_glob: None,
         },
     ];
-    // 将组件声明大小故意设为较小值，验证 ARP 以实际磁盘写入总大小为准。
     for comp in &mut manifest.components {
         comp.size_bytes = 64;
     }
 
-    // 预置既有缓存目录与用户数据目录文件。
     let cache_dir = PathBuf::from("/virtual/users/alice/AppData/Local/io.unbound.demo/cache");
     let data_dir = PathBuf::from("/virtual/users/alice/AppData/Roaming/io.unbound.demo/data");
     sys.write_file(&cache_dir.join("tiles.bin"), &vec![0xAAu8; 4096])
@@ -1328,7 +1300,6 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
         manifest.install.running_processes
     );
 
-    // 验证阶段 8 注册的 ARP 估算大小包含实际安装文件 + 既有缓存 + 既有数据目录（远大于声明的 128B）。
     let arp = sys
         .with_state(|s| {
             s.arp_entries
@@ -1342,7 +1313,6 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
         arp.estimated_size_kb
     );
 
-    // 验证卸载前分类体积统计与 total_selected_bytes。
     let breakdown = engine
         .calculate_uninstall_sizes(&outcome.install_dir)
         .expect("calculate uninstall sizes");
@@ -1363,7 +1333,6 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
         breakdown.app_bytes + 4096 + 8192
     );
 
-    // 默认卸载请求（remove_cache=true, remove_data=false）：清理缓存但保留用户数据。
     let default_uninstall =
         InstallRequest::for_manifest(manifest.clone(), InstallAction::Uninstall);
     assert!(default_uninstall.remove_cache);
@@ -1374,7 +1343,6 @@ fn uninstall_size_breakdown_arp_accuracy_and_selective_cleanup() {
     assert!(!sys.path_exists(&cache_dir));
     assert!(sys.path_exists(&data_dir.join("profile.db")));
 
-    // 重新安装后再执行 remove_data=true 的卸载，验证用户数据目录也被清理。
     sys.write_file(&cache_dir.join("tiles2.bin"), &vec![0xCCu8; 2048])
         .expect("reseed cache");
     let reinstall_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
@@ -1401,7 +1369,6 @@ fn detects_existing_custom_install_dir_via_arp_and_cross_scope() {
     let cancel = CancellationToken::new();
     let engine = InstallEngine::new(&sys);
 
-    // 1. 安装到非默认自定义目录（PerMachine 作用域）。
     let mut req = InstallRequest::for_manifest(manifest_v1, InstallAction::Install);
     req.scope = InstallScope::PerMachine;
     req.install_dir = Some(custom_dir.clone());
@@ -1409,14 +1376,12 @@ fn detects_existing_custom_install_dir_via_arp_and_cross_scope() {
         .execute(req, Some(&payload), &NoopProgressSink, &cancel)
         .expect("custom dir install succeeds");
 
-    // 2. 新版本不传 dir_override，在同作用域下通过 ARP 自动定位自定义路径。
     let manifest_v2 = sample_manifest("2.0.0");
     assert_eq!(
         engine.resolve_install_dir(&manifest_v2, InstallScope::PerMachine, None),
         custom_dir
     );
 
-    // 3. 即使调用方默认以 PerUser 作用域探测，也能跨作用域回退查到 PerMachine 的既有安装收据。
     let detected = engine
         .detect_existing_install(&manifest_v2, InstallScope::PerUser, None)
         .expect("detect existing");
@@ -1482,7 +1447,6 @@ fn custom_steps_execute_in_phase_order_and_rollback_lifo_on_failure() {
     let cancel = CancellationToken::new();
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    // 1. 全阶段正常执行（安装 + 卸载）。
     let engine = InstallEngine::new(&sys)
         .with_custom_step(Arc::new(RecordingStep {
             id: "pre-extract",
@@ -1535,7 +1499,6 @@ fn custom_steps_execute_in_phase_order_and_rollback_lifo_on_failure() {
         ]
     );
 
-    // 2. PostRegister 失败时，已执行的 PostExtract 与 PreExtract 按严格 LIFO 逆序回滚。
     log.lock().expect("lock log").clear();
     let failing_engine = InstallEngine::new(&sys)
         .with_custom_step(Arc::new(RecordingStep {
@@ -1747,7 +1710,6 @@ location = "desktop"
     let manifest = InstallerManifest::from_toml_str(valid_toml).expect("valid v2 manifest");
     assert_eq!(manifest.schema_version, 2);
     assert_eq!(manifest.storage_paths.len(), 9);
-    // 校验省略 cleanup_policy 时按 category 自动推导安全默认策略。
     assert_eq!(
         manifest.storage_paths[0].cleanup_policy,
         CleanupPolicy::KeepByDefault
@@ -1763,7 +1725,6 @@ location = "desktop"
     assert!(manifest.shortcuts[0].default_enabled);
     assert!(manifest.shortcuts[0].optional);
 
-    // 校验 {publisher} 变量展开。
     let sys = StubSystem::new();
     let ctx = VarContext::from_manifest(&manifest, Some(PathBuf::from("/opt/example")));
     assert_eq!(
@@ -1771,7 +1732,6 @@ location = "desktop"
         "/virtual/users/alice/AppData/Local/ExampleOrg/com.example.v2"
     );
 
-    // 校验无 match_glob 的跨应用共享目录必须被拦截。
     let mut bad_shared = manifest.clone();
     bad_shared.storage_paths.push(StoragePathSpec {
         path: "%APPDATA%\\unbound-ui".to_owned(),
@@ -1785,7 +1745,6 @@ location = "desktop"
         Err(InstallerError::ManifestValidation(_))
     ));
 
-    // 校验宽泛通配符 "*" 对共享目录同样被拦截。
     let mut bad_broad_glob = manifest.clone();
     bad_broad_glob.storage_paths.push(StoragePathSpec {
         path: "%LOCALAPPDATA%/unbound-ui/instances".to_owned(),
@@ -1799,7 +1758,6 @@ location = "desktop"
         Err(InstallerError::ManifestValidation(_))
     ));
 
-    // 校验未知/拼写错误的 %VAR% 占位符必须被拦截。
     let mut bad_env = manifest;
     bad_env.storage_paths.push(StoragePathSpec {
         path: "%LOCALAPDATA%/typo/cache".to_owned(),
@@ -1869,7 +1827,6 @@ fn path_ownership_budget_handles_bidirectional_nesting_and_storage_pointer_disco
     sys.write_file(&nested_user_inside_cache.join("save.dat"), &vec![5u8; 5000])
         .expect("seed data inside cache");
 
-    // 覆盖 cache ⊂ data ⊂ app 与 data ⊂ cache 双向嵌套。
     let mut budget = PathOwnershipBudget::new();
     budget.add_path(&app_dir, OwnershipBucket::App);
     budget.add_storage_paths(&[
@@ -1909,7 +1866,6 @@ fn path_ownership_budget_handles_bidirectional_nesting_and_storage_pointer_disco
     assert_eq!(summary.regenerable_bytes(), 3000 + 4000);
     assert_eq!(summary.total_bytes(), 15000);
 
-    // 验证运行期 StoragePointerFile 写入后可被 calculate_uninstall_sizes 自动发现并合并统计。
     let pointer_path = PathBuf::from("/virtual/pointers/app-pointers.json");
     let pointer_doc = StoragePointerFile {
         schema_version: STORAGE_POINTER_SCHEMA_VERSION,
@@ -1947,7 +1903,6 @@ fn path_ownership_budget_handles_bidirectional_nesting_and_storage_pointer_disco
 
 #[test]
 fn protected_registry_key_guards_system_roots_and_allows_app_subkeys() {
-    // 系统公共根键与受保护共享容器必须被拦截，绝不可删除。
     for protected in [
         "",
         "Software",
@@ -1969,7 +1924,6 @@ fn protected_registry_key_guards_system_roots_and_allows_app_subkeys() {
         );
     }
 
-    // 应用专属子键允许在变空后安全回收。
     for allowed in [
         "Software\\Unbound",
         "Software\\Unbound\\DemoApp",
@@ -2015,7 +1969,6 @@ fn runtime_cli_parses_uninstall_relay_and_cleanup_orphan_flags() {
     );
     assert_eq!(orphan.cleanup_dir, Some(PathBuf::from("C:\\Apps\\Demo")));
 
-    // 非法 PID 必须返回参数错误。
     assert!(matches!(
         RuntimeCliArgs::parse_args(["--uninstall-relay", "not-a-pid", "x.exe"]),
         Err(InstallerError::InvalidArguments(_))
@@ -2030,7 +1983,6 @@ fn runtime_cli_parses_uninstall_relay_and_cleanup_orphan_flags() {
 fn install_writes_pure_stub_uninstaller_when_payload_reports_stub_size() {
     let sys = StubSystem::new();
     let current_exe = sys.current_executable().expect("current exe");
-    // 模拟带内嵌 UPKG 载荷的安装包：前 16 字节为纯 Stub，后 64 字节为打包载荷。
     let mut bundled = b"PURE_STUB_HEADER".to_vec();
     bundled.extend_from_slice(&[0xABu8; 64]);
     sys.write_file(&current_exe, &bundled)
@@ -2056,7 +2008,6 @@ fn install_writes_pure_stub_uninstaller_when_payload_reports_stub_size() {
         .expect("read truncated uninstaller");
     assert_eq!(written, b"PURE_STUB_HEADER");
 
-    // 校验收据同步落盘了完整的 manifest_snapshot。
     let receipt = InstallReceipt::load_from_adapter(&sys, &outcome.install_dir)
         .expect("load receipt")
         .expect("receipt exists");
@@ -2185,7 +2136,6 @@ fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
     let sink = NoopProgressSink;
     let cancel = CancellationToken::new();
 
-    // 1. 首次安装同时创建开始菜单与桌面双快捷方式。
     let install_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     assert!(install_req.create_start_menu_shortcuts);
     assert!(install_req.create_desktop_shortcuts);
@@ -2209,7 +2159,6 @@ fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
     assert!(sys.path_exists(&desktop_lnk));
     assert!(sys.path_exists(&start_menu_lnk));
 
-    // 2. Upgrade 取消桌面快捷方式并注入后续注册表写入失败，验证 LIFO 回滚还原被删的旧桌面快捷方式。
     let mut manifest_v2 = manifest.clone();
     manifest_v2.app.version = "2.0.0".to_owned();
     let payload_v2 = StubPayload::new(&sys, manifest_v2.clone(), "v2");
@@ -2228,7 +2177,6 @@ fn upgrade_removes_unchecked_shortcuts_and_rolls_back_on_failure() {
     );
     assert!(sys.path_exists(&start_menu_lnk));
 
-    // 3. 再次 Upgrade 取消桌面快捷方式且不注入故障，验证桌面快捷方式被差量删除、开始菜单快捷方式保留。
     sys.state.lock().expect("lock").fail_on_registry_value = None;
     let mut upgrade_req = InstallRequest::for_manifest(manifest_v2, InstallAction::Upgrade);
     upgrade_req.create_desktop_shortcuts = false;
@@ -2303,7 +2251,6 @@ fn uninstall_remove_categories_filters_exact_categories() {
 
 #[test]
 fn shortcut_spec_schema_v2_backward_compat_and_validation() {
-    // 1. 不包含任何新增可选字段的旧版 v2 TOML 应完全向后兼容反序列化。
     let legacy_toml = r#"
 schema_version = 2
 
@@ -2335,7 +2282,6 @@ location = "desktop"
     assert_eq!(s.startup_wm_class, None);
     assert!(!s.terminal);
 
-    // 2. 包含全部新增可选字段的新版 v2 TOML 应准确解析。
     let full_toml = r#"
 schema_version = 2
 
@@ -2375,7 +2321,6 @@ terminal = true
     assert_eq!(sf.startup_wm_class.as_deref(), Some("full-app"));
     assert!(sf.terminal);
 
-    // 3. 非法快捷方式名称、路径穿越、前后空白/尾点与 Windows 保留设备名均应被 validate() 拦截。
     let bad_names = [
         "",
         "   ",
@@ -2408,7 +2353,6 @@ terminal = true
         );
     }
 
-    // 4. 非法 AUMID 与超长 AUMID 也应被拦截。
     let mut bad_aumid = parsed_full.clone();
     bad_aumid.shortcuts[0].app_user_model_id = Some("has space".to_owned());
     assert!(bad_aumid.validate().is_err());
@@ -2432,7 +2376,6 @@ fn cli_rejects_mutually_exclusive_shortcut_flags() {
         RuntimeCliArgs::parse_args(["--no-start-menu-shortcut", "--start-menu-shortcut"]).is_err()
     );
 
-    // 重复相同标志幂等；--no-shortcuts 与单侧显式覆盖组合保持合法。
     let ok = RuntimeCliArgs::parse_args([
         "--no-shortcuts",
         "--start-menu-shortcut",
@@ -2517,7 +2460,6 @@ fn resolve_shortcut_defaults_enforces_non_resurrection_and_legacy_transition() {
         manifest_snapshot: None,
     };
 
-    // 1. 磁盘仍存在 -> 继承 true。
     let both_present = resolve_shortcut_defaults(
         &manifest,
         InstallAction::Upgrade,
@@ -2528,7 +2470,6 @@ fn resolve_shortcut_defaults_enforces_non_resurrection_and_legacy_transition() {
     assert!(both_present.desktop);
     assert!(both_present.start_menu);
 
-    // 2. 用户手动从桌面删除图标 -> GUI 与静默模式均不复活（false），开始菜单仍保持 true。
     sys.remove_file(&desktop_lnk).unwrap();
     let gui_deleted = resolve_shortcut_defaults(
         &manifest,
@@ -2549,7 +2490,6 @@ fn resolve_shortcut_defaults_enforces_non_resurrection_and_legacy_transition() {
     assert!(!silent_deleted.desktop);
     assert!(silent_deleted.start_menu);
 
-    // 3. 上次安装已提供 desktop（在 shortcut_locations_offered 中）但用户主动取消（shortcuts 中无桌面路径）-> 继承 false。
     receipt.shortcuts = vec![start_lnk.clone()];
     let opt_out = resolve_shortcut_defaults(
         &manifest,
@@ -2561,7 +2501,6 @@ fn resolve_shortcut_defaults_enforces_non_resurrection_and_legacy_transition() {
     assert!(!opt_out.desktop);
     assert!(opt_out.start_menu);
 
-    // 4. 历史旧收据缺失 shortcut_locations_offered 且无桌面路径 -> GUI 默认勾选，静默保守 false。
     receipt.shortcut_locations_offered.clear();
     let legacy_gui = resolve_shortcut_defaults(
         &manifest,
@@ -2656,7 +2595,6 @@ fn optional_false_shortcuts_are_enforced_including_mixed_location() {
     let sink = NoopProgressSink;
     let cancel = CancellationToken::new();
 
-    // 即使显式关闭桌面与开始菜单开关，optional = false 条目仍强制创建，optional = true 条目被跳过。
     let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
     req.create_desktop_shortcuts = false;
     req.create_start_menu_shortcuts = false;
@@ -2695,7 +2633,6 @@ fn optional_false_shortcuts_are_enforced_including_mixed_location() {
             .contains(&ShortcutLocation::StartMenuProgramFolder)
     );
 
-    // 验证图标回退 app.icon、icon_index、working_dir、默认派生 AUMID 与显式 AUMID。
     let req_desktop = sys.with_state(|s| {
         s.shortcuts
             .get(&PathBuf::from("/virtual/Desktop/Required Desktop.lnk"))
@@ -2754,7 +2691,6 @@ fn upgrade_overwrite_backs_up_existing_shortcut_and_restores_original_bytes_on_r
     let original_bytes = sys.read_file(&lnk_path).expect("read v1 shortcut");
     assert!(String::from_utf8_lossy(&original_bytes).contains("--v1-flag"));
 
-    // v2 修改快捷方式参数并在后续注册表阶段注入故障，验证被覆写的快捷方式通过 BackedUpFile 精确复原为 v1 内容。
     let mut manifest_v2 = sample_manifest("2.0.0");
     manifest_v2.shortcuts[0].arguments = Some("--v2-flag".to_owned());
     let payload_v2 = StubPayload::new(&sys, manifest_v2.clone(), "v2");
@@ -2782,7 +2718,6 @@ fn upgrade_overwrite_backs_up_existing_shortcut_and_restores_original_bytes_on_r
 #[test]
 fn platform_start_menu_root_prunes_custom_redirected_subfolder_and_refreshes_cache() {
     let sys = StubSystem::new();
-    // 配置完全非英文、非标准重定向路径作为开始菜单根目录，验证零英文路径硬编码。
     let custom_menu_root = PathBuf::from("/enterprise/profiles/alice/redirected_menu");
     sys.with_state(|s| {
         s.custom_start_menu_root = Some(custom_menu_root.clone());
@@ -2848,12 +2783,10 @@ fn platform_start_menu_root_prunes_custom_redirected_subfolder_and_refreshes_cac
             .any(|w| w.contains("cross-account"))
     );
     let receipt = installed.receipt.expect("receipt");
-    // 验证多落盘快捷方式全部写入收据（1 开始菜单 + 2 桌面副本）。
     assert_eq!(receipt.shortcuts.len(), 3);
     let app_subfolder = custom_menu_root.join(&manifest.app.name);
     assert!(sys.is_dir(&app_subfolder));
 
-    // 卸载后应清理所有快捷方式、回收自定义重定向开始菜单空子目录（但保留根本身）并刷新快捷方式缓存。
     engine
         .execute(
             InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
@@ -2947,7 +2880,6 @@ fn legacy_v2_receipt_without_artifact_declarations_deserializes_losslessly() {
     assert_eq!(snapshot.path_entries, None);
     assert_eq!(snapshot.file_associations, None);
 
-    // 未设置的可选字段在序列化时应跳过，保持最小 JSON 体积。
     let reserialized = serde_json::to_string(&receipt).expect("serialize legacy v2 receipt");
     assert!(!reserialized.contains("artifacts_protocol_version"));
 }
@@ -2987,7 +2919,6 @@ fn engine_install_and_upgrade_persist_artifact_declaration_snapshot_in_v2_receip
         Some(&manifest.file_associations)
     );
 
-    // 升级到新版本且变更产物声明后，收据快照应同步更新。
     let mut upgraded_manifest = manifest;
     upgraded_manifest.app.version = "2.0.0".to_owned();
     upgraded_manifest.path_entries.push(PathEntrySpec {
@@ -3132,7 +3063,6 @@ fn cli_parses_artifacts_query_and_apply_subcommands_while_preserving_flat_flags(
         Some(PathBuf::from("C:/Program Files/Demo"))
     );
 
-    // 既有扁平参数与无参数双击语义保持 100% 零回归。
     let flat = RuntimeCliArgs::parse_args(["--silent", "--uninstall", "--dir", "/opt/demo"])
         .expect("parse flat uninstall flags");
     assert!(flat.silent);
@@ -3209,7 +3139,6 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
         ..PathValidationOptions::default()
     };
 
-    // 空路径与空白路径
     let empty = engine.validate_install_dir(Path::new("   "), &base_opts);
     assert!(!empty.is_valid());
     assert!(empty.has_errors());
@@ -3218,14 +3147,12 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
         Some(PathValidationCode::Empty)
     );
 
-    // 相对路径
     let rel = engine.validate_install_dir(Path::new("apps/demo"), &base_opts);
     assert_eq!(
         rel.first_error().map(|i| i.code),
         Some(PathValidationCode::Relative)
     );
 
-    // 非法字符（含路径内部冒号与通配符）
     let bad_chars = engine.validate_install_dir(Path::new(r"C:\Apps\Demo*?"), &base_opts);
     assert!(
         bad_chars
@@ -3233,7 +3160,6 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
             .any(|i| i.code == PathValidationCode::InvalidChars)
     );
 
-    // 超长路径
     let long_path = format!("/virtual/{}", "a".repeat(250));
     let too_long = engine.validate_install_dir(Path::new(&long_path), &base_opts);
     assert!(
@@ -3242,7 +3168,6 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
             .any(|i| i.code == PathValidationCode::TooLong)
     );
 
-    // 指向已有普通文件
     let is_file = engine.validate_install_dir(
         Path::new("/virtual/users/alice/AppData/Local/existing-file"),
         &base_opts,
@@ -3253,7 +3178,6 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
             .any(|i| i.code == PathValidationCode::IsFile)
     );
 
-    // 受保护系统目录（根目录、Windows 系统目录及容器根）
     for protected in [
         "/",
         "/etc/demo",
@@ -3277,7 +3201,6 @@ fn validate_install_dir_reports_structured_format_and_protected_path_errors() {
         );
     }
 
-    // 合法应用子目录不被误判为受保护目录
     for allowed in [
         r"C:\Program Files\DemoApp",
         r"C:\Program Files (x86)\DemoApp",
@@ -3303,7 +3226,6 @@ fn validate_install_dir_checks_elevation_writability_disk_space_and_processes() 
     });
     let engine = InstallEngine::new(&sys);
 
-    // 触发提权、空间不足、进程占用组合错误
     let opts = PathValidationOptions {
         scope: InstallScope::PerMachine,
         required_disk_bytes: 4096,
@@ -3334,7 +3256,6 @@ fn validate_install_dir_checks_elevation_writability_disk_space_and_processes() 
             && i.conflicting_processes == vec!["demo.exe".to_owned()]
     }));
 
-    // 不可写路径（父路径为普通文件，无法写入子目录）
     sys.with_state(|s| {
         s.files
             .insert(PathBuf::from("/unmounted/readonly"), Vec::new());
@@ -3353,7 +3274,6 @@ fn validate_install_dir_checks_elevation_writability_disk_space_and_processes() 
             .any(|i| i.code == PathValidationCode::NotWritable)
     );
 
-    // 全部条件满足时通过
     sys.with_state(|s| {
         s.elevated = true;
         s.available_space = 10 * 1024 * 1024;
@@ -3374,7 +3294,6 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
     let engine = InstallEngine::new(&sys);
     let cancel = CancellationToken::new();
 
-    // 先安装 2.0.0
     let v2 = sample_manifest("2.0.0");
     let payload_v2 = StubPayload::new(&sys, v2.clone(), "v2");
     engine
@@ -3386,7 +3305,6 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
         )
         .expect("install 2.0.0");
 
-    // 探测 1.0.0 应返回 DowngradeDetected
     let v1 = sample_manifest("1.0.0");
     let detected = engine
         .detect_existing_install(&v1, v1.install.default_scope, None)
@@ -3397,7 +3315,6 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
         ExistingInstallState::DowngradeDetected { .. }
     ));
 
-    // 默认 allow_downgrade = false 时，Install 与 Upgrade 均返回 DowngradeBlocked
     let payload_v1 = StubPayload::new(&sys, v1.clone(), "v1");
     for action in [InstallAction::Install, InstallAction::Upgrade] {
         let req = InstallRequest::for_manifest(v1.clone(), action);
@@ -3412,7 +3329,6 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
         ));
     }
 
-    // 显式授权 allow_downgrade = true 后放行降级并更新收据
     let allowed_req =
         InstallRequest::for_manifest(v1.clone(), InstallAction::Upgrade).with_allow_downgrade(true);
     let outcome = engine
@@ -3424,7 +3340,6 @@ fn downgrade_blocked_by_default_and_allowed_with_explicit_policy() {
 
 #[test]
 fn progress_telemetry_computes_smoothed_rate_eta_and_stage_percent() {
-    // 验证 InstallProgress::new 默认向后兼容
     let plain = InstallProgress::new(InstallStage::Preflight, 150, "Checking", None);
     assert_eq!(plain.percent, 100);
     assert_eq!(plain.bytes_processed, 0);
@@ -3434,7 +3349,6 @@ fn progress_telemetry_computes_smoothed_rate_eta_and_stage_percent() {
     assert_eq!(plain.elapsed_ms, 0);
     assert_eq!(plain.stage_percent, None);
 
-    // 验证 ProgressTelemetry 同毫秒累积、EMA 平滑与 ETA 向上取整
     let mut telemetry = ProgressTelemetry::new(10_000).with_alpha_per_mille(300);
     telemetry.record_bytes(1_000, 0);
     assert_eq!(telemetry.bytes_processed(), 1_000);
@@ -3442,19 +3356,15 @@ fn progress_telemetry_computes_smoothed_rate_eta_and_stage_percent() {
     assert_eq!(telemetry.eta_seconds(), None);
     assert_eq!(telemetry.stage_percent(), Some(10));
 
-    // 首次跨毫秒采样：1000 bytes / 1s = 1000 B/s，剩余 9000 bytes -> ETA = 9s
     telemetry.record_bytes(0, 1_000);
     assert_eq!(telemetry.bytes_per_second(), Some(1_000));
     assert_eq!(telemetry.eta_seconds(), Some(9));
 
-    // 第二次采样：1s 内新增 2000 bytes（瞬时 2000 B/s），EMA = (2000*300 + 1000*700)/1000 = 1300 B/s
-    // 剩余 7000 bytes / 1300 B/s -> ceil = 6s
     telemetry.record_bytes(2_000, 2_000);
     assert_eq!(telemetry.bytes_per_second(), Some(1_300));
     assert_eq!(telemetry.eta_seconds(), Some(6));
     assert_eq!(telemetry.stage_percent(), Some(30));
 
-    // 完成时 ETA 归零且阶段进度钳制在 100
     telemetry.record_total_processed(12_000, 3_000);
     assert_eq!(telemetry.eta_seconds(), Some(0));
     assert_eq!(telemetry.stage_percent(), Some(100));
@@ -3467,7 +3377,6 @@ fn progress_telemetry_computes_smoothed_rate_eta_and_stage_percent() {
     assert_eq!(enriched.total_bytes, 10_000);
     assert_eq!(enriched.elapsed_ms, 3_000);
 
-    // 未知总字节数时 stage_percent 与 eta_seconds 均为 None
     let unknown_total = ProgressTelemetry::new(0);
     assert_eq!(unknown_total.stage_percent(), None);
     assert_eq!(unknown_total.eta_seconds(), None);
@@ -3511,7 +3420,6 @@ fn engine_extract_stage_emits_byte_telemetry_and_sub_progress() {
 fn lexical_path_guards_block_traversal_and_duplicate_separators() {
     let sys = StubSystem::new();
 
-    // 受保护系统路径：拦截 .. 穿越与冗余斜杠绕过。
     for protected in [
         "/etc/foo/..",
         "///etc/.",
@@ -3528,7 +3436,6 @@ fn lexical_path_guards_block_traversal_and_duplicate_separators() {
         );
     }
 
-    // 清理安全根与共享命名空间守卫：拦截 .. 穿越、冗余斜杠与空字节。
     for unsafe_cleanup in [
         "/virtual/users/alice/AppData/Local/MyApp/..",
         "/virtual/users/alice/.config/MyApp/..",
@@ -3548,7 +3455,6 @@ fn lexical_path_guards_block_traversal_and_duplicate_separators() {
         "/home/tester/.local/share/unbound-ui/instances/sub/.."
     )));
 
-    // 子树包含判定：防止 .. 逃逸根目录，同时兼容冗余斜杠与 POSIX 根。
     assert!(!crate::traits::path_is_within(
         Path::new("/opt/app/sub/../../etc/passwd"),
         Path::new("/opt/app")
@@ -3562,7 +3468,6 @@ fn lexical_path_guards_block_traversal_and_duplicate_separators() {
         Path::new("/")
     ));
 
-    // 清单存储路径校验：拒绝 .. 与空字节，同时收紧宽泛通配符。
     let traversal_spec = StoragePathSpec {
         path: "%LOCALAPPDATA%/MyApp/..".to_owned(),
         category: StorageCategory::Cache,
@@ -3613,7 +3518,6 @@ fn uninstall_blocks_receipt_files_and_uninstaller_outside_install_dir() {
         )
         .expect("initial install succeeds");
 
-    // 在安装目录之外预置哨兵文件，并篡改收据企图借卸载删除越界路径。
     let outside_file = PathBuf::from("C:\\Outside\\sentinel.txt");
     let outside_uninstaller = PathBuf::from("C:\\Outside\\keep-uninstall.exe");
     sys.write_file(&outside_file, b"do-not-delete")
@@ -3683,7 +3587,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         validate_template,
     };
 
-    // 1. 复现真实事故：{local_app_data}\Unbound\EngineHub 必须在 manifest.validate() 阶段被直接拒绝并给出修复建议。
     let mut manifest = sample_manifest("1.0.0");
     manifest.install.default_dir_user = "{local_app_data}\\Unbound\\EngineHub".to_owned();
     let err = manifest
@@ -3695,7 +3598,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         "error should cite the bad placeholder and suggest %LOCALAPPDATA%, got: {msg}"
     );
 
-    // 2. PreInstall 作用域不允许引用 {install_dir}（安装目录尚未确定）。
     let mut manifest_pre = sample_manifest("1.0.0");
     manifest_pre.install.default_dir_user = "{install_dir}\\SubDir".to_owned();
     let err = manifest_pre
@@ -3707,7 +3609,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         err
     );
 
-    // 3. 未知 Unix 风格 $VAR / ${VAR} 占位符必须被拒绝。
     let mut manifest_unix = sample_manifest("1.0.0");
     manifest_unix.install.default_dir_user = "$UNKNOWN_ROOT/Unbound/EngineHub".to_owned();
     let err = manifest_unix
@@ -3719,7 +3620,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         err
     );
 
-    // 4. 相对默认安装路径必须被预展开门禁拒绝。
     let mut manifest_rel = sample_manifest("1.0.0");
     manifest_rel.install.default_dir_user = "Unbound\\EngineHub".to_owned();
     let err = manifest_rel
@@ -3731,7 +3631,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         err
     );
 
-    // 5. 不成对花括号必须被 validate_template 与 expand_path_checked 拒绝。
     assert!(
         validate_template(
             "%LOCALAPPDATA%\\Unbound\\{broken",
@@ -3747,7 +3646,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
     assert!(expand_path_checked("C:\\Apps\\$UNKNOWN_ENV\\Hub", &ctx, &sys).is_err());
     assert!(expand_path_checked("C:\\Apps\\{unclosed", &ctx, &sys).is_err());
 
-    // 6. Windows GUID（如注册表 CLSID）不被误报为非法花括号占位符。
     let guid_subkey = "Software\\Classes\\CLSID\\{12345678-1234-1234-1234-1234567890AB}";
     assert!(
         find_all_unexpanded_placeholders(guid_subkey).is_empty(),
@@ -3762,7 +3660,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         .is_ok()
     );
 
-    // 7. PostInstall 作用域（如 storage_paths、shortcuts、hooks）对未知花括号占位符同样拒绝。
     let mut manifest_post = sample_manifest("1.0.0");
     manifest_post.storage_paths.push(StoragePathSpec {
         path: "{local_app_data}\\MyApp\\Cache".to_owned(),
@@ -3776,7 +3673,6 @@ fn manifest_validate_rejects_unknown_brace_and_env_placeholders_with_actionable_
         "storage_paths with {{local_app_data}} must be rejected"
     );
 
-    // 8. 合法清单应通过 preview_default_dirs 并产出无占位符的绝对路径预览。
     let preview = preview_default_dirs(&valid_manifest).expect("valid manifest preview succeeds");
     let user_str = preview.user.to_string_lossy();
     let machine_str = preview.machine.to_string_lossy();
@@ -3798,7 +3694,6 @@ fn execute_install_blocks_unsafe_protected_device_relative_and_symlink_install_d
     let engine = InstallEngine::new(&sys);
     let cancel = CancellationToken::new();
 
-    // 1. 相对路径、Win32 设备命名空间与受保护系统根目录必须被执行引擎直接拦截。
     for bad_dir in [
         "relative/demo",
         r"\\.\PhysicalDrive0",
@@ -3817,7 +3712,6 @@ fn execute_install_blocks_unsafe_protected_device_relative_and_symlink_install_d
         );
     }
 
-    // 2. 安装目录自身或其既有祖先为符号链接/Junction 时必须被拦截。
     let hijacked_parent = PathBuf::from("/virtual/users/alice/HijackedLink");
     sys.add_symlink(hijacked_parent.clone());
     let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);

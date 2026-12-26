@@ -1,5 +1,3 @@
-//! `UPKG` 零解压读取器、完整性校验、安全组件解压与 `PayloadSource` 实现。
-
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -19,37 +17,24 @@ use crate::security::{
     sanitize_archive_path, strip_component_prefix,
 };
 
-/// 流式校验与解压使用的默认缓冲区大小（64 KiB）。
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
 
-/// Tar 归档头与对齐填充的额外流式解压余量（64 KiB），用于兼容低配额单元测试同时阻断解压炸弹。
 const STREAM_OVERHEAD_ALLOWANCE: u64 = 64 * 1024;
 
-/// 创建临时分片文件遇到命名冲突时的最大重试次数。
 const MAX_TEMP_PART_ATTEMPTS: u64 = 10_000;
 
-/// `UPKG` 安装包的零解压检视结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpkgInspection {
-    /// `UPKG` 协议版本号。
     pub version: u16,
-    /// `UPKG` 协议标志位。
     pub flags: u16,
-    /// 解析后的安装清单。
     pub manifest: InstallerManifest,
-    /// 前置 Stub 字节数。
     pub stub_bytes: u64,
-    /// 清单区段字节数。
     pub manifest_bytes: u64,
-    /// 压缩载荷区段字节数。
     pub payload_bytes: u64,
-    /// 整个安装文件总字节数。
     pub total_bytes: u64,
-    /// 尾缀中记录的 SHA-256 十六进制摘要。
     pub sha256_hex: String,
 }
 
-/// O(1) 检测指定文件末尾是否挂载了合法的 `UPKG` 载荷尾缀。
 pub fn has_embedded_payload(path: &Path) -> Result<bool> {
     let mut file = File::open(path)?;
     let total_len = file.metadata()?.len();
@@ -71,7 +56,6 @@ pub fn has_embedded_payload(path: &Path) -> Result<bool> {
     }
 }
 
-/// `UPKG` 安装包读取器：O(1) 定位尾缀、零解压读取清单、流式校验与安全解压。
 #[derive(Debug, Clone)]
 pub struct UpkgReader {
     path: PathBuf,
@@ -83,7 +67,6 @@ pub struct UpkgReader {
 }
 
 impl UpkgReader {
-    /// 打开指定 `UPKG` 文件，O(1) 读取 72 字节尾缀并零解压解析内嵌清单。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
@@ -113,9 +96,6 @@ impl UpkgReader {
         })
     }
 
-    /// 尝试单次打开并探测指定文件是否挂载合法 `UPKG` 尾缀。
-    ///
-    /// 对文件过小、魔数不匹配或尾缀/区段布局无效返回 `Ok(None)`；真实 I/O 错误与清单解析错误返回 `Err`。
     pub fn try_open(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
@@ -150,50 +130,42 @@ impl UpkgReader {
         }))
     }
 
-    /// 配置解压总字节数上限（默认 4 GiB，可用于单元测试或受限环境）。
     #[must_use]
     pub fn with_max_extract_bytes(mut self, max_bytes: u64) -> Self {
         self.max_extract_bytes = max_bytes;
         self
     }
 
-    /// 配置允许解压的最大归档条目数上限（默认 `DEFAULT_MAX_EXTRACT_ENTRIES`）。
     #[must_use]
     pub fn with_max_extract_entries(mut self, max_entries: u64) -> Self {
         self.max_extract_entries = max_entries;
         self
     }
 
-    /// 返回关联的包文件路径。
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 返回解析后的 72 字节尾缀。
     #[must_use]
     pub fn footer(&self) -> &UpkgFooter {
         &self.footer
     }
 
-    /// 返回计算出的文件区段布局。
     #[must_use]
     pub fn layout(&self) -> &UpkgLayout {
         &self.layout
     }
 
-    /// 返回零解压读取的内嵌安装清单引用。
     #[must_use]
     pub fn manifest(&self) -> &InstallerManifest {
         &self.manifest
     }
 
-    /// 零解压读取打包时内嵌的应用图标 PNG 字节（供 GUI 启动时直接加载窗口与欢迎页图标）。
     pub fn icon_png_bytes(&self) -> Result<Option<Vec<u8>>> {
         self.manifest.theme.icon_png_bytes()
     }
 
-    /// 返回完整的安装包元数据检视快照。
     pub fn inspect(&self) -> Result<UpkgInspection> {
         Ok(UpkgInspection {
             version: self.footer.version,
@@ -207,7 +179,6 @@ impl UpkgReader {
         })
     }
 
-    /// 全量流式校验 `manifest_bytes || payload_bytes || footer[0..28]` 的 SHA-256 摘要。
     pub fn verify_integrity(&self) -> Result<()> {
         let mut file = File::open(&self.path)?;
         let current_len = file.metadata()?.len();
@@ -218,7 +189,6 @@ impl UpkgReader {
             )));
         }
 
-        // 重新读取文件尾缀，防止打开后磁盘上的尾缀字节被篡改。
         file.seek(SeekFrom::End(-(UPKG_FOOTER_SIZE as i64)))?;
         let mut footer_bytes = [0u8; UPKG_FOOTER_SIZE];
         file.read_exact(&mut footer_bytes)?;
@@ -268,7 +238,6 @@ impl UpkgReader {
         Ok(())
     }
 
-    /// 预扫描指定组件归档条目，返回 `(relative_files, relative_dirs)`（目录按从外到内排序并去重）。
     pub fn preview_component_entries(
         &self,
         component_id: &str,
@@ -352,10 +321,6 @@ impl UpkgReader {
         Ok((files, dirs))
     }
 
-    /// 按 `payload_prefix` 过滤并安全解压对应组件文件至 `dest_dir`。
-    ///
-    /// 每个文件先写入同目录 `.unbound-part-<idx>` 临时文件并由 RAII 守卫兜底清理，
-    /// 写完并关闭句柄后再原子重命名到目标路径；若解压中途失败则逆序回滚本次新建文件并由内向外清理新建空子目录。
     pub fn extract_component(
         &self,
         component_id: &str,
@@ -376,7 +341,6 @@ impl UpkgReader {
             &mut created_dirs,
         );
         if result.is_err() {
-            // 解压中途失败或取消时，先逆序回滚本次新建的文件，再由内向外清理本次新建的空子目录，避免部分落盘残留。
             for file_path in created_files.iter().rev() {
                 let _ = fs::remove_file(file_path);
             }
@@ -387,7 +351,6 @@ impl UpkgReader {
         result
     }
 
-    /// 组件安全解压内部执行体，配合外层文件与目录回滚清理守卫使用。
     #[allow(clippy::too_many_arguments)]
     fn extract_component_inner(
         &self,
@@ -402,7 +365,6 @@ impl UpkgReader {
         cancel.check()?;
         let normalized_prefix = normalize_prefix(payload_prefix)?;
 
-        // 校验解压根目录自身非符号链接或 Windows Reparse Point / Junction，阻断根级目录劫持。
         match fs::symlink_metadata(dest_dir) {
             Ok(meta) => {
                 if metadata_is_symlink_or_reparse_point(&meta) {
@@ -468,7 +430,6 @@ impl UpkgReader {
                 })?
                 .into_owned();
 
-            // 无论条目是否命中组件前缀，均拒绝危险条目类型与非法路径。
             ensure_entry_type_allowed(entry_type, &raw_path)?;
             let clean_path = sanitize_archive_path(&raw_path)?;
 
@@ -476,7 +437,6 @@ impl UpkgReader {
                 continue;
             };
 
-            // 校验目标路径在磁盘上的所有已存在段均非符号链接或 Windows Reparse Point，防止借既有软链逃逸出 dest_dir。
             ensure_no_symlink_components(dest_dir, &rel_dest, entry_type.is_dir())?;
 
             let target_path = dest_dir.join(&rel_dest);
@@ -488,7 +448,6 @@ impl UpkgReader {
             let parent_dir = target_path.parent().unwrap_or(dest_dir);
             create_dir_all_tracked(parent_dir, created_dirs)?;
 
-            // 以 O_CREAT|O_EXCL 独占创建同目录临时分片文件，防止预置同名软链覆盖或并发冲突；写完刷盘后再原子重命名。
             let (part_path, mut out_file) =
                 create_unique_temp_part_file(parent_dir, &mut part_idx)?;
             let mut part_guard = TempPartGuard::new(part_path.clone());
@@ -512,13 +471,11 @@ impl UpkgReader {
             #[cfg(unix)]
             if let Some(mode) = entry_mode {
                 use std::os::unix::fs::PermissionsExt;
-                // 保留归档中的可执行位并确保当前用户至少拥有读写权限。
                 let safe_mode = (mode & 0o777) | 0o600;
                 fs::set_permissions(&part_path, fs::Permissions::from_mode(safe_mode))?;
             }
 
             cancel.check()?;
-            // 原子重命名前执行二次软链与 Reparse Point 校验，收窄写入期间的 TOCTOU 窗口。
             ensure_no_symlink_components(dest_dir, &rel_dest, false)?;
             let target_existed_before = fs::symlink_metadata(&target_path).is_ok();
             fs::rename(&part_path, &target_path)?;
@@ -535,14 +492,12 @@ impl UpkgReader {
     }
 }
 
-/// 解压临时分片文件的 RAII 清理守卫，在未提交前离开作用域自动删除残留文件。
 struct TempPartGuard {
     path: PathBuf,
     committed: bool,
 }
 
 impl TempPartGuard {
-    /// 绑定指定临时分片文件路径。
     fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -550,7 +505,6 @@ impl TempPartGuard {
         }
     }
 
-    /// 标记临时文件已成功原子重命名，无需在 Drop 时删除。
     fn commit(&mut self) {
         self.committed = true;
     }
@@ -564,14 +518,12 @@ impl Drop for TempPartGuard {
     }
 }
 
-/// 根据文件解压配额计算底层 Zstd 解压流硬上限，兼顾 Tar 头部填充并阻断跳过条目或预览阶段的解压炸弹。
 fn stream_limit_for_quota(max_extract_bytes: u64) -> u64 {
     max_extract_bytes
         .saturating_mul(2)
         .saturating_add(STREAM_OVERHEAD_ALLOWANCE)
 }
 
-/// 带字节上限守卫的流式解压读取器，防止 Tar 头部、未命中组件或预览扫描阶段被 Zstd 解压炸弹耗尽资源。
 struct LimitedDecompressReader<R> {
     inner: R,
     bytes_read: u64,
@@ -579,7 +531,6 @@ struct LimitedDecompressReader<R> {
 }
 
 impl<R> LimitedDecompressReader<R> {
-    /// 使用指定总字节上限包装底层解压读取器。
     fn new(inner: R, max_bytes: u64) -> Self {
         Self {
             inner,
@@ -610,7 +561,6 @@ impl<R: Read> Read for LimitedDecompressReader<R> {
     }
 }
 
-/// 逐段检查 `dest_dir` 下通往 `rel_path` 的所有已存在路径段，严禁穿越或覆盖符号链接与 Windows Reparse Point。
 fn ensure_no_symlink_components(dest_dir: &Path, rel_path: &Path, expect_dir: bool) -> Result<()> {
     let mut segments = rel_path
         .components()
@@ -647,7 +597,6 @@ fn ensure_no_symlink_components(dest_dir: &Path, rel_path: &Path, expect_dir: bo
     Ok(())
 }
 
-/// 以 `create_new(true)` 独占创建同目录临时分片文件，避免预置软链攻击与并发命名冲突。
 fn create_unique_temp_part_file(
     parent_dir: &Path,
     part_idx: &mut u64,
@@ -677,7 +626,6 @@ fn create_unique_temp_part_file(
     ))
 }
 
-/// 递归创建目录并按从外到内顺序记录本次实际新建的目录路径。
 fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
@@ -701,7 +649,6 @@ fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> std::i
     Ok(())
 }
 
-/// 将相对目录路径及其所有非空祖先按从外到内顺序追加至结果列表并去重。
 fn push_relative_dirs(rel_dir: &Path, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
     let mut chain = Vec::new();
     let mut cursor = Some(rel_dir);
@@ -719,7 +666,6 @@ fn push_relative_dirs(rel_dir: &Path, dirs: &mut Vec<PathBuf>, seen: &mut HashSe
     }
 }
 
-/// 零解压定位并读取 UTF-8 TOML 内嵌安装清单。
 fn read_manifest_from_file(file: &mut File, layout: &UpkgLayout) -> Result<InstallerManifest> {
     file.seek(SeekFrom::Start(layout.manifest_offset))?;
     let manifest_len = usize::try_from(layout.manifest_len).map_err(|_| {
@@ -734,39 +680,33 @@ fn read_manifest_from_file(file: &mut File, layout: &UpkgLayout) -> Result<Insta
     InstallerManifest::from_toml_str(&manifest_str)
 }
 
-/// 基于 `UpkgReader` 的 `PayloadSource` 标准实现，可直接注入 `InstallEngine`。
 #[derive(Debug, Clone)]
 pub struct UpkgPayloadSource {
     reader: UpkgReader,
 }
 
 impl UpkgPayloadSource {
-    /// 从文件路径打开 `UPKG` 安装包并构建 `PayloadSource`。
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             reader: UpkgReader::open(path)?,
         })
     }
 
-    /// 尝试单次打开文件路径，若文件有效挂载了 `UPKG` 尾缀则返回 `Ok(Some(Self))`。
     pub fn try_from_path(path: impl AsRef<Path>) -> Result<Option<Self>> {
         Ok(UpkgReader::try_open(path)?.map(Self::from_reader))
     }
 
-    /// 从已打开的 `UpkgReader` 包装构建 `PayloadSource`。
     #[must_use]
     pub fn from_reader(reader: UpkgReader) -> Self {
         Self { reader }
     }
 
-    /// 配置解压总字节数上限。
     #[must_use]
     pub fn with_max_extract_bytes(mut self, max_bytes: u64) -> Self {
         self.reader = self.reader.with_max_extract_bytes(max_bytes);
         self
     }
 
-    /// 获取底层 `UpkgReader` 引用。
     #[must_use]
     pub fn reader(&self) -> &UpkgReader {
         &self.reader
@@ -820,7 +760,6 @@ mod tests {
     use crate::format::{UPKG_FOOTER_MAGIC, UPKG_FOOTER_SIZE, UPKG_MAGIC, UpkgFooter};
     use crate::packer::UpkgPacker;
 
-    /// 构造用于测试 `try_open` 的最小合法安装清单。
     fn sample_manifest() -> InstallerManifest {
         InstallerManifest {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -868,7 +807,6 @@ mod tests {
     fn try_open_returns_none_for_plain_stub() {
         let tmp = TempDir::new().expect("tempdir");
 
-        // 小于 72 字节的纯 Stub。
         let tiny_stub = tmp.path().join("tiny_stub.exe");
         std::fs::write(&tiny_stub, b"PLAIN_STUB").expect("write tiny stub");
         assert!(
@@ -882,7 +820,6 @@ mod tests {
                 .is_none()
         );
 
-        // 大于等于 72 字节但末尾无 UPKG 魔数的纯 Stub。
         let large_stub = tmp.path().join("large_stub.exe");
         std::fs::write(&large_stub, vec![0x41u8; UPKG_FOOTER_SIZE + 128])
             .expect("write large stub");
@@ -897,7 +834,6 @@ mod tests {
     fn try_open_returns_none_for_corrupted_footer() {
         let tmp = TempDir::new().expect("tempdir");
 
-        // 含合法起止魔数，但 manifest_len 越界导致尾缀布局无效。
         let bad_layout_path = tmp.path().join("corrupted_layout.exe");
         let footer = UpkgFooter::new(1024, 512, [0xAAu8; 32]);
         let mut bytes = vec![0u8; 16];
@@ -909,7 +845,6 @@ mod tests {
                 .is_none()
         );
 
-        // 含合法起止魔数，但 reserved 非零导致尾缀解码失败。
         let bad_reserved_path = tmp.path().join("corrupted_reserved.exe");
         let mut footer_bytes = [0u8; UPKG_FOOTER_SIZE];
         footer_bytes[0..8].copy_from_slice(&UPKG_MAGIC);

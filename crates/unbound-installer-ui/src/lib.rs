@@ -1,11 +1,3 @@
-//! `unbound-installer-ui`：基于 Unbound-UI 的静谧剧场（Editorial Noir / Ivory）图形安装向导与无头状态机。
-//!
-//! - [`view_model`] 提供与渲染解耦的纯 Rust 向导状态机 [`WizardViewModel`]；
-//! - [`i18n`] 提供多语言国际化支持（[`Locale`] 与 [`UiStrings`]）；
-//! - [`extension`] 提供 L2 向导页面覆写与自定义步骤扩展接缝（[`WizardExtension`] 与 [`CustomPageSpec`]）；
-//! - [`editorial_theme`] 提供 ADR-0169 双主题自定义调色板与应用级组件默认样式表；
-//! - [`app`] 提供基于 `unbound-app`、`unbound-widgets` 与 `unbound-platform` 的向导应用壳 [`InstallerApp`] 与启动入口 [`run_installer_gui`]。
-
 pub mod app;
 mod editorial_theme;
 pub mod extension;

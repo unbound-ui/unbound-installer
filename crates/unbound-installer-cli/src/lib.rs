@@ -1,5 +1,3 @@
-//! `unbound-installer-cli`：面向开发者与 CI 的 `UPKG` 安装包构建、校验与检视 CLI。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -161,7 +159,6 @@ pub struct VerifyArgs {
     pub package: PathBuf,
 }
 
-/// 解析进程命令行参数并执行对应子命令，返回可打印的标准输出文本。
 pub fn run_cli(cli: Cli) -> Result<String> {
     match cli.command {
         CliCommand::Init(args) => {
@@ -204,7 +201,6 @@ pub fn run_cli(cli: Cli) -> Result<String> {
     }
 }
 
-/// 按 TOML 基础字符串规范转义特殊字符与控制字符，防止 CLI 参数注入伪造清单节或字段。
 fn escape_toml_basic_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -224,7 +220,6 @@ fn escape_toml_basic_string(raw: &str) -> String {
     out
 }
 
-/// 生成规范的模板 `installer.toml` 内容（全英文注释与示例字段）并校验可解析性。
 pub fn render_manifest_template(app_id: &str, name: &str, version: &str) -> Result<String> {
     let exe_slug_raw = app_id
         .rsplit('.')
@@ -290,12 +285,10 @@ use_mica = true
 "#
     );
 
-    // 校验模板本身符合清单约束，防止传入非法 app_id 或 version 产生无效文件。
     let _ = InstallerManifest::from_toml_str(&template)?;
     Ok(template)
 }
 
-/// 执行 `init` 命令：写出模板 `installer.toml`。
 pub fn cmd_init(args: &InitArgs) -> Result<PathBuf> {
     let content = render_manifest_template(&args.app_id, &args.name, &args.version)?;
     if let Some(parent) = args.output.parent()
@@ -307,13 +300,11 @@ pub fn cmd_init(args: &InitArgs) -> Result<PathBuf> {
     Ok(args.output.clone())
 }
 
-/// 执行 `validate` 命令：读取、解析并语义校验清单文件。
 pub fn cmd_validate(manifest_path: &Path) -> Result<InstallerManifest> {
     let content = fs::read_to_string(manifest_path)?;
     InstallerManifest::from_toml_str(&content)
 }
 
-/// 执行 `pack` 命令：打包 `UPKG` 并在提供 `--sign-hook` 时触发外部签名钩子。
 pub fn cmd_pack(args: &PackArgs) -> Result<PackSummary> {
     let manifest = cmd_validate(&args.manifest)?;
     let mut packer = UpkgPacker::new().with_compression_level(args.level)?;
@@ -329,20 +320,17 @@ pub fn cmd_pack(args: &PackArgs) -> Result<PackSummary> {
     Ok(summary)
 }
 
-/// 执行 `inspect` 命令：零解压读取 `UPKG` 安装包元数据。
 pub fn cmd_inspect(package_path: &Path) -> Result<UpkgInspection> {
     let reader = UpkgReader::open(package_path)?;
     reader.inspect()
 }
 
-/// 执行 `verify` 命令：全量流式校验 `UPKG` SHA-256 完整性，返回十六进制摘要。
 pub fn cmd_verify(package_path: &Path) -> Result<String> {
     let reader = UpkgReader::open(package_path)?;
     reader.verify_integrity()?;
     Ok(reader.footer().sha256_hex())
 }
 
-/// 执行外部签名钩子命令，并将输出包路径作为参数及环境变量 `UPKG_OUTPUT_PATH` 传入。
 fn run_sign_hook(hook_cmd: &str, output_path: &Path) -> Result<()> {
     let trimmed = hook_cmd.trim();
     if trimmed.is_empty() {
@@ -383,7 +371,6 @@ fn run_sign_hook(hook_cmd: &str, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 格式化打包结果的人类可读摘要。
 fn format_pack_summary(output_path: &Path, summary: &PackSummary) -> String {
     format!(
         "Packed {}\n  stub_bytes:     {}\n  manifest_bytes: {}\n  payload_bytes:  {}\n  total_bytes:    {}\n  file_count:     {}\n  sha256:         {}",
@@ -397,7 +384,6 @@ fn format_pack_summary(output_path: &Path, summary: &PackSummary) -> String {
     )
 }
 
-/// 格式化安装包元数据的人类可读检视文本。
 fn format_inspection(info: &UpkgInspection) -> String {
     let mut lines = vec![
         format!("UPKG Format v{} (flags: {})", info.version, info.flags),
@@ -458,7 +444,6 @@ mod tests {
         fs::write(source_dir.join("demo.exe"), b"binary-content-v1").expect("write binary");
         fs::write(source_dir.join("readme.txt"), b"hello world").expect("write readme");
 
-        // 1. init 生成清单模板。
         let init_args = InitArgs {
             output: manifest_path.clone(),
             app_id: "com.unbound.demo".to_owned(),
@@ -468,12 +453,10 @@ mod tests {
         let created = cmd_init(&init_args).expect("init manifest");
         assert_eq!(created, manifest_path);
 
-        // 2. validate 校验通过。
         let manifest = cmd_validate(&manifest_path).expect("validate manifest");
         assert_eq!(manifest.app.id, "com.unbound.demo");
         assert_eq!(manifest.app.version, "1.0.0");
 
-        // 3. pack 打包（包含可选签名钩子验证）。
         let hook_marker = tmp.path().join("signed.marker");
         let sign_hook = if cfg!(unix) {
             Some(format!(
@@ -500,7 +483,6 @@ mod tests {
             assert_eq!(recorded, package_path.to_string_lossy());
         }
 
-        // 4. inspect 零解压读取元数据与 JSON 输出。
         let inspection = cmd_inspect(&package_path).expect("inspect package");
         assert_eq!(inspection.manifest.app.id, "com.unbound.demo");
         assert_eq!(inspection.sha256_hex, summary.sha256_hex);
@@ -516,11 +498,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
         assert_eq!(parsed["manifest"]["app"]["id"], "com.unbound.demo");
 
-        // 5. verify 全量校验通过。
         let verified_hex = cmd_verify(&package_path).expect("verify package");
         assert_eq!(verified_hex, summary.sha256_hex);
 
-        // 6. 篡改载荷区单字节后，verify 必须返回 IntegrityError。
         let payload_offset = UpkgReader::open(&package_path)
             .expect("open")
             .layout()
@@ -561,7 +541,6 @@ mod tests {
         fs::create_dir_all(&source_dir).expect("create payload dir");
         fs::write(source_dir.join("demo.exe"), b"binary").expect("write binary");
 
-        // 构造最小合法 PNG 头（含 32x32 IHDR）。
         let mut png_bytes = Vec::new();
         png_bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         png_bytes.extend_from_slice(&13u32.to_be_bytes());
@@ -622,7 +601,6 @@ mod tests {
         assert!(escaped.contains("\\\"Evil\\\""));
         assert!(escaped.contains("\\n[hooks]"));
 
-        // 注入的引号与换行被转义为普通 TOML 字符串字面量后，会因快捷方式名称校验拦截而不会变成新节注入。
         let err = super::render_manifest_template("com.example.safe", injected_name, "1.0.0")
             .expect_err("control/newline in shortcut name should be rejected by validation");
         assert!(
@@ -630,7 +608,6 @@ mod tests {
             "expected ManifestValidation rather than TOML parse injection, got: {err}"
         );
 
-        // 含引号名称经转义后为合法 TOML 字符串，不会引发 TOML 语法注入，而是由路径合法性校验拦截。
         let quoted_name = "My \"Quoted\" App";
         let quoted_err =
             super::render_manifest_template("com.example.quoted", quoted_name, "1.0.0")
@@ -640,7 +617,6 @@ mod tests {
             "expected ManifestValidation for escaped quote in path, got: {quoted_err}"
         );
 
-        // 合法字符（如撇号与括号）渲染后应可通过完整解析与校验且保持原值。
         let safe_special = "My 'Demo' App (Beta)";
         let toml = super::render_manifest_template("com.example.special", safe_special, "1.0.0")
             .expect("safe special name should render valid TOML");

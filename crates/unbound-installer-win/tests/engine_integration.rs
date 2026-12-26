@@ -1,5 +1,3 @@
-//! 基于 `MockSystemAdapter`（及非 Windows `NativeSystemAdapter`）与 `InstallEngine` 的全面端到端集成测试。
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +16,6 @@ use unbound_installer_core::{
 };
 use unbound_installer_win::MockSystemAdapter;
 
-/// 内存载荷源，将组件映射为内存文件表并通过 `SystemAdapter` 写入目标安装目录。
 struct InMemoryPayload<'a> {
     manifest: InstallerManifest,
     files_by_prefix: BTreeMap<String, Vec<(String, Vec<u8>)>>,
@@ -27,7 +24,6 @@ struct InMemoryPayload<'a> {
 }
 
 impl<'a> InMemoryPayload<'a> {
-    /// 构造指定清单与文件映射的内存载荷源。
     fn new(
         manifest: InstallerManifest,
         files_by_prefix: BTreeMap<String, Vec<(String, Vec<u8>)>>,
@@ -41,7 +37,6 @@ impl<'a> InMemoryPayload<'a> {
         }
     }
 
-    /// 设定虚拟内嵌载荷前的纯 Stub 字节长度。
     fn with_stub_size(mut self, stub_size: u64) -> Self {
         self.stub_size = Some(stub_size);
         self
@@ -83,7 +78,6 @@ impl PayloadSource for InMemoryPayload<'_> {
     }
 }
 
-/// 构造包含多组件、快捷方式、PATH、文件关联、注册表与钩子的标准测试清单。
 fn build_sample_manifest(version: &str) -> InstallerManifest {
     InstallerManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
@@ -251,7 +245,6 @@ fn build_sample_manifest(version: &str) -> InstallerManifest {
     }
 }
 
-/// 构造 v1.0.0 载荷文件映射。
 fn build_v1_payload_files() -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -273,7 +266,6 @@ fn build_v1_payload_files() -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
     map
 }
 
-/// 构造 v2.0.0 载荷文件映射（移除 legacy.dll，新增 engine_v2.dll）。
 fn build_v2_payload_files() -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -302,7 +294,6 @@ fn fresh_install_full_pipeline_with_dependencies_and_registrations() {
     let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
     let engine = InstallEngine::new(&sys);
 
-    // 仅显式请求 cli 组件，验证引擎自动展开其依赖 core。
     let mut req = InstallRequest::for_manifest(manifest, InstallAction::Install);
     req.selected_components = vec!["cli".to_owned()];
 
@@ -326,10 +317,8 @@ fn fresh_install_full_pipeline_with_dependencies_and_registrations() {
     assert!(sys.path_exists(&outcome.install_dir.join("uninstall.exe")));
     assert!(sys.path_exists(&InstallReceipt::receipt_path(&outcome.install_dir)));
 
-    // 验证仅创建了 core 对应的 2 个快捷方式（docs 未选中）。
     assert_eq!(sys.shortcuts().len(), 2);
 
-    // 验证 PATH、文件关联、注册表、ARP 与广播计数。
     assert_eq!(sys.path_entries(InstallScope::PerUser).len(), 1);
     assert_eq!(sys.file_associations().len(), 1);
     assert_eq!(sys.file_associations()[0].extension, ".udemo");
@@ -360,7 +349,6 @@ fn fresh_install_full_pipeline_with_dependencies_and_registrations() {
     assert_eq!(arp.publisher, "Unbound UI");
     assert_eq!(sys.broadcast_count(), 1);
 
-    // 验证前置与后置钩子按顺序执行。
     let cmds = sys.executed_commands();
     assert_eq!(cmds.len(), 2);
     assert_eq!(cmds[0].program, "pre-check.exe");
@@ -387,7 +375,6 @@ fn upgrade_from_v1_to_v2_updates_files_and_arp_version() {
         .expect("v1 install should succeed");
     assert!(sys.path_exists(&v1_outcome.install_dir.join("bin/legacy.dll")));
 
-    // 探测已有安装状态应识别为可升级。
     let v2_manifest = build_sample_manifest("2.0.0");
     let state = engine
         .detect_existing_install(&v2_manifest, InstallScope::PerUser, None)
@@ -412,7 +399,6 @@ fn upgrade_from_v1_to_v2_updates_files_and_arp_version() {
         )
         .expect("upgrade should succeed");
 
-    // 旧文件已清理，新文件已写入，ARP 与收据均更新至 2.0.0。
     assert!(!sys.path_exists(&v2_outcome.install_dir.join("bin/legacy.dll")));
     assert!(sys.path_exists(&v2_outcome.install_dir.join("bin/engine_v2.dll")));
     assert_eq!(
@@ -446,7 +432,6 @@ fn repair_restores_deleted_files_and_registrations() {
         )
         .expect("initial install should succeed");
 
-    // 人为破坏：删除主程序并清空一条注册表值。
     let exe_path = install_outcome.install_dir.join("bin/demo.exe");
     sys.remove_file(&exe_path)
         .expect("simulated corruption should delete exe");
@@ -492,7 +477,6 @@ fn modify_components_adds_and_removes_optional_components() {
     let manifest = build_sample_manifest("1.0.0");
     let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
 
-    // 初始安装全部组件（core + cli + docs）。
     let mut install_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     install_req.selected_components = vec!["core".to_owned(), "cli".to_owned(), "docs".to_owned()];
     let initial = engine
@@ -506,7 +490,6 @@ fn modify_components_adds_and_removes_optional_components() {
     assert!(sys.path_exists(&initial.install_dir.join("docs/manual.txt")));
     assert_eq!(sys.shortcuts().len(), 3);
 
-    // 修改组件：移除 docs，仅保留 core 与 cli。
     let mut modify_req = InstallRequest::for_manifest(manifest, InstallAction::Modify);
     modify_req.selected_components = vec!["core".to_owned(), "cli".to_owned()];
     let modified = engine
@@ -598,7 +581,6 @@ fn fault_injection_at_shortcut_rolls_back_cleanly() {
         InstallerError::System { ref operation, .. } if operation == "create_shortcut"
     ));
 
-    // 验证 LIFO 回滚后文件系统、快捷方式、PATH、注册表与 ARP 全部零残留。
     assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
     assert!(!sys.path_exists(&install_dir.join("bin/demo-cli.exe")));
     assert!(sys.shortcuts().is_empty());
@@ -643,7 +625,6 @@ fn fault_injection_at_path_add_rolls_back_shortcuts_and_files() {
 #[test]
 fn fault_injection_at_arp_rolls_back_all_side_effects_and_restores_previous_registry() {
     let sys = MockSystemAdapter::new();
-    // 预置一条已有注册表值，验证回滚时会精准恢复旧值而非直接删除。
     sys.write_registry(
         RegistryHive::CurrentUser,
         InstallScope::PerUser,
@@ -673,7 +654,6 @@ fn fault_injection_at_arp_rolls_back_all_side_effects_and_restores_previous_regi
         InstallerError::System { ref operation, .. } if operation == "register_arp"
     ));
 
-    // 所有新建文件、卸载器副本、快捷方式、PATH、文件关联与新增注册表项全部清理干净。
     assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
     assert!(!sys.path_exists(&install_dir.join("uninstall.exe")));
     assert!(sys.shortcuts().is_empty());
@@ -681,7 +661,6 @@ fn fault_injection_at_arp_rolls_back_all_side_effects_and_restores_previous_regi
     assert!(sys.file_associations().is_empty());
     assert!(sys.arp_entries().is_empty());
 
-    // 新增的 InstallDir 被回滚删除，原有的 SchemaRev 精准恢复为 99。
     assert_eq!(
         sys.registry_value(
             RegistryHive::CurrentUser,
@@ -718,7 +697,6 @@ fn fault_injection_during_upgrade_restores_v1_backup() {
         )
         .expect("v1 install should succeed");
 
-    // 升级到 v2.0.0 时在 ARP 阶段注入失败，验证备份还原到 v1.0.0。
     sys.inject_fail_on_arp();
     let v2_manifest = build_sample_manifest("2.0.0");
     let v2_payload = InMemoryPayload::new(v2_manifest.clone(), build_v2_payload_files(), &sys);
@@ -735,7 +713,6 @@ fn fault_injection_during_upgrade_restores_v1_backup() {
         InstallerError::System { ref operation, .. } if operation == "register_arp"
     ));
 
-    // v1 二进制、legacy.dll 与 v1 收据均从备份完整恢复，v2 新增文件已清理。
     assert_eq!(
         sys.read_file(&v1_outcome.install_dir.join("bin/demo.exe"))
             .expect("v1 binary should be restored"),
@@ -753,7 +730,6 @@ fn fault_injection_during_upgrade_restores_v1_backup() {
 #[test]
 fn preflight_blocks_running_process_and_allows_force() {
     let sys = MockSystemAdapter::new();
-    // 使用不同大小写验证进程名大小写不敏感匹配。
     sys.set_running_processes(vec!["DEMO.EXE".to_owned()]);
 
     let engine = InstallEngine::new(&sys);
@@ -772,7 +748,6 @@ fn preflight_blocks_running_process_and_allows_force() {
         matches!(err, InstallerError::ProcessRunning(ref procs) if procs == &vec!["demo.exe".to_owned()])
     );
 
-    // 启用 force 后可绕过进程拦截。
     let mut forced_req = InstallRequest::for_manifest(manifest, InstallAction::Install);
     forced_req.force = true;
     engine
@@ -816,7 +791,6 @@ fn per_machine_requires_elevation_and_records_relaunch_args() {
     let manifest = build_sample_manifest("1.0.0");
     let payload = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys);
 
-    // 未提权且不允许自动重启：直接返回 ElevationRequired，不调用 relaunch_elevated。
     let mut req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     req.scope = InstallScope::PerMachine;
     req.allow_elevation = false;
@@ -831,7 +805,6 @@ fn per_machine_requires_elevation_and_records_relaunch_args() {
     assert!(matches!(err, InstallerError::ElevationRequired));
     assert!(sys.relaunch_calls().is_empty());
 
-    // 允许提权重启时，应记录透传参数并返回 ElevationRequired 让当前进程退出。
     let mut relaunch_req = InstallRequest::for_manifest(manifest.clone(), InstallAction::Install);
     relaunch_req.scope = InstallScope::PerMachine;
     relaunch_req.allow_elevation = true;
@@ -858,7 +831,6 @@ fn per_machine_requires_elevation_and_records_relaunch_args() {
         ]]
     );
 
-    // 提权后 Per-Machine 安装顺利完成并写入 Machine 作用域。
     sys.set_elevated(true);
     let mut elevated_req = InstallRequest::for_manifest(manifest, InstallAction::Install);
     elevated_req.scope = InstallScope::PerMachine;
@@ -888,7 +860,6 @@ fn mock_command_handler_and_nth_write_fault_injection() {
             stderr: String::new(),
         })
     }));
-    // 第 2 次文件写入时触发故障注入。
     sys.inject_fail_on_nth_write(2);
 
     let engine = InstallEngine::new(&sys);
@@ -909,7 +880,6 @@ fn mock_command_handler_and_nth_write_fault_injection() {
         InstallerError::System { ref operation, .. } if operation == "write_file"
     ));
 
-    // 第 1 次写入的文件应已被回滚清理。
     assert!(!sys.path_exists(&install_dir.join("bin/demo.exe")));
     assert_eq!(sys.executed_commands().len(), 1);
 }
@@ -965,7 +935,6 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
     let sys = MockSystemAdapter::new();
     let engine = InstallEngine::new(&sys);
 
-    // 先完整安装 1.0.0 版本（不含外部钩子，聚焦系统集成项回滚）。
     let mut v1 = build_sample_manifest("1.0.0");
     v1.hooks = HooksSpec::default();
     let payload_v1 = InMemoryPayload::new(v1.clone(), build_v1_payload_files(), &sys);
@@ -987,7 +956,6 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
         "1.0.0"
     );
 
-    // 升级到 2.0.0 时在最后广播阶段注入失败，强制触发事务回滚。
     sys.set_fault_injection(unbound_installer_win::FaultInjection {
         fail_on_broadcast: true,
         ..unbound_installer_win::FaultInjection::default()
@@ -1005,13 +973,11 @@ fn upgrade_rollback_preserves_previous_arp_shortcuts_and_file_associations() {
         .expect_err("upgrade should fail on broadcast");
     assert!(matches!(err, InstallerError::System { .. }));
 
-    // 确认回滚后旧版 ARP 仍然存在且版本已恢复为 1.0.0。
     let restored_arp = sys
         .arp_entry(InstallScope::PerUser, "com.unbound.demo")
         .expect("previous ARP must be preserved after failed upgrade rollback");
     assert_eq!(restored_arp.display_version, "1.0.0");
 
-    // 确认旧版快捷方式与文件关联均未被回滚误删。
     for shortcut in &v1_receipt.shortcuts {
         assert!(
             sys.path_exists(shortcut),
@@ -1054,7 +1020,6 @@ fn uninstall_downgrades_locked_self_uninstaller_removal_to_warning() {
         .uninstaller_path
         .expect("uninstaller path");
 
-    // 通过包装适配器精准模拟仅锁定正在运行的 uninstall.exe（路径大小写与分隔符不同）。
     let receipt_path = InstallReceipt::receipt_path(&installed.install_dir);
     assert!(sys.path_exists(&receipt_path));
     struct LockedSelfUninstallerAdapter<'a> {
@@ -1290,16 +1255,13 @@ fn mock_adapter_budget_dedup_symlink_and_partial_permission_denied() {
     ]);
 
     let summary = budget.compute(&sys);
-    // 1. 零重复计费 + symlink 跳过 + 共享目录仅统计匹配 glob 的本应用文件。
     assert_eq!(summary.app.bytes, 4096);
     assert_eq!(summary.user_data_bytes(), 2048);
     assert_eq!(summary.regenerable_bytes(), 1024 + 512);
     assert_eq!(summary.total_bytes(), 4096 + 2048 + 1024 + 512);
-    // 2. 局部 PermissionDenied 仅跳过并计数，绝不退化为 0 或 Unknown。
     assert_eq!(summary.skipped_entries(), 1);
     assert!(!summary.all_warnings().is_empty());
 
-    // 3. 验证通过引擎卸载时，共享目录仅删 demo-*.json 而完整保留 other-app.json。
     let mut manifest = build_sample_manifest("1.0.0");
     manifest.storage_paths = vec![
         StoragePathSpec {
@@ -1338,14 +1300,12 @@ fn mock_adapter_budget_dedup_symlink_and_partial_permission_denied() {
         )
         .expect("install succeeds");
 
-    // 校验 ARP EstimatedSize 零重复计费（不包含 symlink 与 other-app.json）。
     let arp = sys
         .arp_entry(InstallScope::PerUser, &manifest.app.id)
         .expect("arp registered");
     assert!(arp.estimated_size_kb > 0);
     assert!(arp.estimated_size_kb < 64);
 
-    // 卸载：默认清理可再生资产（cache + runtime glob），保留 user_data 与跨应用文件。
     let uninst = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
     engine
         .execute(uninst, None, &NoopProgressSink, &cancel)
@@ -1356,7 +1316,6 @@ fn mock_adapter_budget_dedup_symlink_and_partial_permission_denied() {
     assert!(sys.path_exists(&install_out.install_dir.join("data/state.db")));
 }
 
-/// 构造单组件精简测试清单（便于按需定制卸载策略、注册表、快捷方式与钩子）。
 fn make_minimal_manifest(app_id: &str, version: &str) -> InstallerManifest {
     let mut manifest = build_sample_manifest(version);
     manifest.app.id = app_id.to_owned();
@@ -1425,13 +1384,11 @@ fn uninstall_uses_receipt_manifest_snapshot_for_processes_and_hooks_without_payl
         )
         .expect("install with snapshot");
 
-    // 校验安装期生成的 uninstall.exe 已被截断为纯 Stub，不包含载荷。
     let uninstaller_bytes = sys
         .read_file(&installed.install_dir.join("uninstall.exe"))
         .expect("read truncated uninstall.exe");
     assert_eq!(uninstaller_bytes, b"STUB_PURE");
 
-    // 模拟残留的真实进程仍在运行，且无载荷卸载时仅传入极简占位 manifest（依赖 receipt.manifest_snapshot）。
     sys.set_running_processes(vec!["real-helper.exe".to_owned()]);
     let minimal_manifest = make_minimal_manifest("com.unbound.snapshot", "1.0.0");
     let mut blocked_req =
@@ -1450,7 +1407,6 @@ fn uninstall_uses_receipt_manifest_snapshot_for_processes_and_hooks_without_payl
         InstallerError::ProcessRunning(ref procs) if procs.iter().any(|p| p == "real-helper.exe")
     ));
 
-    // 进程退出后无载荷卸载应成功执行快照中的 pre_uninstall 与 post_uninstall hooks。
     sys.set_running_processes(Vec::new());
     let mut ok_req = InstallRequest::for_manifest(minimal_manifest, InstallAction::Uninstall);
     ok_req.install_dir = Some(installed.install_dir.clone());
@@ -1500,7 +1456,6 @@ fn uninstall_owns_install_dir_and_globs_preserves_kept_nested_user_data() {
         )
         .expect("install owns");
 
-    // 模拟运行期动态写入：更新器产生的未登记脏文件、glob 备份文件、以及嵌套 user_data 目录。
     let runtime_dirty = installed.install_dir.join("updater/staging.tmp");
     let glob_old = installed.install_dir.join("demo.exe.old");
     let kept_user_file = installed.install_dir.join("user_data/profile.json");
@@ -1508,7 +1463,6 @@ fn uninstall_owns_install_dir_and_globs_preserves_kept_nested_user_data() {
     sys.seed_file(&glob_old, b"OLD".to_vec());
     sys.seed_file(&kept_user_file, b"USER_PROFILE".to_vec());
 
-    // 默认卸载（不勾选删除用户数据）：应清光脏文件与 glob 文件，但保留嵌套 user_data/profile.json。
     let mut uninstall_req = InstallRequest::for_manifest(manifest, InstallAction::Uninstall);
     uninstall_req.install_dir = Some(installed.install_dir.clone());
     uninstall_req.remove_data = false;
@@ -1560,7 +1514,6 @@ fn uninstall_prunes_created_registry_keys_and_respects_system_boundaries() {
     ];
 
     let sys = MockSystemAdapter::new();
-    // 预设系统公共键与既有父键（Software\Unbound 下已有其他应用的键）。
     sys.seed_registry_key(RegistryHive::CurrentUser, InstallScope::PerUser, "Software");
     sys.seed_registry_key(
         RegistryHive::CurrentUser,
@@ -1632,7 +1585,6 @@ fn uninstall_prunes_created_registry_keys_and_respects_system_boundaries() {
         InstallScope::PerUser,
         "Software\\Unbound\\RegTest"
     ));
-    // 既有父键与系统公共键必须完好保留。
     assert!(sys.has_registry_key(
         RegistryHive::CurrentUser,
         InstallScope::PerUser,
@@ -1692,7 +1644,6 @@ fn uninstall_cleans_stale_cross_scope_arp_and_prunes_empty_start_menu_subfolder(
         )
         .expect("install arp_sm");
 
-    // 额外在 PerMachine 作用域注入一条指向同一 install_dir 的旧 ARP 记录。
     sys.register_arp(&ArpEntry {
         app_id: manifest.app.id.clone(),
         display_name: manifest.app.name.clone(),
@@ -1813,7 +1764,6 @@ fn detect_existing_install_prefers_pe_version_over_stale_receipt() {
     sys.write_file(&exe_path, b"updated-binary-0.1.30").unwrap();
     sys.set_executable_version(&exe_path, "0.1.30.0");
 
-    // 模拟旧版自更新器未更新安装收据（收据停留在 0.1.26）
     let receipt = InstallReceipt {
         schema_version: CURRENT_SCHEMA_VERSION,
         app_id: "com.unbound.demo".to_owned(),
@@ -1979,11 +1929,9 @@ fn shortcut_create_preserves_aumid_icon_index_working_dir_and_refreshes_cache() 
     let sys = MockSystemAdapter::new();
     let engine = InstallEngine::new(&sys);
     let mut manifest = build_sample_manifest("1.0.0");
-    // 桌面快捷方式保留默认派生 AUMID，设置非零 icon_index 与自定义 working_dir。
     manifest.shortcuts[0].icon_index = 2;
     manifest.shortcuts[0].working_dir = Some("{install_dir}/bin".to_owned());
     manifest.shortcuts[0].app_user_model_id = None;
-    // 开始菜单快捷方式显式配置自定义 AUMID 与 icon_index。
     manifest.shortcuts[1].icon_index = 3;
     manifest.shortcuts[1].app_user_model_id = Some("Unbound.Demo.StartMenu".to_owned());
 
@@ -2020,7 +1968,6 @@ fn shortcut_create_preserves_aumid_icon_index_working_dir_and_refreshes_cache() 
     );
     assert_eq!(sys.shortcut_cache_refreshes(), vec![InstallScope::PerUser]);
 
-    // 卸载后应再次触发快捷方式缓存刷新。
     engine
         .execute(
             InstallRequest::for_manifest(manifest, InstallAction::Uninstall),
@@ -2061,7 +2008,6 @@ fn upgrade_shortcut_overwrite_rolls_back_previous_shortcut_on_failure() {
         .read_file(&desktop_lnk)
         .expect("v1 shortcut bytes should exist");
 
-    // 升级到 v2 修改桌面快捷方式参数、图标索引与 AUMID，并在 ARP 阶段注入失败触发回滚。
     let mut v2_manifest = build_sample_manifest("2.0.0");
     v2_manifest.shortcuts[0].arguments = Some("--v2-updated".to_owned());
     v2_manifest.shortcuts[0].icon_index = 4;
@@ -2082,7 +2028,6 @@ fn upgrade_shortcut_overwrite_rolls_back_previous_shortcut_on_failure() {
         InstallerError::System { ref operation, .. } if operation == "register_arp"
     ));
 
-    // 回滚后原桌面 `.lnk` 字节内容必须完整复原为 v1 状态。
     let restored_bytes = sys
         .read_file(&desktop_lnk)
         .expect("v1 shortcut bytes should be restored after rollback");
@@ -2121,7 +2066,6 @@ fn per_user_cross_account_elevation_emits_diagnostic_warning() {
 
 #[test]
 fn locked_shortcut_removal_falls_back_to_reboot_delete_or_warns() {
-    // 场景 1：允许登记重启删除时，锁定的快捷方式应进入 reboot_delete_paths 且卸载成功。
     let sys_reboot = MockSystemAdapter::new();
     let engine_reboot = InstallEngine::new(&sys_reboot);
     let manifest = build_sample_manifest("1.0.0");
@@ -2160,7 +2104,6 @@ fn locked_shortcut_removal_falls_back_to_reboot_delete_or_warns() {
     );
     assert!(uninst_reboot.warnings.is_empty());
 
-    // 场景 2：无管理员权限登记重启删除时，卸载不中断并记录告警。
     let sys_warn = MockSystemAdapter::new();
     let engine_warn = InstallEngine::new(&sys_warn);
     let payload_warn = InMemoryPayload::new(manifest.clone(), build_v1_payload_files(), &sys_warn);
@@ -2216,7 +2159,6 @@ fn artifact_registry_projects_only_declared_items_and_never_exposes_registry_ent
         )
         .expect("install should succeed");
 
-    // 确认清单确实写入了自定义注册表项，但维护协议严禁自动暴露。
     assert!(sys.registry_len() > 0);
 
     let registry = ArtifactRegistry::with_builtins();
@@ -2262,7 +2204,6 @@ fn artifact_registry_projects_only_declared_items_and_never_exposes_registry_ent
     assert!(resp.artifacts[0].label.contains_key("en"));
     assert!(resp.artifacts[0].label.contains_key("zh-CN"));
 
-    // 未声明 PATH 与文件关联、且无快照字段的旧收据应动态过滤或平滑降级为空列表。
     let mut receipt = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
         .expect("load receipt")
         .expect("receipt exists");
@@ -2291,11 +2232,6 @@ fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_al
 
     let registry = ArtifactRegistry::with_builtins();
 
-    // 1. 人为制造 4 类产物的缺失/漂移状态：
-    // - 桌面快捷方式：删除（Missing）
-    // - 开始菜单快捷方式：覆写为错误目标（Drifted）
-    // - PATH 条目：从系统移除（Missing）
-    // - 文件关联：改写 ProgID 使其漂移（Drifted）
     let desktop_lnk = sys
         .shortcuts()
         .iter()
@@ -2356,7 +2292,6 @@ fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_al
         ArtifactState::Drifted
     );
 
-    // 2. 批量执行 Repair，4 类产物全部恢复为 Present，且 AUMID 与图标回退正确。
     let repair_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![
@@ -2412,7 +2347,6 @@ fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_al
         Some("--from-shortcut")
     );
 
-    // 3. 再次重复 Repair 应幂等返回 Unchanged。
     let idempotent = registry
         .apply_install_dir(&sys, &out.install_dir, &repair_plan)
         .expect("idempotent repair should succeed");
@@ -2424,7 +2358,6 @@ fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_al
             .all(|r| r.outcome == ArtifactOperationOutcome::Unchanged)
     );
 
-    // 4. 批量禁用全部 4 类可选产物，核验磁盘、系统注册表与收据全部同步清空。
     let disable_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![
@@ -2478,7 +2411,6 @@ fn artifact_providers_handle_missing_drifted_repair_disable_and_enable_across_al
     assert!(receipt_after_disable.path_entries.is_empty());
     assert!(receipt_after_disable.file_associations.is_empty());
 
-    // 5. 重新启用全部 4 类产物，核验恢复并同步收据。
     let enable_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![
@@ -2551,7 +2483,6 @@ fn artifact_registry_blocks_disabling_mandatory_artifacts_but_allows_repair() {
         .expect("desktop descriptor should exist");
     assert!(desktop_desc.mandatory);
 
-    // 尝试禁用必选产物必须被拦截且保持原快捷方式不受损。
     let disable_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
         operations: vec![ArtifactOperation {
@@ -2573,7 +2504,6 @@ fn artifact_registry_blocks_disabling_mandatory_artifacts_but_allows_repair() {
             .is_some_and(|msg| msg.contains("mandatory"))
     );
 
-    // 删除该必选快捷方式后，允许执行 Repair 将其恢复。
     let desktop_lnk = sys
         .shortcuts()
         .iter()
@@ -2626,12 +2556,10 @@ fn artifact_registry_aggregates_partial_failures_and_rolls_back_failed_operation
 
     let registry = ArtifactRegistry::with_builtins();
 
-    // 注入文件关联注册失败，而桌面快捷方式启用应成功 -> 整体返回 Partial 且收据仅同步成功项。
     sys.inject_fail_on_file_association();
     let mut receipt = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
         .expect("load receipt")
         .expect("receipt exists");
-    // 先将文件关联从系统移除以触发重新注册。
     sys.unregister_file_association(".udemo", "Unbound.Demo.Document", InstallScope::PerUser)
         .expect("unregister assoc");
     receipt.file_associations.clear();
@@ -2661,7 +2589,6 @@ fn artifact_registry_aggregates_partial_failures_and_rolls_back_failed_operation
     assert_eq!(result.results[1].new_state, ArtifactState::Missing);
     assert!(result.results[1].error.is_some());
 
-    // 核验成功项已持久化至收据，失败项未污染收据。
     let persisted = InstallReceipt::load_from_adapter(&sys, &out.install_dir)
         .expect("reload receipt")
         .expect("receipt exists");
@@ -2673,7 +2600,6 @@ fn artifact_registry_aggregates_partial_failures_and_rolls_back_failed_operation
     );
     assert!(persisted.file_associations.is_empty());
 
-    // 验证当收据写回失败时，已提交的 PATH 变更经由 TransactionJournal LIFO 完整回滚。
     sys.inject_fail_on_write_path(".unbound-installer-receipt.json");
     let path_plan = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
@@ -2699,7 +2625,6 @@ fn artifact_disable_optional_shortcut_prevents_resurrection_on_subsequent_upgrad
     let manifest_v1 = build_sample_manifest("1.0.0");
     let payload_v1 = InMemoryPayload::new(manifest_v1.clone(), build_v1_payload_files(), &sys);
 
-    // 1. 首次安装 v1.0.0（桌面与开始菜单可选快捷方式均已创建）。
     let install_out = engine
         .execute(
             InstallRequest::for_manifest(manifest_v1, InstallAction::Install),
@@ -2710,7 +2635,6 @@ fn artifact_disable_optional_shortcut_prevents_resurrection_on_subsequent_upgrad
         .expect("v1 install should succeed");
     assert_eq!(sys.shortcuts().len(), 2);
 
-    // 2. 通过维护代理禁用可选桌面快捷方式。
     let registry = ArtifactRegistry::with_builtins();
     let disable_desktop = ArtifactsApplyPlan {
         protocol_version: ARTIFACTS_PROTOCOL_VERSION,
@@ -2728,7 +2652,6 @@ fn artifact_disable_optional_shortcut_prevents_resurrection_on_subsequent_upgrad
         .expect("load receipt")
         .expect("receipt exists");
 
-    // 3. 核验 ADR-0004：无论 Interactive 还是 Silent 升级推导，桌面快捷方式均保持关闭（不复活）。
     let manifest_v2 = build_sample_manifest("2.0.0");
     let defaults_interactive = resolve_shortcut_defaults(
         &manifest_v2,
@@ -2749,7 +2672,6 @@ fn artifact_disable_optional_shortcut_prevents_resurrection_on_subsequent_upgrad
     assert!(!defaults_silent.desktop);
     assert!(defaults_silent.start_menu);
 
-    // 4. 执行 v2.0.0 升级，核验桌面快捷方式未复活而开始菜单快捷方式完好保留。
     let payload_v2 = InMemoryPayload::new(manifest_v2.clone(), build_v2_payload_files(), &sys);
     let mut upgrade_req = InstallRequest::for_manifest(manifest_v2, InstallAction::Upgrade);
     upgrade_req.create_desktop_shortcuts = defaults_silent.desktop;
@@ -2810,7 +2732,6 @@ fn artifact_registry_enforces_protocol_version_and_per_machine_elevation() {
 
     let registry = ArtifactRegistry::with_builtins();
 
-    // 降权后查询应如实声明 elevation_required = true，且写操作返回 ElevationRequired。
     sys.set_elevated(false);
     let query = registry
         .query_install_dir(&sys, &out.install_dir)
@@ -2830,7 +2751,6 @@ fn artifact_registry_enforces_protocol_version_and_per_machine_elevation() {
         .expect_err("non-elevated per-machine apply must fail");
     assert!(matches!(elev_err, InstallerError::ElevationRequired));
 
-    // 不支持的协议版本必须被拒绝。
     sys.set_elevated(true);
     let bad_version_plan = ArtifactsApplyPlan {
         protocol_version: 99,

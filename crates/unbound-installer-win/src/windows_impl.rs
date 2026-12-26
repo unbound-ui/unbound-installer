@@ -1,8 +1,3 @@
-//! Windows 平台原生系统集成适配器（`WindowsSystemAdapter`）。
-//!
-//! 通过官方 `windows` crate 直接调用 Win32 注册表、UAC、Shell 快捷方式（COM `IShellLinkW`）、
-//! PATH 广播、文件关联通知与 ToolHelp 进程快照 API。
-
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -76,43 +71,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HRESULT, Interface, PCWSTR, PWSTR, w};
 
-/// 用户级环境变量注册表子键路径。
 const USER_ENV_SUBKEY: &str = "Environment";
 
-/// 系统级环境变量注册表子键路径。
 const MACHINE_ENV_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
-/// ARP 卸载入口注册表根子键路径。
 const ARP_UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
-/// Windows 文件关联注册表根子键路径。
 const CLASSES_SUBKEY_ROOT: &str = r"Software\Classes";
 
-/// `SendMessageTimeoutW` 广播环境变量变更时的单窗口超时时间（毫秒）。
 const BROADCAST_TIMEOUT_MS: u32 = 5_000;
 
-/// 注册表读取遇 `ERROR_MORE_DATA`（并发写入扩容）时的最大重试次数。
 const MAX_REGISTRY_READ_RETRIES: usize = 8;
 
-/// 快捷方式写入/删除遇 OneDrive 同步锁或杀软短暂占用时的指数退避重试间隔（毫秒）。
 const SHORTCUT_IO_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 400, 800];
 
-/// 快捷方式原子写入临时文件的进程内单调递增序号。
 static SHORTCUT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Windows 平台原生 [`SystemAdapter`] 实现，直接集成真实 Win32 API。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsSystemAdapter;
 
 impl WindowsSystemAdapter {
-    /// 构造一个新的 Windows 原生系统适配器实例。
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 }
 
-/// Win32 `HANDLE` 的 RAII 守卫，离开作用域时自动关闭句柄。
 struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
@@ -124,7 +108,6 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Win32 注册表 `HKEY` 的 RAII 守卫，离开作用域时自动关闭键句柄。
 struct OwnedHkey(HKEY);
 
 impl Drop for OwnedHkey {
@@ -136,13 +119,11 @@ impl Drop for OwnedHkey {
     }
 }
 
-/// 当前线程 COM 套间初始化守卫，确保配对调用 `CoUninitialize`。
 struct ComGuard {
     should_uninitialize: bool,
 }
 
 impl ComGuard {
-    /// 以 STA 模式初始化当前线程 COM；若线程已用其他模型初始化则安全复用且不反初始化。
     fn initialize() -> Result<Self> {
         // SAFETY: 传入空保留指针与标准 STA 标志，满足 CoInitializeEx 调用契约。
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -243,7 +224,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             )
         };
 
-        // Win32 约定：ShellExecuteW 返回值大于 32 表示成功启动提权进程。
         let code = instance.0 as isize;
         if code <= 32 {
             return Err(sys_err(
@@ -341,7 +321,6 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
-        // 直接基于 symlink_metadata 判定，避免 Path::exists() 跟随链接导致悬空符号链接或失效 Junction 被静默跳过。
         remove_dir_all_clearing_readonly(path)?;
         Ok(())
     }
@@ -874,7 +853,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             }
         }
 
-        // 在保存前经 IPropertyStore 写入 System.AppUserModel.ID，支持 Win10/11 Toast 通知与任务栏分组。
         if let Some(aumid) = resolve_effective_aumid(req) {
             let property_store: IPropertyStore = shell_link.cast().map_err(|err| {
                 sys_err(
@@ -909,7 +887,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             )
         })?;
 
-        // 校验目标路径不是普通目录，并在落盘前移除已有符号链接/重解析点，避免覆写时跟随链接。
         if let Ok(meta) = fs::symlink_metadata(&lnk_path) {
             if is_reparse_or_symlink(&meta) {
                 remove_reparse_point_no_follow(&lnk_path, &meta)?;
@@ -924,7 +901,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             }
         }
 
-        // 先将 `.lnk` 写入同目录唯一临时文件，再经 MoveFileExW 原子替换目标文件，兼具崩溃安全与防符号链接跟随。
         let seq = SHORTCUT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_lnk_path = dir.join(format!(".unbound-lnk-{}-{seq}.tmp.lnk", std::process::id()));
         let tmp_lnk_wide = path_to_wide_null(&tmp_lnk_path);
@@ -959,7 +935,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             ));
         }
 
-        // 释放 COM 持久化句柄后再原子移动，确保 Windows 上无共享锁残留。
         drop(persist_file);
         drop(shell_link);
 
@@ -1421,7 +1396,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             self.read_registry(hive, scope, &ext_subkey, "")?
             && current_prog_id == prog_id
         {
-            // 仅删除扩展名主键的默认值并尝试删除空主键，避免误删其他程序的 OpenWithProgids 子键。
             self.delete_registry_value(hive, scope, &ext_subkey, "")?;
             let root = resolve_hkey(hive, scope);
             let ext_wide = to_wide_null(&ext_subkey);
@@ -1580,8 +1554,6 @@ impl SystemAdapter for WindowsSystemAdapter {
         let temp_dir = std::env::temp_dir();
         let pid = std::process::id();
 
-        // 硬性前置步骤：必须先将当前进程工作目录切离安装目录至 %TEMP%，
-        // 否则即使自身 EXE 已移出，RemoveDirectoryW 仍会返回 ERROR_SHARING_VIOLATION (32)。
         let temp_wide = path_to_wide_null(&temp_dir);
         // SAFETY: `temp_wide` 为以 NUL 结尾的有效 UTF-16 路径指针。
         unsafe { SetCurrentDirectoryW(PCWSTR(temp_wide.as_ptr())) }
@@ -1600,7 +1572,6 @@ impl SystemAdapter for WindowsSystemAdapter {
         let temp_orphan = temp_dir.join(format!("unbound-orphan-{pid}.exe"));
         let temp_orphan_wide = path_to_wide_null(&temp_orphan);
 
-        // 优先尝试不带 MOVEFILE_COPY_ALLOWED 的同卷重命名，将运行中的自身直接移出安装目录。
         // SAFETY: 源与目标均为以 NUL 结尾的有效 UTF-16 路径。
         let move_res = unsafe {
             MoveFileExW(
@@ -1619,7 +1590,6 @@ impl SystemAdapter for WindowsSystemAdapter {
         // SAFETY: 紧随 MoveFileExW 失败后读取当前线程 Win32 错误码。
         let move_err = unsafe { GetLastError() };
         if move_err == ERROR_NOT_SAME_DEVICE {
-            // 跨卷场景优先尝试同卷非受保护父目录下的兄弟临时名，保持退出瞬间安装目录同步归零。
             if let Some(parent) = install_dir.parent()
                 && is_safe_cleanup_path(parent, self)
             {
@@ -1640,7 +1610,6 @@ impl SystemAdapter for WindowsSystemAdapter {
                 }
             }
 
-            // 父目录受保护或不可写时，平滑回退至 %TEMP% 轻量孤儿清理接力进程（零 cmd.exe）。
             let cleanup_exe = temp_dir.join(format!("unbound-cleanup-{pid}.exe"));
             self.copy_file(exe_path, &cleanup_exe)?;
             let cleanup_args = vec![
@@ -1683,7 +1652,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             Err(_) => {
                 // SAFETY: 紧随失败调用读取线程错误码。
                 let code = unsafe { GetLastError() };
-                // Per-User 非管理员场景下写 PendingFileRenameOperations 返回 ERROR_ACCESS_DENIED (5)，按 best-effort 返回 Ok(false)。
                 if code == ERROR_ACCESS_DENIED {
                     Ok(false)
                 } else {
@@ -1743,8 +1711,6 @@ impl SystemAdapter for WindowsSystemAdapter {
             )
         };
 
-        // Win32 约定：ShellExecuteW 返回值大于 32 表示成功启动目标进程；
-        // 使用 "open" 动词可对 requireAdministrator 应用由 Shell 自动触发 UAC 提权并隔离 stdio 句柄。
         let code = instance.0 as isize;
         if code <= 32 {
             return Err(sys_err(
@@ -1759,11 +1725,9 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 
     fn schedule_orphan_self_cleanup(&self, exe_path: &Path) -> Result<()> {
-        // 先尝试 NTFS ADS 重命名 + FileDispositionInfo 自删（无需管理员权限，进程退出瞬间归零）。
         if try_ntfs_self_delete_via_ads(exe_path) {
             return Ok(());
         }
-        // 回退 best-effort 重启删除（非管理员遇 ERROR_ACCESS_DENIED 返回 Ok(false) 不报错）。
         let _ = self.schedule_delete_on_reboot(exe_path)?;
         Ok(())
     }
@@ -1801,7 +1765,6 @@ impl SystemAdapter for WindowsSystemAdapter {
     }
 }
 
-/// 无进程执行地读取 Windows PE 文件内嵌 `VS_VERSION_INFO` 版本字符串（优先 `ProductVersion` -> `FileVersion` -> `VS_FIXEDFILEINFO`）。
 fn read_pe_version_info(exe_path: &Path) -> Option<String> {
     use core::ffi::c_void;
 
@@ -1845,7 +1808,6 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
         .chain(std::iter::once(0))
         .collect();
 
-    // 安全说明：调用标准 Win32 version.dll 只读 API 解析 PE 资源块，所有指针均指向已分配缓冲区且严格校验返回长度。
     unsafe {
         let mut handle: u32 = 0;
         let size = GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle);
@@ -1863,7 +1825,6 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
             return None;
         }
 
-        // 读取语言/代码页翻译表；若缺失则回退至常见英文 Unicode（040904B0）
         let mut lang_pairs: Vec<(u16, u16)> = Vec::new();
         let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
         let mut trans_ptr: *const c_void = core::ptr::null();
@@ -1913,7 +1874,6 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
             }
         }
 
-        // 回退读取根块 VS_FIXEDFILEINFO
         let root_query: Vec<u16> = "\\\0".encode_utf16().collect();
         let mut info_ptr: *const c_void = core::ptr::null();
         let mut info_len: u32 = 0;
@@ -1947,7 +1907,6 @@ fn read_pe_version_info(exe_path: &Path) -> Option<String> {
     None
 }
 
-/// 在无控制台窗口与严格超时保护下执行已安装程序探测 CLI 版本输出。
 fn probe_cli_version_with_timeout(
     exe_path: &Path,
     args: &[String],
@@ -2000,7 +1959,6 @@ fn probe_cli_version_with_timeout(
     }
 }
 
-/// 构造系统适配器错误。
 fn sys_err(operation: &str, detail: impl Into<String>) -> InstallerError {
     InstallerError::System {
         operation: operation.to_owned(),
@@ -2008,7 +1966,6 @@ fn sys_err(operation: &str, detail: impl Into<String>) -> InstallerError {
     }
 }
 
-/// 检查 Win32 错误码，非 `ERROR_SUCCESS` 时转换为 `InstallerError::System`。
 fn check_win32(operation: &str, code: WIN32_ERROR) -> Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
@@ -2024,12 +1981,10 @@ fn check_win32(operation: &str, code: WIN32_ERROR) -> Result<()> {
     }
 }
 
-/// 判断 Win32 错误码是否表示注册表键或值不存在。
 fn is_not_found(code: WIN32_ERROR) -> bool {
     code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
 }
 
-/// 将核心层 `RegistryHive` 与安装作用域解析为 Win32 `HKEY`。
 fn resolve_hkey(hive: RegistryHive, scope: InstallScope) -> HKEY {
     match hive.resolve(scope) {
         RegistryHive::CurrentUser | RegistryHive::AutoScope => HKEY_CURRENT_USER,
@@ -2037,7 +1992,6 @@ fn resolve_hkey(hive: RegistryHive, scope: InstallScope) -> HKEY {
     }
 }
 
-/// 返回指定作用域下 PATH 环境变量所在的注册表根键与子键路径。
 fn path_registry_location(scope: InstallScope) -> (RegistryHive, &'static str) {
     match scope {
         InstallScope::PerUser => (RegistryHive::CurrentUser, USER_ENV_SUBKEY),
@@ -2045,7 +1999,6 @@ fn path_registry_location(scope: InstallScope) -> (RegistryHive, &'static str) {
     }
 }
 
-/// 向上查找路径自身或最近的已存在祖先目录，用于 `GetDiskFreeSpaceExW` 查询。
 fn find_existing_ancestor(path: &Path) -> PathBuf {
     let mut cursor = Some(path);
     while let Some(candidate) = cursor {
@@ -2057,7 +2010,6 @@ fn find_existing_ancestor(path: &Path) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"))
 }
 
-/// 解析指定快捷方式位置与安装作用域对应的 Windows 已知文件夹路径。
 fn resolve_known_folder(location: ShortcutLocation, scope: InstallScope) -> Result<PathBuf> {
     let folder_id = match (location, scope) {
         (ShortcutLocation::Desktop, InstallScope::PerUser) => &FOLDERID_Desktop,
@@ -2095,12 +2047,10 @@ fn resolve_known_folder(location: ShortcutLocation, scope: InstallScope) -> Resu
     Ok(PathBuf::from(resolved))
 }
 
-/// 将 UTF-8 字符串编码为以 NUL 结尾的 UTF-16 宽字符向量。
 fn to_wide_null(input: &str) -> Vec<u16> {
     input.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 将文件路径编码为以 NUL 结尾的 UTF-16 宽字符向量。
 fn path_to_wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -2108,7 +2058,6 @@ fn path_to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// 将字符串编码为带 NUL 终止符的 UTF-16LE 字节流（用于 `REG_SZ` / `REG_EXPAND_SZ`）。
 fn encode_utf16_bytes(input: &str) -> Vec<u8> {
     let wide = to_wide_null(input);
     let mut bytes = Vec::with_capacity(wide.len() * 2);
@@ -2118,7 +2067,6 @@ fn encode_utf16_bytes(input: &str) -> Vec<u8> {
     bytes
 }
 
-/// 将 `REG_SZ` / `REG_EXPAND_SZ` 的 UTF-16LE 字节流解码为 Rust 字符串并去除尾部 NUL。
 fn decode_utf16_bytes(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
     for &chunk in bytes.as_chunks::<2>().0 {
@@ -2130,7 +2078,6 @@ fn decode_utf16_bytes(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// 规范化 PATH 目录片段以进行大小写不敏感去重比对。
 fn normalize_path_segment(segment: &str) -> String {
     segment
         .trim()
@@ -2138,7 +2085,6 @@ fn normalize_path_segment(segment: &str) -> String {
         .replace('/', "\\")
 }
 
-/// 规范化 Windows 快捷方式目标路径，消除 8.3 短路径（如 `RUNNER~1`）与 `\\?\` 前缀差异。
 fn normalize_windows_target_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2158,7 +2104,6 @@ fn normalize_windows_target_path(raw: &str) -> String {
     normalize_path_segment(&stripped)
 }
 
-/// 清除 Windows 文件或目录的只读属性（`FILE_ATTRIBUTE_READONLY`），防止卸载删除被只读标记阻断。
 fn clear_readonly_attribute(path: &Path) {
     let wide = path_to_wide_null(path);
     // SAFETY: `wide` 为以 NUL 结尾的有效 UTF-16 路径指针。
@@ -2175,12 +2120,10 @@ fn clear_readonly_attribute(path: &Path) {
     }
 }
 
-/// 判断 `symlink_metadata` 对应的路径条目是否为符号链接或 NTFS 重解析点（含 Junction）。
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
-/// 仅解除符号链接或 NTFS 重解析点本身而不跟随目标（Windows 目录符号链接/Junction 必须用 `remove_dir`）。
 fn remove_reparse_point_no_follow(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
     clear_readonly_attribute(path);
     if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0 || meta.file_type().is_dir() {
@@ -2190,7 +2133,6 @@ fn remove_reparse_point_no_follow(path: &Path, meta: &fs::Metadata) -> std::io::
     }
 }
 
-/// 递归清除只读属性并删除目录树（遇重解析点/符号链接仅移除链接本身，不递归进入目标目录）。
 fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -2214,7 +2156,6 @@ fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
     fs::remove_dir(path)
 }
 
-/// 同步删除已清空的安装目录（清除只读属性后直接调用 `RemoveDirectoryW`）。
 fn sync_remove_empty_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -2230,13 +2171,9 @@ fn sync_remove_empty_dir(dir: &Path) -> Result<()> {
     })
 }
 
-/// 在 NTFS 卷上通过重命名主数据流至备用数据流（ADS）并标记 `FileDispositionInfo` 实现运行中 EXE 退出瞬间自删。
-///
-/// 该技术无需管理员权限、不依赖 `cmd.exe` 且不依赖重启；非 NTFS 卷（如 FAT32/exFAT）不支持时返回 `false`。
 fn try_ntfs_self_delete_via_ads(exe_path: &Path) -> bool {
     let wide = path_to_wide_null(exe_path);
 
-    // 1. 以 DELETE 权限打开自身并将默认数据流重命名为备用数据流 `:unbound_del`。
     // SAFETY: `wide` 为有效 UTF-16 路径指针，句柄由 OwnedHandle 管理关闭。
     let Ok(raw_h1) = (unsafe {
         CreateFileW(
@@ -2279,7 +2216,6 @@ fn try_ntfs_self_delete_via_ads(exe_path: &Path) -> bool {
         }
     }
 
-    // 2. 重新打开文件并设置 FileDispositionInfo { DeleteFile: true }，进程退出释放镜像后立即 unlink。
     // SAFETY: `wide` 为有效 UTF-16 路径指针，句柄由 OwnedHandle 管理关闭。
     let Ok(raw_h2) = (unsafe {
         CreateFileW(
@@ -2308,7 +2244,6 @@ fn try_ntfs_self_delete_via_ads(exe_path: &Path) -> bool {
     }
 }
 
-/// 解析快捷方式生效的 Windows `System.AppUserModel.ID`（显式配置优先，缺省由 `app_id` 合规派生）。
 fn resolve_effective_aumid(req: &ShortcutRequest) -> Option<String> {
     if let Some(explicit) = req
         .app_user_model_id
@@ -2326,7 +2261,6 @@ fn resolve_effective_aumid(req: &ShortcutRequest) -> Option<String> {
     }
 }
 
-/// 通知 Windows Shell 刷新指定快捷方式条目及其父目录的图标与展示缓存。
 fn notify_shortcut_shell_change(path: &Path, event: SHCNE_ID) {
     let path_wide = path_to_wide_null(path);
     // SAFETY: `path_wide` 以 NUL 结尾，符合 `SHCNF_PATHW` 指针约定。
@@ -2345,7 +2279,6 @@ fn notify_shortcut_shell_change(path: &Path, event: SHCNE_ID) {
     }
 }
 
-/// 通知 Windows Shell 刷新指定目录的视图与图标缓存。
 fn notify_shell_dir_updated(dir: &Path) {
     let dir_wide = path_to_wide_null(dir);
     // SAFETY: `dir_wide` 以 NUL 结尾，符合 `SHCNF_PATHW` 指针约定。
@@ -2359,7 +2292,6 @@ fn notify_shell_dir_updated(dir: &Path) {
     }
 }
 
-/// 判断 COM `HRESULT` 是否源于瞬时文件锁定、共享违例或访问拒绝（适合短退避重试）。
 fn is_retryable_hresult(hr: HRESULT) -> bool {
     const E_ACCESS_DENIED_U32: u32 = 0x8007_0005;
     const E_SHARING_VIOLATION_U32: u32 = 0x8007_0020;
@@ -2379,7 +2311,6 @@ fn is_retryable_hresult(hr: HRESULT) -> bool {
     )
 }
 
-/// 判断标准库 IO 错误是否源于 Windows 共享违例、文件锁或拒绝访问（适合短退避重试）。
 fn is_retryable_io_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -2387,7 +2318,6 @@ fn is_retryable_io_error(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-/// 检测当前已提权进程是否运行在与交互式登录会话不同的 Windows 账号下（Over-the-Shoulder UAC 提权）。
 fn is_cross_account_elevated() -> bool {
     let mut raw_token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` 返回伪句柄无需关闭，`raw_token` 为有效输出槽位。
@@ -2396,7 +2326,6 @@ fn is_cross_account_elevated() -> bool {
     }
     let token = OwnedHandle(raw_token);
 
-    // 优先通过 TokenLinkedToken 比较提权令牌与关联非提权令牌的 SID（精准零误报）。
     let mut linked = TOKEN_LINKED_TOKEN::default();
     let mut ret_len: u32 = 0;
     let linked_size = u32::try_from(size_of::<TOKEN_LINKED_TOKEN>()).unwrap_or(0);
@@ -2427,7 +2356,6 @@ fn is_cross_account_elevated() -> bool {
         }
     }
 
-    // 回退检查：无 linked token 时（如独立管理员凭据 runas），比对交互会话用户名与当前进程 USERNAME。
     if let (Some(session_user), Ok(process_user)) = (
         query_interactive_session_username(),
         std::env::var("USERNAME"),
@@ -2442,7 +2370,6 @@ fn is_cross_account_elevated() -> bool {
     false
 }
 
-/// 查询指定访问令牌的 `TOKEN_USER` 原始缓冲区（保证内部 `PSID` 指针在缓冲区存活期间有效）。
 fn query_token_user_buffer(token: HANDLE) -> Option<Vec<u8>> {
     let mut needed: u32 = 0;
     // SAFETY: 首次调用仅查询所需缓冲区字节数。
@@ -2465,7 +2392,6 @@ fn query_token_user_buffer(token: HANDLE) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// 查询当前 WTS 交互会话的登录用户名。
 fn query_interactive_session_username() -> Option<String> {
     let mut raw_ptr = PWSTR::null();
     let mut bytes_returned: u32 = 0;
@@ -2492,7 +2418,6 @@ fn query_interactive_session_username() -> Option<String> {
     name
 }
 
-/// 将以 NUL 结尾的 UTF-16 缓冲区解码为 `String`。
 fn decode_wide_null_buf(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
@@ -2516,7 +2441,6 @@ mod tests {
 
     use super::{ComGuard, WindowsSystemAdapter, clear_readonly_attribute, path_to_wide_null};
 
-    /// 退出作用域时兜底清理测试快捷方式文件的 RAII 守卫。
     struct TempShortcutGuard(PathBuf);
 
     impl Drop for TempShortcutGuard {
@@ -2528,7 +2452,6 @@ mod tests {
         }
     }
 
-    /// 通过 Win32 COM 读取 `.lnk` 的图标索引、工作目录、参数与 `PKEY_AppUserModel_ID`。
     fn inspect_lnk_via_com(lnk_path: &Path) -> (String, String, String, i32, String) {
         let _com = ComGuard::initialize().expect("COM initialize should succeed");
         // SAFETY: 当前线程已完成 COM 初始化，CLSID_ShellLink 为系统内置进程内组件。
@@ -2631,7 +2554,6 @@ mod tests {
         assert_eq!(read_idx, 2);
         assert_eq!(read_aumid, "Unbound.WinTest.Explicit");
 
-        // 设为只读属性后，验证 remove_shortcut 自动清除只读位并成功删除。
         let lnk_wide = path_to_wide_null(&lnk_path);
         // SAFETY: `lnk_wide` 为有效 UTF-16 路径。
         let attrs = unsafe { GetFileAttributesW(PCWSTR(lnk_wide.as_ptr())) };
@@ -2775,7 +2697,6 @@ mod tests {
             ProbeStatus::Present
         );
 
-        // 目标或参数变化后应探测为 Drifted。
         req.target = other_exe;
         assert_eq!(
             adapter.probe_shortcut(&req).expect("probe drifted"),
@@ -2783,7 +2704,6 @@ mod tests {
         );
     }
 
-    /// 创建无需管理员权限的 NTFS 目录 Junction（用于验证重解析点边界行为）。
     fn create_test_junction(link: &Path, target: &Path) {
         let link_win = link.to_string_lossy().replace('/', "\\");
         let target_win = target.to_string_lossy().replace('/', "\\");
@@ -2806,7 +2726,6 @@ mod tests {
         let adapter = WindowsSystemAdapter::new();
         let temp_dir = tempfile::tempdir().expect("tempdir should succeed");
 
-        // 1. 指向外部目录的顶层 Junction：应仅解除 Junction 本身，绝不删除外部目录内容。
         let external_dir = temp_dir.path().join("external_keep");
         fs::create_dir_all(&external_dir).expect("create external_dir");
         let sentinel = external_dir.join("sentinel.txt");
@@ -2828,7 +2747,6 @@ mod tests {
             b"KEEP_WIN"
         );
 
-        // 2. 悬空 Junction（目标已被删）：不应因 Path::exists() == false 而被静默跳过。
         let transient_target = temp_dir.path().join("transient_target");
         fs::create_dir_all(&transient_target).expect("create transient_target");
         let dangling_junction = temp_dir.path().join("dangling_junction");
@@ -2842,7 +2760,6 @@ mod tests {
             .expect("remove_dir_all should unlink dangling junction");
         assert!(fs::symlink_metadata(&dangling_junction).is_err());
 
-        // 3. 嵌套在目录树内的 Junction（含悬空嵌套 Junction）：仅解除 Junction 本身，绝不递归外部目标。
         let tree = temp_dir.path().join("install_tree");
         let sub_dir = tree.join("sub");
         fs::create_dir_all(&sub_dir).expect("create tree");

@@ -1,7 +1,3 @@
-//! 全平台可编程内存态系统适配器（`MockSystemAdapter`）与故障注入支持。
-//!
-//! 专为跨平台单元测试与事务引擎 LIFO 回滚验证设计，不产生任何真实操作系统副作用。
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,31 +9,22 @@ use unbound_installer_core::{
     SystemAdapter,
 };
 
-/// 默认模拟可用磁盘空间（10 GiB）。
 const DEFAULT_DISK_SPACE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// 默认模拟当前安装程序可执行文件路径。
 const DEFAULT_CURRENT_EXE: &str = "C:/Temp/unbound-setup.exe";
 
-/// 外部钩子命令处理回调类型别名。
 pub type CommandHandler =
     Arc<dyn Fn(&str, &[String], Option<&Path>) -> Result<CommandOutput> + Send + Sync>;
 
-/// 同步提权执行（`run_elevated_and_wait`）回调类型别名。
 pub type ElevatedRunHandler = Arc<dyn Fn(&[String]) -> Result<u32> + Send + Sync>;
 
-/// 单次已执行外部命令的审计记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutedCommand {
-    /// 被执行的程序路径或名称。
     pub program: String,
-    /// 传入的命令行参数列表。
     pub args: Vec<String>,
-    /// 执行时的工作目录。
     pub working_dir: Option<PathBuf>,
 }
 
-/// 内存注册表复合键（已将 `AutoScope` 解析为具体根键）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RegistryKey {
     hive: u8,
@@ -46,7 +33,6 @@ struct RegistryKey {
 }
 
 impl RegistryKey {
-    /// 按根键、作用域、子键与值名构造规范化内存注册表键。
     fn new(hive: RegistryHive, scope: InstallScope, subkey: &str, value_name: &str) -> Self {
         let resolved = hive.resolve(scope);
         let hive_id = match resolved {
@@ -62,38 +48,22 @@ impl RegistryKey {
     }
 }
 
-/// 可编程故障注入配置，用于精准触发各阶段失败以验证 `InstallEngine` 的 LIFO 回滚。
-///
-/// 每次命中的注入点在返回错误后会自动消费（disarm），避免阻断随后的事务回滚清理流程。
 #[derive(Debug, Clone, Default)]
 pub struct FaultInjection {
-    /// 当写入文件的路径包含指定子串时触发失败。
     pub fail_on_write_path: Option<String>,
-    /// 在第 N 次文件写入（从 1 开始计数）时触发失败。
     pub fail_on_nth_write: Option<usize>,
-    /// 创建快捷方式时触发失败；`Some(None)` 匹配任意快捷方式，`Some(Some(name))` 仅匹配指定名称。
     pub fail_on_shortcut: Option<Option<String>>,
-    /// 添加 PATH 条目时触发失败。
     pub fail_on_path_add: bool,
-    /// 注册文件关联时触发失败。
     pub fail_on_file_association: bool,
-    /// 注册 ARP 卸载入口时触发失败。
     pub fail_on_arp: bool,
-    /// 写入注册表时触发失败；`Some(None)` 匹配任意子键，`Some(Some(substr))` 仅匹配包含该子串的子键。
     pub fail_on_registry: Option<Option<String>>,
-    /// 调用提权重启时触发失败。
     pub fail_on_relaunch: bool,
-    /// 调用同步提权等待时模拟用户取消 UAC（返回 `InstallerError::ElevationCancelled`）。
     pub fail_on_elevated_run_cancelled: bool,
-    /// 启动目标应用程序时触发失败。
     pub fail_on_launch_application: bool,
-    /// 广播环境变量变更时触发失败。
     pub fail_on_broadcast: bool,
-    /// 按操作名称（如 `"write_file"`、`"register_arp"`）触发失败并附自定义错误信息。
     pub fail_on_operation: HashMap<String, String>,
 }
 
-/// `MockSystemAdapter` 内部互斥保护状态。
 struct MockState {
     env_vars: HashMap<String, String>,
     files: BTreeMap<PathBuf, Vec<u8>>,
@@ -136,7 +106,6 @@ struct MockState {
 }
 
 impl MockState {
-    /// 构建带 Windows 常用默认环境变量与初始状态的内存环境。
     fn new() -> Self {
         let mut env_vars = HashMap::new();
         env_vars.insert(
@@ -212,7 +181,6 @@ impl MockState {
         }
     }
 
-    /// 检查并消费通用操作名故障注入点。
     fn check_operation_fault(&mut self, operation: &str) -> Result<()> {
         if let Some(detail) = self.faults.fail_on_operation.remove(operation) {
             return Err(InstallerError::System {
@@ -223,7 +191,6 @@ impl MockState {
         Ok(())
     }
 
-    /// 确保目标路径的所有祖先目录均已在内存目录集合中登记。
     fn ensure_parent_dirs(&mut self, norm_path: &Path) {
         for ancestor in collect_ancestor_dirs(norm_path) {
             self.dirs.insert(ancestor);
@@ -231,7 +198,6 @@ impl MockState {
     }
 }
 
-/// 线程安全的全平台内存模拟系统适配器，完整实现 [`SystemAdapter`]。
 pub struct MockSystemAdapter {
     state: Mutex<MockState>,
 }
@@ -243,7 +209,6 @@ impl Default for MockSystemAdapter {
 }
 
 impl MockSystemAdapter {
-    /// 创建一个预置常用 Windows 环境变量的内存态系统适配器。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -251,34 +216,28 @@ impl MockSystemAdapter {
         }
     }
 
-    /// 获取内部互斥锁（容忍毒锁以保证测试断言不二次 panic）。
     fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 设置或覆盖内存环境变量。
     pub fn set_env_var(&self, name: impl Into<String>, value: impl Into<String>) {
         self.lock().env_vars.insert(name.into(), value.into());
     }
 
-    /// 配置模拟的磁盘可用空间（字节）。
     pub fn set_available_disk_space(&self, bytes: u64) {
         self.lock().available_disk_space = bytes;
     }
 
-    /// 配置模拟的管理员提权状态。
     pub fn set_elevated(&self, elevated: bool) {
         self.lock().is_elevated = elevated;
     }
 
-    /// 配置当前模拟运行中的进程名列表。
     pub fn set_running_processes(&self, names: Vec<String>) {
         self.lock().running_processes = names;
     }
 
-    /// 配置当前安装程序可执行文件路径并写入内存占位文件。
     pub fn set_current_executable(&self, path: impl AsRef<Path>, content: Vec<u8>) {
         let mut state = self.lock();
         let norm = normalize_path(path.as_ref());
@@ -287,15 +246,12 @@ impl MockSystemAdapter {
         state.current_executable = norm;
     }
 
-    /// 预置内存文件（不计入故障注入的写入计数器）。
-    /// 标记指定路径在扫描体积或列举目录时模拟 `PermissionDenied`（链式构造）。
     #[must_use]
     pub fn with_permission_denied(self, path: impl AsRef<Path>) -> Self {
         self.add_permission_denied(path);
         self
     }
 
-    /// 标记指定路径在扫描体积或列举目录时模拟 `PermissionDenied`。
     pub fn add_permission_denied(&self, path: impl AsRef<Path>) {
         let mut state = self.lock();
         let norm = normalize_path(path.as_ref());
@@ -304,14 +260,12 @@ impl MockSystemAdapter {
         state.permission_denied_paths.insert(norm);
     }
 
-    /// 标记指定路径为符号链接或目录联接，体积扫描时自动跳过以防循环（链式构造）。
     #[must_use]
     pub fn with_symlink(self, path: impl AsRef<Path>) -> Self {
         self.add_symlink(path);
         self
     }
 
-    /// 标记指定路径为符号链接或目录联接，体积扫描时自动跳过以防循环。
     pub fn add_symlink(&self, path: impl AsRef<Path>) {
         let mut state = self.lock();
         let norm = normalize_path(path.as_ref());
@@ -326,81 +280,66 @@ impl MockSystemAdapter {
         state.files.insert(norm, content.into());
     }
 
-    /// 预置指定可执行文件路径的 PE 版本元数据（模拟 Windows `VS_VERSION_INFO` 读取结果）。
     pub fn set_executable_version(&self, path: impl Into<PathBuf>, version: impl Into<String>) {
         let norm = normalize_path(&path.into());
         self.lock().executable_versions.insert(norm, version.into());
     }
 
-    /// 预置指定可执行文件路径执行 CLI 版本探测时的标准输出（模拟 `exe --version`）。
     pub fn set_cli_version_probe(&self, path: impl Into<PathBuf>, stdout: impl Into<String>) {
         let norm = normalize_path(&path.into());
         self.lock().cli_version_probes.insert(norm, stdout.into());
     }
 
-    /// 预置指定外部命令的返回结果。
     pub fn set_command_output(&self, program: impl Into<String>, output: CommandOutput) {
         self.lock().command_results.insert(program.into(), output);
     }
 
-    /// 注册自定义外部命令执行回调。
     pub fn set_command_handler(&self, handler: CommandHandler) {
         self.lock().command_handler = Some(handler);
     }
 
-    /// 整体替换当前的故障注入配置。
     pub fn set_fault_injection(&self, faults: FaultInjection) {
         self.lock().faults = faults;
     }
 
-    /// 清除所有待触发的故障注入点并重置写入计数器。
     pub fn clear_faults(&self) {
         let mut state = self.lock();
         state.faults = FaultInjection::default();
         state.write_counter = 0;
     }
 
-    /// 便捷配置：在写入包含指定子串的路径时注入失败。
     pub fn inject_fail_on_write_path(&self, pattern: impl Into<String>) {
         self.lock().faults.fail_on_write_path = Some(pattern.into());
     }
 
-    /// 便捷配置：在第 N 次写入文件时注入失败（从 1 开始计数）。
     pub fn inject_fail_on_nth_write(&self, nth: usize) {
         self.lock().faults.fail_on_nth_write = Some(nth);
     }
 
-    /// 便捷配置：创建快捷方式时注入失败（`None` 表示任意快捷方式）。
     pub fn inject_fail_on_shortcut(&self, shortcut_name: Option<String>) {
         self.lock().faults.fail_on_shortcut = Some(shortcut_name);
     }
 
-    /// 便捷配置：添加 PATH 条目时注入失败。
     pub fn inject_fail_on_path_add(&self) {
         self.lock().faults.fail_on_path_add = true;
     }
 
-    /// 便捷配置：注册文件关联时注入失败。
     pub fn inject_fail_on_file_association(&self) {
         self.lock().faults.fail_on_file_association = true;
     }
 
-    /// 便捷配置：注册 ARP 卸载项时注入失败。
     pub fn inject_fail_on_arp(&self) {
         self.lock().faults.fail_on_arp = true;
     }
 
-    /// 便捷配置：写入注册表时注入失败（`None` 表示任意子键）。
     pub fn inject_fail_on_registry(&self, subkey_pattern: Option<String>) {
         self.lock().faults.fail_on_registry = Some(subkey_pattern);
     }
 
-    /// 便捷配置：启动目标应用程序时注入失败。
     pub fn inject_fail_on_launch_application(&self) {
         self.lock().faults.fail_on_launch_application = true;
     }
 
-    /// 便捷配置：按操作名注入自定义失败。
     pub fn inject_fail_on_operation(
         &self,
         operation: impl Into<String>,
@@ -412,25 +351,21 @@ impl MockSystemAdapter {
             .insert(operation.into(), detail.into());
     }
 
-    /// 返回当前内存文件系统的全部文件快照（键为规范化路径）。
     #[must_use]
     pub fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         self.lock().files.clone()
     }
 
-    /// 返回当前内存文件系统的全部目录快照。
     #[must_use]
     pub fn dirs(&self) -> Vec<PathBuf> {
         self.lock().dirs.iter().cloned().collect()
     }
 
-    /// 返回当前已注册的全部 ARP 卸载条目列表。
     #[must_use]
     pub fn arp_entries(&self) -> Vec<ArpEntry> {
         self.lock().arp_entries.values().cloned().collect()
     }
 
-    /// 按作用域与 `app_id` 查询单个 ARP 条目。
     #[must_use]
     pub fn arp_entry(&self, scope: InstallScope, app_id: &str) -> Option<ArpEntry> {
         self.lock()
@@ -439,13 +374,11 @@ impl MockSystemAdapter {
             .cloned()
     }
 
-    /// 返回当前已创建的全部快捷方式记录（键为快捷方式文件路径）。
     #[must_use]
     pub fn shortcuts(&self) -> BTreeMap<PathBuf, ShortcutRequest> {
         self.lock().shortcuts.clone()
     }
 
-    /// 返回指定作用域下的 PATH 条目列表。
     #[must_use]
     pub fn path_entries(&self, scope: InstallScope) -> Vec<PathBuf> {
         self.lock()
@@ -455,13 +388,11 @@ impl MockSystemAdapter {
             .unwrap_or_default()
     }
 
-    /// 返回当前已注册的全部文件扩展名关联列表。
     #[must_use]
     pub fn file_associations(&self) -> Vec<FileAssociationRequest> {
         self.lock().file_associations.values().cloned().collect()
     }
 
-    /// 读取当前内存注册表中指定位置的键值快照。
     #[must_use]
     pub fn registry_value(
         &self,
@@ -474,43 +405,36 @@ impl MockSystemAdapter {
         self.lock().registry.get(&key).cloned()
     }
 
-    /// 返回当前内存注册表中的总条目数。
     #[must_use]
     pub fn registry_len(&self) -> usize {
         self.lock().registry.len()
     }
 
-    /// 返回环境变量变更广播的累计调用次数。
     #[must_use]
     pub fn broadcast_count(&self) -> usize {
         self.lock().broadcast_count
     }
 
-    /// 返回按调用顺序记录的全部外部钩子命令列表。
     #[must_use]
     pub fn executed_commands(&self) -> Vec<ExecutedCommand> {
         self.lock().executed_commands.clone()
     }
 
-    /// 返回按调用顺序记录的全部提权重启参数列表。
     #[must_use]
     pub fn relaunch_calls(&self) -> Vec<Vec<String>> {
         self.lock().relaunch_calls.clone()
     }
 
-    /// 标记指定路径模拟被外部进程锁定（删除时返回 PermissionDenied）。
     pub fn add_locked_path(&self, path: impl AsRef<Path>) {
         let mut state = self.lock();
         let norm = normalize_path(path.as_ref());
         state.locked_paths.insert(norm);
     }
 
-    /// 配置 `schedule_delete_on_reboot` 是否模拟非管理员 `ERROR_ACCESS_DENIED` 返回 `Ok(false)`。
     pub fn set_reboot_delete_access_denied(&self, denied: bool) {
         self.lock().reboot_delete_access_denied = denied;
     }
 
-    /// 预置已存在的注册表子键（不含任何值，用于测试安装前已存在的父键不被误记为新建键）。
     pub fn seed_registry_key(&self, hive: RegistryHive, scope: InstallScope, subkey: &str) {
         let mut state = self.lock();
         let hive_id = resolve_mock_hive_id(hive, scope);
@@ -519,7 +443,6 @@ impl MockSystemAdapter {
         }
     }
 
-    /// 查询当前内存注册表中指定子键是否存在。
     #[must_use]
     pub fn has_registry_key(&self, hive: RegistryHive, scope: InstallScope, subkey: &str) -> bool {
         let state = self.lock();
@@ -528,81 +451,67 @@ impl MockSystemAdapter {
         state.registry_keys.contains(&(hive_id, norm))
     }
 
-    /// 返回所有登记为下次重启删除的路径列表。
     #[must_use]
     pub fn reboot_delete_paths(&self) -> Vec<PathBuf> {
         self.lock().reboot_delete_paths.clone()
     }
 
-    /// 返回所有 `schedule_self_delete` 调用记录 `(exe_path, install_dir)`。
     #[must_use]
     pub fn self_delete_calls(&self) -> Vec<(PathBuf, PathBuf)> {
         self.lock().self_delete_calls.clone()
     }
 
-    /// 返回按调用顺序记录的全部 `launch_application` 调用 `(exe_path, working_dir)`。
     #[must_use]
     pub fn launched_applications(&self) -> Vec<(PathBuf, PathBuf)> {
         self.lock().launched_applications.clone()
     }
 
-    /// 返回所有通过 `spawn_detached` 拉起的后台进程记录。
     #[must_use]
     pub fn spawned_detached(&self) -> Vec<ExecutedCommand> {
         self.lock().spawned_detached.clone()
     }
 
-    /// 返回所有通过 `wait_for_process_exit` 等待过的 PID 列表。
     #[must_use]
     pub fn waited_pids(&self) -> Vec<u32> {
         self.lock().waited_pids.clone()
     }
 
-    /// 返回所有通过 `schedule_orphan_self_cleanup` 登记自清理的路径列表。
     #[must_use]
     pub fn orphan_cleanup_calls(&self) -> Vec<PathBuf> {
         self.lock().orphan_cleanup_calls.clone()
     }
 
-    /// 配置模拟的异账号 UAC 提权 `PerUser` 诊断告警。
     pub fn set_cross_account_elevation_warning(&self, warning: Option<String>) {
         self.lock().cross_account_elevation_warning = warning;
     }
 
-    /// 返回按调用顺序记录的全部快捷方式缓存刷新作用域列表。
     #[must_use]
     pub fn shortcut_cache_refreshes(&self) -> Vec<InstallScope> {
         self.lock().shortcut_cache_refreshes.clone()
     }
 
-    /// 配置是否支持交互式弹窗提权（链式构造，默认 `true`）。
     #[must_use]
     pub fn with_interactive_elevation_supported(self, supported: bool) -> Self {
         self.lock().interactive_elevation_supported = supported;
         self
     }
 
-    /// 动态设置是否支持交互式弹窗提权。
     pub fn set_interactive_elevation_supported(&self, supported: bool) {
         self.lock().interactive_elevation_supported = supported;
     }
 
-    /// 配置默认 `run_elevated_and_wait` 返回的提权子进程退出码。
     pub fn set_elevated_run_exit_code(&self, exit_code: u32) {
         self.lock().elevated_run_exit_code = exit_code;
     }
 
-    /// 注入一次性的 UAC 取消错误，使下一次 `run_elevated_and_wait` 返回 `ElevationCancelled`。
     pub fn inject_elevation_cancelled(&self) {
         self.lock().faults.fail_on_elevated_run_cancelled = true;
     }
 
-    /// 配置自定义 `run_elevated_and_wait` 回调处理器（用于模拟提权子进程副作用）。
     pub fn set_elevated_run_handler(&self, handler: ElevatedRunHandler) {
         self.lock().elevated_run_handler = Some(handler);
     }
 
-    /// 返回按调用顺序记录的全部 `run_elevated_and_wait` 参数列表。
     #[must_use]
     pub fn elevated_run_calls(&self) -> Vec<Vec<String>> {
         self.lock().elevated_run_calls.clone()
@@ -615,7 +524,6 @@ impl SystemAdapter for MockSystemAdapter {
         if let Some(val) = state.env_vars.get(name) {
             return Some(val.clone());
         }
-        // Windows 环境变量名大小写不敏感，做回退匹配。
         state
             .env_vars
             .iter()
@@ -927,7 +835,6 @@ impl SystemAdapter for MockSystemAdapter {
             return report;
         }
 
-        // 记录命中当前扫描范围且未被排除的权限拒绝路径。
         for denied in &state.permission_denied_paths {
             if unbound_installer_core::traits::path_is_within(denied, &norm)
                 && !norm_excludes
@@ -1220,7 +1127,6 @@ impl SystemAdapter for MockSystemAdapter {
         let base_dir = resolve_mock_shortcut_dir(&state.env_vars, req);
         let shortcut_path = normalize_path(&base_dir.join(format!("{}.lnk", req.name)));
         state.ensure_parent_dirs(&shortcut_path);
-        // 写入包含核心属性的可验证字节内容，支持覆盖前 BackedUpFile 事务回滚断言。
         let encoded = format!(
             "target={};args={};wd={};desc={};icon={:?}#{};aumid={}",
             req.target.display(),
@@ -1601,7 +1507,6 @@ impl SystemAdapter for MockSystemAdapter {
     }
 }
 
-/// 将路径统一规范化为正斜杠分隔形式，消除跨平台测试中 Windows/Unix 分隔符混用差异。
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy().replace('\\', "/");
     let is_unix_root = raw.starts_with('/');
@@ -1627,12 +1532,10 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// 规范化注册表子键路径（统一使用反斜杠并去除首尾多余反斜杠）。
 fn normalize_registry_subkey(subkey: &str) -> String {
     subkey.replace('/', "\\").trim_matches('\\').to_owned()
 }
 
-/// 收集指定规范化路径的全部祖先目录（不含自身）。
 fn collect_ancestor_dirs(norm_path: &Path) -> Vec<PathBuf> {
     let mut ancestors = Vec::new();
     let mut cursor = norm_path.parent();
@@ -1646,12 +1549,10 @@ fn collect_ancestor_dirs(norm_path: &Path) -> Vec<PathBuf> {
     ancestors
 }
 
-/// 判断规范化路径 `candidate` 是否为 `dir` 的严格后代路径。
 fn path_is_strict_descendant(candidate: &Path, dir: &Path) -> bool {
     candidate.starts_with(dir) && candidate != dir
 }
 
-/// 根据快捷方式位置与安装作用域计算内存模拟的快捷方式存放目录。
 fn resolve_mock_shortcut_dir(env_vars: &HashMap<String, String>, req: &ShortcutRequest) -> PathBuf {
     let user_profile = env_vars
         .get("USERPROFILE")
@@ -1694,7 +1595,6 @@ fn resolve_mock_shortcut_dir(env_vars: &HashMap<String, String>, req: &ShortcutR
     }
 }
 
-/// 将安装作用域映射为有序数值键，供 BTreeMap 稳定排序存储。
 fn scope_id(scope: InstallScope) -> u8 {
     match scope {
         InstallScope::PerUser => 0,
@@ -1702,7 +1602,6 @@ fn scope_id(scope: InstallScope) -> u8 {
     }
 }
 
-/// 解析模拟注册表根键编号（0=HKCU，1=HKLM）。
 fn resolve_mock_hive_id(hive: RegistryHive, scope: InstallScope) -> u8 {
     match hive.resolve(scope) {
         RegistryHive::CurrentUser | RegistryHive::AutoScope => 0,
@@ -1710,7 +1609,6 @@ fn resolve_mock_hive_id(hive: RegistryHive, scope: InstallScope) -> u8 {
     }
 }
 
-/// 将注册表子键拆分为由浅到深的小写祖先键集合。
 fn collect_mock_registry_chain(subkey: &str) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = String::new();
@@ -1771,7 +1669,6 @@ mod tests {
 
         let mock = MockSystemAdapter::new();
 
-        // 交互式提权默认支持，可记录参数、模拟 UAC 取消与自定义退出码。
         assert!(mock.supports_interactive_elevation());
         mock.set_elevated_run_exit_code(7);
         assert_eq!(
@@ -1804,7 +1701,6 @@ mod tests {
             Err(InstallerError::System { ref operation, .. }) if operation == "run_elevated_and_wait"
         ));
 
-        // 符号链接 / 重解析点检查。
         let link_path = PathBuf::from(r"C:\Apps\Demo\link");
         assert!(
             !mock
@@ -1817,7 +1713,6 @@ mod tests {
                 .expect("is symlink")
         );
 
-        // PATH 探测。
         let bin_dir = PathBuf::from(r"C:\Apps\Demo\bin");
         assert!(
             !mock
@@ -1836,7 +1731,6 @@ mod tests {
                 .expect("other scope")
         );
 
-        // 文件关联探测。
         let mut assoc = FileAssociationRequest {
             extension: ".ubmock".to_owned(),
             prog_id: "Unbound.Mock.v1".to_owned(),
@@ -1860,7 +1754,6 @@ mod tests {
             ProbeStatus::Drifted
         );
 
-        // 快捷方式探测：Missing -> Present -> Drifted -> Missing。
         let mut sc = ShortcutRequest {
             app_id: "com.unbound.mock".to_owned(),
             name: "MockApp".to_owned(),
