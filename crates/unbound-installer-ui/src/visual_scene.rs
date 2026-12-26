@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use semver::Version;
+use unbound_app::HostProfile;
 use unbound_app::console_capture::{ConsoleCaptureConfig, install_console_capture};
-use unbound_app::window_runner::run_windowed;
+use unbound_app::window_runner::run_windowed_with_host;
 use unbound_platform::{WindowConfig, WindowCornerPreference, WindowPosition};
 
 use unbound_installer_core::{
@@ -383,15 +384,18 @@ pub fn run_visual_scene_gui(
         min_width: MIN_WINDOW_WIDTH,
         min_height: MIN_WINDOW_HEIGHT,
         resizable: true,
+        decorations: false,
         position: WindowPosition::CenterPrimary,
         backdrop: None,
         corner_preference: WindowCornerPreference::Round,
         ..WindowConfig::default()
     };
 
-    run_windowed(app, window_config).map_err(|err| InstallerError::System {
-        operation: "run_visual_scene_gui".to_owned(),
-        detail: err.to_string(),
+    run_windowed_with_host(HostProfile::DesktopApp, app, window_config).map_err(|err| {
+        InstallerError::System {
+            operation: "run_visual_scene_gui".to_owned(),
+            detail: err.to_string(),
+        }
     })?;
 
     let code = *exit_code

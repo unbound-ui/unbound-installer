@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use unbound_abi::{Dim, Edges, RawNodeDesc};
 use unbound_app::window_runner::WindowedRunner;
 use unbound_app::{
-    AppContext, AppEvent, Application, DirtyFlags, EventOutcome, ViewBuilder, WindowCommand,
+    AppContext, AppEvent, Application, DirtyFlags, EventOutcome, HostCapabilities, HostProfile,
+    ViewBuilder, WindowCommand,
 };
 use unbound_math::Rect;
 use unbound_platform::backend::PlatformWindow;
@@ -538,7 +539,11 @@ pub fn run_update_dialog(
         ..WindowConfig::default()
     };
 
-    let runner = WindowedRunner::new(app, &window_config);
+    let runner = WindowedRunner::with_host_capabilities(
+        app,
+        &window_config,
+        HostCapabilities::from_profile(HostProfile::DesktopApp),
+    );
     let win = PlatformWindow::new(&window_config)
         .map_err(|err| LauncherError::Update(format!("failed to create updater window: {err}")))?;
     win.run(runner)
