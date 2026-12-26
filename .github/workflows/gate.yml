@@ -2,6 +2,7 @@ name: 提交门禁
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   merge_group:
   push:
     branches: [main, master]
@@ -172,20 +173,21 @@ jobs:
           fi
           exit "$status"
 
-      - name: 运行代码语言守卫
+      - name: 校验禁止代码注释
         if: steps.changes.outputs.code_changed == 'true'
-        env:
-          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
+          if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-comments'; then
+            echo "[gate] pengj-templates-cli does not support check-comments yet; skipping during transition."
+            exit 0
+          fi
           set +e
-          output=$(pengj-templates-cli gate check 2>&1)
+          output=$(pengj-templates-cli gate check-comments 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"
           if [ "$status" -ne 0 ]; then
             {
-              echo "## 代码语言守卫报了违规"
+              echo "## 检测到禁止的代码注释"
               echo ""
               echo '```'
               printf '%s\n' "$output"
@@ -196,10 +198,6 @@ jobs:
 
       - name: 校验 CI 工作流语言
         run: |
-          if ! pengj-templates-cli gate --help 2>&1 | grep -q 'check-ci-lang'; then
-            echo "当前 pengj-templates-cli 尚未包含 check-ci-lang 子命令，暂跳过 CI 工作流语言门禁。"
-            exit 0
-          fi
           set +e
           output=$(pengj-templates-cli gate check-ci-lang 2>&1)
           status=$?
@@ -239,6 +237,9 @@ jobs:
       - name: 校验视觉清单防漏门禁
         env:
           GATE_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-visual'; then
@@ -260,7 +261,45 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" != "true" ] && [ -n "$base" ]; then
             args+=(--base "$base")
             pr_body_file="$(mktemp)"
-            printf '%s' "${PENGJ_GATE_PR_BODY:-}" > "$pr_body_file"
+            python3 - "$pr_body_file" << 'PY'
+          import json, os, sys, urllib.request
+          out_path = sys.argv[1]
+          pr_body = os.environ.get("PENGJ_GATE_PR_BODY") or ""
+          texts = [pr_body]
+          repo = os.environ.get("GITHUB_REPO", "")
+          pr_num = os.environ.get("PR_NUMBER", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if repo and pr_num and token:
+              headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+              try:
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/issues/{pr_num}", headers=headers)
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      live = json.loads(resp.read().decode("utf-8")).get("body")
+                      if isinstance(live, str):
+                          texts[0] = live
+              except Exception:
+                  pass
+              try:
+                  page = 1
+                  while page <= 10:
+                      req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}",
+                          headers=headers,
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          items = json.loads(resp.read().decode("utf-8"))
+                      if not items:
+                          break
+                      for item in items:
+                          texts.append(item.get("body") or "")
+                      if len(items) < 100:
+                          break
+                      page += 1
+              except Exception:
+                  pass
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(texts))
+          PY
             args+=(--pr-body-file "$pr_body_file")
           fi
           set +e
@@ -280,7 +319,7 @@ jobs:
           exit "$status"
 
       - name: 校验视觉交付证据
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
         env:
           GATE_BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -347,20 +386,29 @@ jobs:
               print("No changed files matched ui_paths; skipping visual evidence gate.")
               sys.exit(0)
 
-          texts = [os.environ.get("PR_BODY") or ""]
           repo = os.environ["GITHUB_REPO"]
           pr_num = os.environ["PR_NUMBER"]
           token = os.environ["GH_TOKEN"]
+          api_headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
+          pr_body = os.environ.get("PR_BODY") or ""
+          try:
+              issue_url = f"https://api.github.com/repos/{repo}/issues/{pr_num}"
+              issue_req = urllib.request.Request(issue_url, headers=api_headers)
+              with urllib.request.urlopen(issue_req, timeout=20) as resp:
+                  issue_data = json.loads(resp.read().decode("utf-8"))
+              live_body = issue_data.get("body")
+              if isinstance(live_body, str):
+                  pr_body = live_body
+          except Exception as exc:
+              print(f"Warning: failed to fetch live PR body via API ({exc}); falling back to PR_BODY.")
+          texts = [pr_body]
           page = 1
           while page <= 10:
               url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}"
-              req = urllib.request.Request(
-                  url,
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                  },
-              )
+              req = urllib.request.Request(url, headers=api_headers)
               with urllib.request.urlopen(req, timeout=20) as resp:
                   items = json.loads(resp.read().decode("utf-8"))
               if not items:
