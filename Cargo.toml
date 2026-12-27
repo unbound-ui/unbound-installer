@@ -93,6 +93,8 @@ codegen-units = 1
 debug = "line-tables-only"
 strip = "debuginfo"
 panic = "unwind"
+opt-level = 1
+incremental = true
 
 [profile.test]
 debug = "line-tables-only"
@@ -117,3 +119,19 @@ debug = 0
 [profile.test.package.zune-jpeg]
 opt-level = 3
 debug = 0
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.rel-diag]
+inherits = "release"
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = false
+debug = "line-tables-only"
+strip = false
